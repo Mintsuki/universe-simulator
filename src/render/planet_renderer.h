@@ -73,6 +73,9 @@ public:
     int lastDrawn = 0, lastGenerated = 0;
     int poolUsed() const { return POOL - (int)free_.size(); }
     static int poolSize() { return POOL; }
+    // Weather (cover, cloud type, precipitation, storms) at body-frame directions,
+    // read back synchronously. False if the body has no weather map yet.
+    bool probeWeather(const Body& b, const std::vector<vec3>& dirs, std::vector<vec4>& out);
 
     float lodPixels = 640.0f; // split chunks wider than this on screen (64 cells each)
     int debugMode = 0;
@@ -83,7 +86,16 @@ public:
 
 private:
     std::unordered_map<uint64_t, std::unique_ptr<PlanetGpu>> planets_;
-    Shader gen_, shade_, terrain_, lutGen_, atmo_, cloudGen_;
+    Shader gen_, shade_, terrain_, lutGen_, atmo_, cloudGen_, cloudVol_, cloudNoiseGen_, probe_;
+    GLuint probeIn_ = 0, probeOut_ = 0;
+    size_t probeCap_ = 0;
+    // Volumetric clouds: tileable noise, and half-resolution targets (light and
+    // transmittance, distance) that the atmosphere pass composites.
+    Texture cloudNoise_, cloudCol_, cloudDist_;
+    Framebuffer cloudFbo_;
+    int cloudW_ = 0, cloudH_ = 0;
+    bool cloudNoiseReady_ = false;
+    void ensureCloudTargets(int w, int h);
     static constexpr int POOL = 1536;
     Texture poolP_, poolW_, poolN_, poolM_, poolM2_;
     Texture scratch_[3];

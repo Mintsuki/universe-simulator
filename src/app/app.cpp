@@ -57,6 +57,17 @@ bool App::initWindow() {
     SDL_GL_MakeCurrent(window_, gl_);
     SDL_GL_SetSwapInterval(1);
     LOGI("OpenGL %s on %s", (const char*)glGetString(GL_VERSION), (const char*)glGetString(GL_RENDERER));
+    if (getenv("GL_DEBUG")) {
+        // Driver messages for errors and warnings, reported at the failing call.
+        glEnable(GL_DEBUG_OUTPUT);
+        glEnable(GL_DEBUG_OUTPUT_SYNCHRONOUS);
+        glDebugMessageCallback(
+            [](GLenum, GLenum type, GLuint, GLenum severity, GLsizei, const GLchar* msg, const void*) {
+                if (severity == GL_DEBUG_SEVERITY_NOTIFICATION) return;
+                LOGW("GL debug (type 0x%x): %s", type, msg);
+            },
+            nullptr);
+    }
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -1153,6 +1164,49 @@ void App::runScript() {
                 double p = pitch * PI / 180.0;
                 lookAt(northT * std::cos(p) + dirW * std::sin(p), &dirW);
                 attachToBody(i);
+            }
+        } else if (cmd == "cloudview") {
+            // cloudview <body> <cloud|rain|storm> <distance m> <altitude m> <pitch>: find the
+            // strongest such weather on the day side and look at it from <distance> to its south
+            int i;
+            std::string kind;
+            double dist, alt, pitch;
+            ss >> i >> kind >> dist >> alt >> pitch;
+            if (world_->system && i >= 0 && i < (int)world_->system->bodies.size()) {
+                StarSystem& sys = *world_->system;
+                const Body& b = sys.bodies[i];
+                dvec3 sunDir;
+                sys.irradiance(b.pos, &sunDir);
+                dvec3 sb = glm::normalize(glm::inverse(b.orientation(world_->simTime)) * sunDir);
+                double slat = std::asin(sb.z) * 180.0 / PI, slon = std::atan2(sb.y, sb.x) * 180.0 / PI;
+                std::vector<vec3> dirs;
+                std::vector<dvec2> ll;
+                for (int y = 0; y < 64; y++)
+                    for (int x = 0; x < 64; x++) {
+                        double la = std::clamp(slat - 50.0 + 100.0 * y / 63.0, -75.0, 75.0), lo = slon - 60.0 + 120.0 * x / 63.0;
+                        double lr = la * PI / 180.0, orr = lo * PI / 180.0;
+                        dirs.push_back(vec3(std::cos(lr) * std::cos(orr), std::cos(lr) * std::sin(orr), std::sin(lr)));
+                        ll.push_back(dvec2(la, lo));
+                    }
+                std::vector<vec4> w;
+                if (systemRenderer_->planets()->probeWeather(b, dirs, w)) {
+                    double best = -1e9;
+                    size_t bi = 0;
+                    for (size_t k = 0; k < w.size(); k++) {
+                        // cloud: a broken cumulus field; overcast: the thickest cover.
+                        double s = kind == "rain"       ? w[k].z
+                                   : kind == "storm"    ? w[k].w + w[k].y * 0.1
+                                   : kind == "overcast" ? w[k].x * (0.6 + 0.4 * w[k].y)
+                                                        : -std::abs(w[k].x - 0.6) - std::abs(w[k].y - 0.5) * 0.5;
+                        s -= std::abs(ll[k].x - slat) * 0.002;
+                        if (s > best) { best = s; bi = k; }
+                    }
+                    LOGI("cloudview %s at lat %.2f lon %.2f: cover %.2f type %.2f rain %.2f storm %.2f", kind.c_str(), ll[bi].x, ll[bi].y,
+                         w[bi].x, w[bi].y, w[bi].z, w[bi].w);
+                    std::ostringstream o;
+                    o << "surface " << i << " " << alt << " " << (ll[bi].x - dist / b.radius * 180.0 / PI) << " " << ll[bi].y << " " << pitch;
+                    script_.push_front(o.str());
+                } else LOGW("cloudview: no weather map yet");
             }
         } else if (cmd == "feature") {
             // feature <body> <volcano|cliff|terrace|flat|hilly> <distance m> <altitude m> <pitch>:

@@ -17,6 +17,9 @@ bool PlanetRenderer::init(Renderer& r) {
     ok &= lutGen_.loadCompute("planet/atmo_lut.comp");
     ok &= atmo_.loadGraphics("post/fullscreen.vert", "planet/atmosphere.frag");
     ok &= cloudGen_.loadCompute("planet/cloud_gen.comp");
+    ok &= cloudVol_.loadGraphics("post/fullscreen.vert", "planet/clouds_volume.frag");
+    ok &= cloudNoiseGen_.loadCompute("planet/cloud_noise.comp");
+    ok &= probe_.loadCompute("planet/weather_probe.comp");
 
     poolP_.create2DArray(65, 65, POOL, GL_RGBA32F);
     poolW_.create2DArray(65, 65, POOL, GL_R32F);
@@ -83,6 +86,10 @@ void PlanetRenderer::reload() {
     lutGen_.reload();
     atmo_.reload();
     cloudGen_.reload();
+    cloudVol_.reload();
+    cloudNoiseGen_.reload();
+    probe_.reload();
+    cloudNoiseReady_ = false;
     // Regenerate all terrain with the new shaders.
     for (auto& [id, pg] : planets_) {
         for (auto& root : pg->roots)
@@ -399,30 +406,37 @@ void PlanetRenderer::updateClouds(Renderer& r, PlanetGpu& pg, const Body& b, dou
         cloudGen_.set("uNoise3D", 5);
         cloudGen_.set("uFace", face);
         r.noise3D().bind(5);
-        glBindImageTexture(0, tex.id, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_R8);
+        glBindImageTexture(0, tex.id, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_RGBA8);
         glDispatchCompute(SIZE / 8, SIZE / 8, 1);
     };
     if (!pg.cloudsReady) {
-        for (auto& t : pg.clouds) t.createCube(SIZE, GL_R8);
+        for (auto& t : pg.clouds) t.createCube(SIZE, GL_RGBA8, 11);
         for (int f = 0; f < 6; f++) renderFace(pg.clouds[pg.cloudFront], f, simTime);
+        glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
+        pg.clouds[pg.cloudFront].bind(6);
+        glGenerateMipmap(GL_TEXTURE_CUBE_MAP);
         pg.cloudTime = simTime;
         pg.cloudsReady = true;
         pg.cloudFace = 6;
         if (const char* dir = getenv("CLOUD_DUMP")) {
             glMemoryBarrier(GL_ALL_BARRIER_BITS);
-            std::vector<uint8_t> px((size_t)SIZE * SIZE);
+            std::vector<uint8_t> px((size_t)SIZE * SIZE * 4);
             pg.clouds[pg.cloudFront].bind(0);
             for (int f = 0; f < 6; f++) {
                 glPixelStorei(GL_PACK_ALIGNMENT, 1);
-                glGetTexImage(GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, 0, GL_RED, GL_UNSIGNED_BYTE, px.data());
+                glGetTexImage(GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, 0, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+                for (size_t i = 3; i < px.size(); i += 4) px[i] = 255; // (rgb: cover, type, rain)
                 std::string path = std::string(dir) + "/cloud_" + std::to_string(f) + ".png";
-                stbi_write_png(path.c_str(), SIZE, SIZE, 1, px.data(), SIZE);
+                stbi_write_png(path.c_str(), SIZE, SIZE, 4, px.data(), SIZE * 4);
             }
         }
     } else if (pg.cloudFace < 6) {
         // Continue building the back map; all its faces share one time.
         renderFace(pg.clouds[1 - pg.cloudFront], pg.cloudFace++, pg.cloudBuildTime);
         if (pg.cloudFace == 6) {
+            glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
+            pg.clouds[1 - pg.cloudFront].bind(6);
+            glGenerateMipmap(GL_TEXTURE_CUBE_MAP);
             pg.cloudFront = 1 - pg.cloudFront;
             pg.cloudTime = pg.cloudBuildTime;
         }
@@ -659,6 +673,58 @@ void PlanetRenderer::renderBody(Renderer& r, const FrameView& v, const StarSyste
     glBindVertexArray(0);
 }
 
+bool PlanetRenderer::probeWeather(const Body& b, const std::vector<vec3>& dirs, std::vector<vec4>& out) {
+    out.clear();
+    auto it = planets_.find(b.id);
+    if (it == planets_.end() || !it->second->cloudsReady || dirs.empty()) return false;
+    if (!probeIn_) {
+        glGenBuffers(1, &probeIn_);
+        glGenBuffers(1, &probeOut_);
+    }
+    std::vector<vec4> in(dirs.size());
+    for (size_t i = 0; i < dirs.size(); i++) in[i] = vec4(dirs[i], 0.0f);
+    if (dirs.size() > probeCap_) {
+        probeCap_ = dirs.size();
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, probeIn_);
+        glBufferData(GL_SHADER_STORAGE_BUFFER, probeCap_ * sizeof(vec4), nullptr, GL_DYNAMIC_DRAW);
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, probeOut_);
+        glBufferData(GL_SHADER_STORAGE_BUFFER, probeCap_ * sizeof(vec4), nullptr, GL_DYNAMIC_READ);
+    }
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, probeIn_);
+    glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, in.size() * sizeof(vec4), in.data());
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, probeIn_);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, probeOut_);
+    probe_.use();
+    probe_.set("uCount", (int)dirs.size());
+    probe_.set("uWeather", 6);
+    it->second->cloudTex().bind(6);
+    glDispatchCompute((GLuint)((dirs.size() + 63) / 64), 1, 1);
+    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+    out.resize(dirs.size());
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, probeOut_);
+    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, out.size() * sizeof(vec4), out.data());
+    return true;
+}
+
+void PlanetRenderer::ensureCloudTargets(int w, int h) {
+    int cw = std::max(w / 2, 1), ch = std::max(h / 2, 1);
+    if (cw == cloudW_ && ch == cloudH_) return;
+    cloudW_ = cw;
+    cloudH_ = ch;
+    cloudCol_.create2D(cw, ch, GL_RGBA16F);
+    cloudCol_.filter(GL_LINEAR, GL_LINEAR);
+    cloudCol_.wrap(GL_CLAMP_TO_EDGE);
+    cloudDist_.create2D(cw, ch, GL_R32F);
+    cloudDist_.filter(GL_NEAREST, GL_NEAREST);
+    cloudDist_.wrap(GL_CLAMP_TO_EDGE);
+    cloudFbo_.create();
+    cloudFbo_.attach(GL_COLOR_ATTACHMENT0, cloudCol_);
+    cloudFbo_.attach(GL_COLOR_ATTACHMENT1, cloudDist_);
+    GLenum bufs[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+    glDrawBuffers(2, bufs);
+    cloudFbo_.complete();
+}
+
 void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const StarSystem& sys, double simTime) {
     scheduleMacros();
     struct Item {
@@ -715,6 +781,77 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
         atmo_.set("uSunIrr", (float)(E * W_TO_SCENE));
         atmo_.set("uBodyRot", mat3(glm::mat3_cast(b.orientation(simTime))));
         bool clouds = b.atm.clouds && pg.cloudsReady && !getenv("NO_CLOUDS");
+        // Volumetric clouds when near enough for them to matter; far away (and for
+        // opaque decks) the cover map is drawn as a layer.
+        double camR = glm::length(v.camPos - sys.bodyPos(it.idx));
+        bool vol = clouds && !b.atm.opaqueDeck && isRocky(b.type) && camR < b.radius * 4.0 && !getenv("FLAT_CLOUDS");
+        if (vol) {
+            if (!cloudNoiseReady_) {
+                cloudNoise_.create3D(128, 128, 128, GL_RGBA8, 8);
+                cloudNoiseGen_.use();
+                glBindImageTexture(0, cloudNoise_.id, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_RGBA8);
+                glDispatchCompute(16, 16, 16);
+                glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
+                cloudNoise_.bind(4);
+                glGenerateMipmap(GL_TEXTURE_3D); // far clouds filter instead of aliasing
+                cloudNoiseReady_ = true;
+                if (const char* path = getenv("CLOUDNOISE_DUMP")) { // raw 128^3 RGBA8, for analysis
+                    glMemoryBarrier(GL_ALL_BARRIER_BITS);
+                    std::vector<uint8_t> px((size_t)128 * 128 * 128 * 4);
+                    cloudNoise_.bind(4);
+                    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+                    glGetTexImage(GL_TEXTURE_3D, 0, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+                    if (FILE* f = fopen(path, "wb")) {
+                        fwrite(px.data(), 1, px.size(), f);
+                        fclose(f);
+                    }
+                }
+            }
+            ensureCloudTargets(v.width, v.height);
+            cloudFbo_.bind();
+            GLenum bufs[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+            glDrawBuffers(2, bufs);
+            glViewport(0, 0, cloudW_, cloudH_);
+            // Dual-source blend factors with two draw buffers are invalid even when
+            // blending is off.
+            glDisable(GL_BLEND);
+            glBlendFunc(GL_ONE, GL_ZERO);
+            cloudVol_.use();
+            setAtmoUniforms(cloudVol_, b);
+            cloudVol_.set("uTransLUT", 7);
+            pg.lut.bind(7);
+            cloudVol_.set("uDepth", 0);
+            r.depthCopy().bind(0);
+            cloudVol_.set("uCenterRel", vec3(sys.bodyPos(it.idx) - v.camPos));
+            cloudVol_.set("uSunDir", vec3(lightDir));
+            cloudVol_.set("uBodyRot", mat3(glm::mat3_cast(b.orientation(simTime))));
+            cloudVol_.set("uWeather", 6);
+            pg.cloudTex().bind(6);
+            cloudVol_.set("uCloudNoise", 4);
+            cloudNoise_.bind(4);
+            cloudVol_.set("uCloudR", (float)(b.radius + b.atm.cloudHeight));
+            cloudVol_.set("uCloudThick", b.atm.cloudThickness);
+            cloudVol_.set("uCloudColor", b.atm.cloudColor);
+            cloudVol_.set("uTime", (float)std::fmod(simTime, 1.0e6));
+            cloudVol_.set("uSteps", 64);
+            cloudVol_.set("uDensity", 0.04f);
+            cloudVol_.set("uPxAngle", (float)(2.0 * std::tan(v.fovY * 0.5) / v.height));
+            cloudVol_.set("uWeatherTexelM", (float)(b.radius * PI * 0.5 / 1024.0));
+            cloudVol_.set("uFlash", 0.0f);
+            cloudVol_.set("uFlashPos", vec3(0.0f));
+            r.drawFullscreen();
+            r.bindColorOnlyFbo();
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_ONE, GL_SRC1_COLOR);
+            atmo_.use();
+        }
+        atmo_.set("uVolClouds", vol ? 1 : 0);
+        atmo_.set("uCloudVol", 8);
+        atmo_.set("uCloudDist", 9);
+        if (vol) {
+            cloudCol_.bind(8);
+            cloudDist_.bind(9);
+        }
         atmo_.set("uHasClouds", clouds ? 1 : 0);
         atmo_.set("uCloudR", (float)(b.radius + b.atm.cloudHeight));
         atmo_.set("uCloudThick", b.atm.cloudThickness);

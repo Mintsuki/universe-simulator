@@ -1,0 +1,69 @@
+// Tileable 3D noise for volumetric clouds (128^3, RGBA8), each channel
+// stretched to use the 0..1 range:
+//   r: value-noise fbm, 4 cells per tile (the cloud shader carves it with Worley)
+//   g, b, a: inverted Worley fbm at 4, 8 and 16 cells per tile
+// Feature points come from the float-only hashes in snoise.glsl.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 8) in;
+layout(rgba8, binding = 0) uniform writeonly image3D oNoise;
+
+#include "common/snoise.glsl"
+
+const int SIZE = 128;
+
+// Distance to the nearest feature point, cells wrapping every F.
+float worley(vec3 p, float F, float seed) {
+    vec3 fl = floor(p);
+    float d = 8.0;
+    for (int z = -1; z <= 1; z++)
+        for (int y = -1; y <= 1; y++)
+            for (int x = -1; x <= 1; x++) {
+                vec3 c = fl + vec3(float(x), float(y), float(z));
+                vec3 w = mod(c, F);
+                vec3 fp = c + hashVec(w, seed);
+                d = min(d, length(p - fp));
+            }
+    return d;
+}
+
+// Smooth value noise with cells wrapping every F.
+float vnoise(vec3 p, float F, float seed) {
+    vec3 i = floor(p);
+    vec3 f = p - i;
+    f = f * f * (3.0 - 2.0 * f);
+    float n[8];
+    for (int k = 0; k < 8; k++) {
+        vec3 o = vec3(float(k & 1), float((k >> 1) & 1), float(k >> 2));
+        n[k] = hash3f(mod(i + o, F), seed) / 289.0;
+    }
+    float x0 = mix(mix(n[0], n[1], f.x), mix(n[2], n[3], f.x), f.y);
+    float x1 = mix(mix(n[4], n[5], f.x), mix(n[6], n[7], f.x), f.y);
+    return mix(x0, x1, f.z);
+}
+
+float worleyFbm(vec3 u, float F, float seed) {
+    float a = 1.0 - clamp(worley(u * F, F, seed), 0.0, 1.0);
+    float b = 1.0 - clamp(worley(u * F * 2.0, F * 2.0, seed + 11.0), 0.0, 1.0);
+    float c = 1.0 - clamp(worley(u * F * 4.0, F * 4.0, seed + 23.0), 0.0, 1.0);
+    return a * 0.625 + b * 0.25 + c * 0.125;
+}
+
+float remap(float v, float lo, float hi, float nlo, float nhi) {
+    return nlo + (v - lo) / max(hi - lo, 1e-5) * (nhi - nlo);
+}
+
+void main() {
+    ivec3 id = ivec3(gl_GlobalInvocationID);
+    if (any(greaterThanEqual(id, ivec3(SIZE)))) return;
+    vec3 u = (vec3(id) + 0.5) / float(SIZE); // 0..1 over the tile
+    float perlin = 0.0, amp = 0.5, F = 4.0;
+    for (int o = 0; o < 4; o++) {
+        perlin += amp * vnoise(u * F, F, 13.0 + float(o) * 17.0);
+        amp *= 0.5;
+        F *= 2.0;
+    }
+    perlin = clamp((perlin / 0.9375 - 0.5) * 2.4 + 0.5, 0.0, 1.0);
+    float g = clamp((worleyFbm(u, 4.0, 41.0) - 0.22) / 0.52, 0.0, 1.0);
+    float b = clamp((worleyFbm(u, 8.0, 59.0) - 0.22) / 0.52, 0.0, 1.0);
+    float a = clamp((worleyFbm(u, 16.0, 71.0) - 0.22) / 0.52, 0.0, 1.0);
+    imageStore(oNoise, id, vec4(perlin, g, b, a));
+}

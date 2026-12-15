@@ -72,7 +72,7 @@ struct Texture {
     void create2D(int w, int h, GLenum internalFmt, int levels = 1);
     void create2DArray(int w, int h, int layers, GLenum internalFmt, int levels = 1);
     void createCube(int size, GLenum internalFmt, int levels = 1);
-    void create3D(int w, int h, int d, GLenum internalFmt);
+    void create3D(int w, int h, int d, GLenum internalFmt, int levels = 1);
     void filter(GLenum minF, GLenum magF);
     void wrap(GLenum mode);
     void bind(int unit) const { glActiveTexture(GL_TEXTURE0 + unit); glBindTexture(target, id); }

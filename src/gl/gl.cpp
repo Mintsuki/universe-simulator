@@ -183,14 +183,14 @@ void Texture::createCube(int size, GLenum fmt, int levels) {
     wrap(GL_CLAMP_TO_EDGE);
 }
 
-void Texture::create3D(int w_, int h_, int d_, GLenum fmt) {
+void Texture::create3D(int w_, int h_, int d_, GLenum fmt, int levels) {
     release();
     target = GL_TEXTURE_3D;
     w = w_; h = h_; d = d_;
     glGenTextures(1, &id);
     glBindTexture(target, id);
-    glTexStorage3D(target, 1, fmt, w, h, d);
-    filter(GL_LINEAR, GL_LINEAR);
+    glTexStorage3D(target, levels, fmt, w, h, d);
+    filter(levels > 1 ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR, GL_LINEAR);
     wrap(GL_REPEAT);
 }
 

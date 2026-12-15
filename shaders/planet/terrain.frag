@@ -179,7 +179,9 @@ void main() {
     if (uHasClouds == 1 && muSun > -0.1) {
         float tc = (uCloudR - r) / max(muSun, 0.08);
         vec3 cp = posAbs + L * max(tc, 0.0);
-        float cd = texture(uClouds, normalize(cp)).r;
+        // Explicit level: derivatives are unreliable in this branch. Pixel
+        // footprint over the weather map's texel (pi/2 R / 1024).
+        float cd = textureLod(uClouds, normalize(cp), max(log2(dist * 0.0013 / (uAtmR * 0.00153)), 0.0)).r;
         shadow = 1.0 - 0.75 * smoothstep(0.1, 0.8, cd);
     }
     vec3 E = uSunIrr * uSunColor * sunT * shadow;

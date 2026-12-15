@@ -24,6 +24,9 @@ uniform sampler3D uNoise3D;
 uniform float uTime;
 uniform int uSteps;
 uniform int uAtmoDebug;
+uniform int uVolClouds;          // 1: volumetric clouds from the half-resolution pass
+uniform sampler2D uCloudVol;     // rgb light (unit sun), a transmittance
+uniform sampler2D uCloudDist;    // metres to the cloud
 
 vec2 sphereHit(vec3 ro, vec3 rd, float R) {
     // Numerically stable: closest approach first.
@@ -39,7 +42,8 @@ vec2 sphereHit(vec3 ro, vec3 rd, float R) {
 float cloudDensityAt(vec3 pw, float viewDist) {
     vec3 pb = transpose(uBodyRot) * pw;
     vec3 d = normalize(pb);
-    float base = texture(uClouds, d).r;
+    // Pixel footprint (~0.0013 rad) over the weather map's texel (pi/2 R / 1024).
+    float base = textureLod(uClouds, d, max(log2(viewDist * 0.0013 / (uAtmR * 0.00153)), 0.0)).r;
     if (uOpaqueDeck == 1) return 1.0;
     float near = 1.0 - smoothstep(30000.0, 600000.0, viewDist);
     float near2 = 1.0 - smoothstep(5000.0, 60000.0, viewDist);
@@ -56,7 +60,7 @@ vec3 cloudLight(vec3 pw, vec3 rd, float dens) {
     vec3 pb = transpose(uBodyRot) * pw;
     vec3 sb = transpose(uBodyRot) * uSunDir;
     // Self shadowing: thicker cloud towards the sun.
-    float towards = texture(uClouds, normalize(pb + sb * uCloudThick * 3.0)).r;
+    float towards = textureLod(uClouds, normalize(pb + sb * uCloudThick * 3.0), 2.0).r;
     float shade = exp(-towards * 1.6) * 0.65 + 0.35;
     float cosT = dot(rd, uSunDir);
     float phase = 0.75 + 0.6 * pow(max(cosT, 0.0), 8.0);
@@ -83,6 +87,22 @@ void main() {
     float tGround = tg.x > 0.0 ? tg.x : 1e30;
     float tEnd = min(t1, min(tScene, tGround));
     if (tEnd <= t0) discard;
+
+    // Volumetric clouds: composited once, at their distance, unless the scene
+    // surface at this pixel is in front of them.
+    vec4 cvol = vec4(0.0, 0.0, 0.0, 1.0);
+    float tvol = 1e30;
+    if (uVolClouds == 1) {
+        // Nearest cloud among the half-resolution texels the colour is filtered
+        // from, so cloud edges blend instead of switching in 2x2 blocks.
+        vec2 hc = gl_FragCoord.xy * 0.5 - 0.5;
+        ivec2 h0 = ivec2(floor(hc));
+        ivec2 hmax = textureSize(uCloudDist, 0) - 1;
+        for (int j = 0; j < 2; j++)
+            for (int i = 0; i < 2; i++) tvol = min(tvol, texelFetch(uCloudDist, clamp(h0 + ivec2(i, j), ivec2(0), hmax), 0).r);
+        if (tvol < 1e29 && tvol < tScene * 1.02) cvol = texture(uCloudVol, vUV);
+        else tvol = 1e30;
+    }
 
     // Cloud shell crossings inside the segment.
     float tc0 = 1e30, tc1 = 1e30;
@@ -124,6 +144,11 @@ void main() {
         vec3 S = scat * (1.0 - stepT) / max(ext, vec3(1e-12));
         L += Tv * S;
         Tv *= stepT;
+        if (tvol <= tn) {
+            L += Tv * cvol.rgb;
+            Tv *= cvol.a;
+            tvol = 1e30;
+        }
         // Composite the cloud layer where the ray crosses it.
         for (int c = 0; c < 2; c++) {
             float tc = c == 0 ? tc0 : tc1;
@@ -133,12 +158,18 @@ void main() {
             float dens = cloudDensityAt(pc, tc);
             float graze = abs(dot(normalize(pc), rd));
             float alpha = clamp(dens * (uOpaqueDeck == 1 ? 1.0 : mix(1.0, 0.85, graze)), 0.0, 1.0);
+            // With volumetric clouds the layer only covers the far range they fade out in.
+            if (uVolClouds == 1) alpha *= smoothstep(80000.0, 300000.0, tc);
             if (alpha > 0.002) {
                 vec3 cl = cloudLight(pc, rd, dens);
                 L += Tv * cl * alpha;
                 Tv *= 1.0 - alpha;
             }
         }
+    }
+    if (tvol < 1e29) { // beyond the last step
+        L += Tv * cvol.rgb;
+        Tv *= cvol.a;
     }
     // Rough multiple scattering boost.
     L *= 1.12;
