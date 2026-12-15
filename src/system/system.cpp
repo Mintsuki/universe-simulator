@@ -354,6 +354,41 @@ static void configureBody(Body& b, Rng& r, double teq) {
     default: break;
     }
     b.temperature = tSurf;
+
+    // Geology mix, drawn from its own stream so the rest of the system stays as it was.
+    Rng gr(hashCombine(s.seed, 0x6e0109ull));
+    s.hills = (float)gr.range(0.15, 1.0);
+    s.plateaus = (float)gr.range(0.0, 1.0);
+    s.plateaus *= s.plateaus;
+    s.terraces = (float)gr.range(0.0, 1.0);
+    s.volcanoes = (float)gr.range(0.0, 0.07);
+    switch (b.type) {
+    case BodyType::Ocean: s.volcanoes = (float)gr.range(0.04, 0.16); break; // island arcs
+    case BodyType::Desert:
+        s.plateaus = std::max(s.plateaus, (float)gr.range(0.3, 0.9));
+        s.terraces = (float)gr.range(0.4, 1.0);
+        s.volcanoes = (float)gr.range(0.0, 0.12);
+        break;
+    case BodyType::Volcanic:
+        s.volcanoes = (float)gr.range(0.25, 0.5);
+        s.plateaus *= 0.5f;
+        break;
+    case BodyType::Lava: s.volcanoes = (float)gr.range(0.15, 0.35); break;
+    case BodyType::Venusian:
+        s.volcanoes = (float)gr.range(0.1, 0.3);
+        s.plateaus = (float)gr.range(0.2, 0.7);
+        break;
+    case BodyType::Barren:
+        s.volcanoes *= 0.5f;
+        s.terraces *= 0.3f;
+        break;
+    case BodyType::Ice:
+        s.volcanoes = 0.0f;
+        s.terraces *= 0.4f;
+        break;
+    case BodyType::Titan: s.volcanoes = (float)gr.range(0.0, 0.05); break;
+    default: break;
+    }
 }
 
 static BodyType classifyRocky(Rng& r, double me, double teq, bool moonOfGiant, double moonDistRadii) {

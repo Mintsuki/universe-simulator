@@ -64,6 +64,8 @@ struct SurfaceParams {
     bool life = false;
     float volcanism = 0;        // emissive volcanic activity
     float iceCap = 0;           // extra polar ice
+    // Geology mix, 0..1 each (see PlanetShape in shaders/common/terrain_shared.glsl).
+    float hills = 0.5f, plateaus = 0.3f, terraces = 0.3f, volcanoes = 0.05f;
     float meanTempC = 15;       // mean surface temperature
     float tempRangeC = 60;      // equator-pole difference
     vec3 rockColor{0.45f, 0.4f, 0.35f};

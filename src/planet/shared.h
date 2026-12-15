@@ -11,6 +11,7 @@ constexpr int NOCT = 26;
 struct OctaveSet {
     vec3 base[NOCT]; // integer lattice base reduced mod 289
     vec3 frac[NOCT];
+    vec3 up[3];      // the direction itself, in each of the three octave rotations
 };
 
 // The fixed per-octave rotations (shared with the GPU via uniforms).
@@ -26,11 +27,19 @@ struct Shape {
     uint32_t seed;
     int type;
     int kMacro;
+    float hills = 0.5f, plateaus = 0.0f, terraces = 0.0f, volcanoes = 0.0f;
 };
 
 // Evaluate with the octaves of a point (set via computeOctaves).
-float detailHeight(const OctaveSet& o, const Shape& s, float rough, float mtn, int kEnd, float texelM = 0.0f);
+// Relief added to the macro elevation (all but rivers and craters):
+// (height m, steep-rock mask, volcanic mask, plateau fraction).
+vec4 surfaceRelief(const OctaveSet& o, const Shape& s, float elev, float rough, float moist, float sand, int kEnd,
+                   float texelM = 0.0f, float valley = 0.0f);
 vec2 craterHeight(const OctaveSet& o, const Shape& s, int kStart, int kEnd, float texelM = 0.0f);
+// River helpers shared with the chunk generator (see terrain_shared.glsl).
+vec4 riverNearest(vec4 best, vec3 q, vec4 a, vec4 b, vec4 lv, float radius);
+float riverValley(vec4 best);
+vec3 riverCarve(float h, float water, float macroElev, vec4 best, float plateauFrac, bool liquid);
 float duneHeight(const OctaveSet& o, const Shape& s, int kStart, int kEnd, float sandiness);
 // Raw noise for CPU generators: octave k noise at the point.
 float noiseAt(const OctaveSet& o, int k, uint32_t seed);

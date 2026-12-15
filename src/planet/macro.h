@@ -10,6 +10,7 @@
 #include <vector>
 #include <memory>
 #include <atomic>
+#include <mutex>
 
 struct RiverSeg {
     dvec3 p0, p1;        // endpoint directions (unit vectors, body frame)
@@ -42,15 +43,26 @@ public:
     std::vector<float> d1; // temperature C, moisture, roughness, extra
     std::vector<RiverSeg> rivers;
     std::vector<std::vector<uint32_t>> bins; // [face * NB * NB]
+    // River segments around the last point height() looked up (camera queries
+    // repeat from frame to frame).
+    mutable std::mutex riverCacheMutex;
+    mutable int riverCacheFace = -1;
+    mutable double riverCacheA = 0, riverCacheB = 0;
+    mutable float riverCacheTexel = -1.0f;
+    mutable dvec3 riverCacheRef{0.0};
+    mutable std::vector<GpuRiverSeg> riverCache;
 
     size_t idx(int f, int x, int y) const { return ((size_t)f * S + (y + PAD)) * S + (x + PAD); }
     // Bicubic B-spline sample of both maps at a body-frame direction.
     void sample(const dvec3& dir, vec4& o0, vec4& o1) const;
     // Terrain height (m above datum) with full detail, and the water level there.
-    double height(const dvec3& dir, double* water = nullptr, float texelM = 0.0f, int kLimit = 99) const;
+    // Surface height (m above the datum) as the chunk generator makes it. rivers:
+    // include channels and valleys (slower; off for coarse bounds).
+    double height(const dvec3& dir, double* water = nullptr, float texelM = 0.0f, int kLimit = 99, bool rivers = true) const;
     // River sub-segments relevant to a chunk, as offsets from centerDir.
+    // subdivChunk: chunk size (m) whose meander subdivision to use; < 0: this region's.
     void chunkRivers(int face, double a0, double a1, double b0, double b1, double texelM, const dvec3& centerDir,
-                     double radius, std::vector<GpuRiverSeg>& out) const;
+                     double radius, std::vector<GpuRiverSeg>& out, double subdivChunk = -1.0) const;
 };
 
 std::shared_ptr<PlanetMacro> generatePlanetMacro(const Body& b, const std::atomic<bool>* cancel = nullptr);

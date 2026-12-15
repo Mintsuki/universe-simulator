@@ -8,6 +8,7 @@
 struct OctPt {
     vec3 base;  // lattice base, integer-valued and reduced mod 289
     vec3 p;
+    vec3 up;    // local vertical in this octave's (rotated) lattice frame
 };
 
 OctPt octavePoint(int k);
@@ -20,11 +21,17 @@ struct PlanetShape {
     float seed;   // integer-valued, in [0, 289)
     int type;     // BodyType
     int kMacro;   // first octave not contained in the macro map
+    // Geology mix of this planet, each 0..1 (regional fields vary them further).
+    float hills;     // how far hilliness ranges above the flattest plains
+    float plateaus;  // tablelands bounded by escarpments
+    float terraces;  // stepped strata (mesas, badlands) in dry regions
+    float volcanoes; // density of volcanic cones
+    int debugOff;    // debugging: bits switch parts off (1 hills, 2 plateaus, 4 terraces, 8 volcanoes, 16 dunes)
 };
 
 // Fractal detail (metres) on top of the macro elevation. rough in 0..1 scales
 // the amplitude; mtn in 0..1 blends from rolling hills to sharp ridges.
-float detailHeight(PlanetShape P, float rough, float mtn, int kEnd, float texelM) {
+float detailHeight(PlanetShape P, float rough, float mtn, int kEnd, float texelM, float hillMul) {
     float h = 0.0f;
     // Patches of hills and flats on top of the macro roughness.
     OctPt om = octavePoint(P.kMacro + 1);
@@ -39,6 +46,9 @@ float detailHeight(PlanetShape P, float rough, float mtn, int kEnd, float texelM
     for (int k = P.kMacro; k < kEnd; k++) {
         float lambda = P.radius * exp2(-float(k));
         float amp = A1 * pow(lambda / 1000.0f, H) * min(1.0f, sqrt(20000.0f / lambda));
+        // Regional hilliness acts on the hill-sized octaves (not the fine grain)
+        // of lowland country; mountains already have their own amplitude.
+        amp *= mix(1.0f, hillMul, smoothstep(150.0f, 1500.0f, lambda) * (1.0f - r * r));
         // Fade octaves in as they become resolvable, so LOD levels blend instead of popping.
         amp *= smoothstep(2.0f, 4.0f, lambda / max(texelM, 1e-3f));
         OctPt o = octavePoint(k);
@@ -53,6 +63,160 @@ float detailHeight(PlanetShape P, float rough, float mtn, int kEnd, float texelM
         rel *= 0.6f;
     }
     return h;
+}
+
+// Octave weight that fades an octave in as the chunk resolution resolves it.
+float octFade(PlanetShape P, int k, float texelM) {
+    return smoothstep(2.0f, 4.0f, P.radius * exp2(-float(k)) / max(texelM, 1e-3f));
+}
+
+// Smooth regional field from octaves k0, k0+1, k0+3, k0+5, k0+7 (largest first):
+// returns (value ~ +-0.7, gradient magnitude per metre). The gradient lets
+// contour features (escarpments) get a width in metres, independent of how
+// fast the field happens to vary there.
+// One octave of a region field: (weighted value, squared gradient per metre).
+vec2 regionOctave(PlanetShape P, int k, float a, float salt, int kEnd, float texelM) {
+    if (k >= kEnd) return vec2(0.0f);
+    a *= octFade(P, k, texelM);
+    OctPt o = octavePoint(k);
+    vec4 n = gnoised(o.base, o.p, mod289f(P.seed + salt));
+    float gm = a * length(vec3(n.y, n.z, n.w)) * exp2(float(k)) / P.radius;
+    return vec2(a * n.x, gm * gm);
+}
+
+vec2 regionField(PlanetShape P, int k0, float salt, int kEnd, float texelM) {
+    vec2 s = regionOctave(P, k0, 1.0f, salt, kEnd, texelM);
+    s += regionOctave(P, k0 + 1, 0.5f, salt + 7.0f, kEnd, texelM);
+    s += regionOctave(P, k0 + 3, 0.22f, salt + 14.0f, kEnd, texelM);
+    s += regionOctave(P, k0 + 5, 0.1f, salt + 21.0f, kEnd, texelM);
+    s += regionOctave(P, k0 + 7, 0.03f, salt + 28.0f, kEnd, texelM);
+    return vec2(s.x, sqrt(s.y));
+}
+
+// Plain noise value of octave k (about +-0.45).
+float regionNoise(PlanetShape P, int k, float salt) {
+    OctPt o = octavePoint(k);
+    return gnoise(o.base, o.p, mod289f(P.seed + salt));
+}
+
+// Multiplier for the amplitude of hills: from near-flat plains to tall hill
+// country, varying region by region.
+float hillMultiplier(PlanetShape P) {
+    int k0 = max(P.kMacro - 1, 2);
+    float n = regionNoise(P, k0, 601.0f) + 0.6f * regionNoise(P, k0 + 1, 602.0f) + 0.3f * regionNoise(P, k0 + 2, 603.0f);
+    return exp2(clamp(n * 2.0f * (0.4f + P.hills) + (P.hills - 0.45f) * 1.2f, -2.7f, 2.3f));
+}
+
+// Escarpment cross-section, u = 0 at the foot, 1 at the top: a talus apron
+// rising into a steep face that ends at a sharp rim.
+float scarpProfile(float u) {
+    return 0.22f * smoothstep(0.0f, 0.55f, u) + 0.78f * smoothstep(0.35f, 0.92f, u);
+}
+
+// Tablelands: one or two tiers above the surrounding land, bounded by
+// escarpments whose width ranges from sheer cliffs to gentle scarps.
+// Returns (height m, steepness mask 0..1, plateau fraction 0..1).
+vec3 plateauHeight(PlanetShape P, float landMask, int kEnd, float texelM) {
+    if (P.plateaus <= 0.0f || landMask <= 0.0f) return vec3(0.0f);
+    int k0 = max(P.kMacro - 1, 2);
+    vec2 f = regionField(P, k0, 401.0f, kEnd, texelM);
+    float hn = regionNoise(P, k0, 411.0f);
+    float wn = regionNoise(P, k0 + 1, 412.0f);
+    float relief = P.mountainHeight / 6000.0f;
+    float tierH = mix(70.0f, 650.0f, clamp(0.5f + hn * 1.3f, 0.0f, 1.0f)) * relief;
+    float width = mix(25.0f, 900.0f, clamp(0.5f + wn * 1.4f, 0.0f, 1.0f) * clamp(0.5f + wn * 1.4f, 0.0f, 1.0f));
+    // Faces average at most ~60 degrees; the profile steepens them near the rim.
+    width = max(width, 0.6f * tierH);
+    float t0 = mix(0.42f, 0.02f, P.plateaus);
+    float gFloor = 0.6f * exp2(float(k0)) / P.radius;
+    // Never sharper than the mesh can show (a cliff narrower than a few cells
+    // turns into a comb of alternating top and bottom vertices).
+    width = max(width, 6.0f * texelM);
+    // Erosion gullies and spurs along the faces: ridged noise a few hundred
+    // metres across shifts the rim back and forth.
+    float g = 0.0f;
+    for (int j = 7; j <= 9; j++) {
+        OctPt og = octavePoint(k0 + j);
+        float n = gnoise(og.base, og.p, mod289f(P.seed + 431.0f + float(j)));
+        g += (1.0f - abs(n) * 2.2f) * (j == 7 ? 0.5f : j == 8 ? 0.33f : 0.17f) * octFade(P, k0 + j, texelM);
+    }
+    float h = 0.0f, steep = 0.0f, frac = 0.0f;
+    for (int i = 0; i < 2; i++) {
+        // Metres from the rim line. Floor the gradient: near the field's extrema it
+        // vanishes and the distance estimate would turn the scarp into a wall.
+        float d = (f.x - (t0 + float(i) * 0.16f)) / max(f.y, gFloor);
+        d += width * 1.1f * (g - 0.35f);
+        float u = clamp(d / width + 0.5f, 0.0f, 1.0f);
+        h += tierH * (i == 0 ? 1.0f : 0.7f) * scarpProfile(u);
+        steep = max(steep, 4.0f * u * (1.0f - u) * (1.0f - smoothstep(60.0f, 400.0f, width)));
+        if (i == 0) frac = u;
+    }
+    return vec3(h * landMask, steep * landMask, frac * landMask);
+}
+
+// Stepped strata: benches separated by steep risers, on absolute height so
+// the layers stay horizontal. amount 0..1.
+float terraced(float h, float stepH, float amount) {
+    float x = h / stepH;
+    float fl = floor(x);
+    float f = x - fl;
+    // Risers span most of a step: steep enough to read as benches, wide enough
+    // for the mesh on steeper ground.
+    float t = smoothstep(0.12f, 0.88f, f);
+    return (fl + mix(f, t, amount * 0.85f)) * stepH;
+}
+
+// Volcanic cones on a lattice of cells about radius/2^kMacro across:
+// stratovolcanoes (steep, concave) and shields (broad, low), with summit
+// craters. Returns (height m, cone mask 0..1).
+vec2 volcanoHeight(PlanetShape P, float rough, int kEnd, float texelM) {
+    if (P.volcanoes <= 0.0f) return vec2(0.0f);
+    int kv = max(P.kMacro, 3);
+    float cellM = P.radius * exp2(-float(kv));
+    // Presence must depend on the cell alone: a threshold on anything that varies
+    // across the cone (like roughness) slices volcanoes in half.
+    float density = P.volcanoes;
+    OctPt o = octavePoint(kv);
+    vec3 fl = floor(o.p);
+    vec3 c0 = o.base + fl;
+    vec3 f = o.p - fl;
+    float h = 0.0f, mask = 0.0f;
+    float relief = P.mountainHeight / 6000.0f;
+    for (int dz = -1; dz <= 1; dz++) {
+        for (int dy = -1; dy <= 1; dy++) {
+            for (int dx = -1; dx <= 1; dx++) {
+                vec3 off = vec3(float(dx), float(dy), float(dz));
+                vec3 c = c0 + off;
+                vec3 hv = hashVec(c, mod289f(P.seed + 501.0f));
+                if (hv.x > density) continue;
+                vec3 j = hashVec(c, mod289f(P.seed + 502.0f));
+                vec3 center = off + 0.2f + 0.6f * j;
+                bool shield = hv.z < 0.35f;
+                float R = shield ? 0.3f + 0.25f * hv.y : 0.12f + 0.18f * hv.y;
+                // Horizontal distance to the vent: the feature point projected onto
+                // the surface, so the planet never slices a cone off-centre.
+                vec3 dv = f - center;
+                float vz = dot(dv, o.up);
+                // Only vents near the surface: one far above or below would pop in
+                // and out as the sample crosses lattice cells. (Over a cone's
+                // footprint vz barely changes, so each cone is all there or not.)
+                float near = 1.0f - smoothstep(0.4f, 0.5f, abs(vz));
+                if (near <= 0.0f) continue;
+                float d = length(dv - o.up * vz) / R;
+                if (d >= 1.0f) continue;
+                float Hm = R * cellM * (shield ? 0.07f : 0.3f) * (0.7f + 0.6f * fract(hv.y * 7.31f));
+                Hm = min(Hm, (shield ? 12000.0f : 6500.0f) * max(relief, 0.6f));
+                float cone = shield ? (1.0f - d * d) * (1.0f - 0.3f * d) : pow(1.0f - d, 1.7f);
+                float caldera = shield ? 0.16f : 0.09f;
+                float crater = (1.0f - smoothstep(caldera * 0.55f, caldera, d)) * Hm * (shield ? 0.06f : 0.18f);
+                // Small cones are only resolved once the chunk is fine enough.
+                float res = smoothstep(2.0f, 6.0f, R * cellM / max(texelM, 1e-3f));
+                h += (Hm * cone - crater) * res * near;
+                mask = max(mask, (1.0f - d) * res * near);
+            }
+        }
+    }
+    return vec2(h, mask);
 }
 
 // Impact craters from octave kStart to kEnd: returns (height metres, mask).
@@ -91,4 +255,90 @@ float duneHeight(PlanetShape P, int kStart, int kEnd, float sandiness) {
         h += ridge * ridge * P.radius * exp2(-float(k)) * 0.06f;
     }
     return h * sandiness;
+}
+
+// Everything added to the macro elevation except rivers and craters: hills,
+// tablelands, strata, volcanoes and dunes. elev is the macro elevation (m),
+// moist 0..1, sand 0..1. Returns (height offset m, steep-rock mask, volcanic
+// mask, plateau fraction).
+vec4 surfaceRelief(PlanetShape P, float elev, float rough, float moist, float sand, int kEnd, float texelM, float valley) {
+    float mtn = clamp(rough * 1.2f - 0.1f, 0.0f, 1.0f);
+    float hm = (P.debugOff & 1) != 0 ? 1.0f : hillMultiplier(P);
+    float h = detailHeight(P, rough, mtn, kEnd, texelM, hm) * (1.0f - 0.85f * valley);
+    // Tablelands only on land, away from the sea floor.
+    bool liquidWorld = P.type == 3 || P.type == 4 || P.type == 11;
+    float landMask = liquidWorld ? smoothstep(-30.0f, 120.0f, elev) : 1.0f;
+    vec3 pl = (P.debugOff & 2) != 0 ? vec3(0.0f) : plateauHeight(P, landMask, kEnd, texelM);
+    h += pl.x * (1.0f - 0.6f * valley);
+    // Strata in dry country.
+    float arid = 1.0f - moist;
+    float tAmt = P.terraces * smoothstep(0.45f, 0.8f, arid) * clamp(0.5f + regionNoise(P, max(P.kMacro - 1, 2), 421.0f) * 1.6f, 0.0f, 1.0f);
+    tAmt *= 1.0f - smoothstep(0.25f, 0.5f, rough); // badlands and mesas, not mountain flanks
+    if ((P.debugOff & 4) != 0) tAmt = 0.0f;
+    if (tAmt > 0.0f) {
+        float stepH = mix(12.0f, 45.0f, clamp(0.5f + regionNoise(P, max(P.kMacro, 2), 422.0f) * 1.5f, 0.0f, 1.0f));
+        float fade = 1.0f - smoothstep(stepH * 0.5f, stepH * 2.0f, texelM); // only where the mesh resolves the steps
+        h = terraced(elev + h, stepH, tAmt * fade) - elev;
+    }
+    vec2 v = (P.debugOff & 8) != 0 ? vec2(0.0f) : volcanoHeight(P, rough, kEnd, texelM);
+    h += v.x * (1.0f - valley);
+    if ((P.type == 5 || P.type == 11) && (P.debugOff & 16) == 0) h += duneHeight(P, P.kMacro, kEnd, sand) * (1.0f - valley);
+    // On worlds with seas, keep land above water: hollows may dip to 30% of the
+    // macro elevation, so the coastlines and drainage of the macro map hold.
+    if (liquidWorld && elev > 0.0f) {
+        // Smooth floor: unchanged above lo + k, easing onto lo below it.
+        float lo = -0.7f * elev, k = 15.0f;
+        float d = h - lo;
+        h = lo + (d > k ? d : k * exp(d / k - 1.0f));
+    }
+    return vec4(h, max(pl.y, tAmt * 0.5f), v.y, pl.z);
+}
+
+// ---- Rivers (segments from PlanetMacro::chunkRivers, offsets from a reference
+// direction; q is the sample's offset from that same reference).
+
+// Nearest channel so far: (distance to the channel edge, distance to the centre
+// line in metres, width, water level). Start from vec4(1e30, 1e30, 0, 0).
+vec4 riverNearest(vec4 best, vec3 q, vec4 A, vec4 B, vec4 L, float radius) {
+    vec3 a = vec3(A);
+    vec3 sg = vec3(B) - a;
+    float t = clamp(dot(q - a, sg) / max(dot(sg, sg), 1e-30f), 0.0f, 1.0f);
+    float d = length(q - (a + sg * t)) * radius;
+    float w = mix(A.w, B.w, t);
+    float n = d - w * 0.5f;
+    if (n < best.x) return vec4(n, d, w, mix(L.x, L.y, t));
+    return best;
+}
+
+// How much a river valley suppresses the relief around it (0..1).
+float riverValley(vec4 best) {
+    if (best.z <= 0.0f) return 0.0f;
+    float halfW = best.z * 0.5f;
+    return 1.0f - smoothstep(halfW, halfW + max(best.z * 4.0f, 400.0f), best.y);
+}
+
+// Carve the channel: banks only ever lower the ground towards the water, and
+// cut steeper canyon walls through tablelands. Returns (height, water level, wetness).
+vec3 riverCarve(float h, float water, float macroElev, vec4 best, float plateauFrac, bool liquid) {
+    float wet = 0.0f;
+    if (best.z > 0.0f) {
+        float halfW = best.z * 0.5f;
+        bool flowing = best.w > -1e5f;
+        float level = flowing ? best.w : macroElev - 3.0f;
+        float depth = 1.5f + best.z * 0.035f;
+        // Capped so it stays within the reach that chunks collect segments for.
+        float bank = min(halfW * 2.0f + max(h - level, 0.0f) * mix(6.0f, 1.4f, plateauFrac) + 60.0f, 1500.0f);
+        if (best.y < halfW + bank) {
+            float tt = smoothstep(halfW, halfW + bank, best.y);
+            wet = 1.0f - tt;
+            if (best.y < halfW) {
+                float r = best.y / halfW;
+                h = min(h, level - depth * max(1.0f - r * r, 0.0f) - 0.3f);
+                if (flowing && liquid) water = max(water, level);
+            } else if (h > level + 0.4f) {
+                h = mix(level + 0.4f, h, tt);
+            }
+        }
+    }
+    return vec3(h, water, wet);
 }

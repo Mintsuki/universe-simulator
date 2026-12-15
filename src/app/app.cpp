@@ -1154,6 +1154,58 @@ void App::runScript() {
                 lookAt(northT * std::cos(p) + dirW * std::sin(p), &dirW);
                 attachToBody(i);
             }
+        } else if (cmd == "feature") {
+            // feature <body> <volcano|cliff|terrace|flat|hilly> <distance m> <altitude m> <pitch>:
+            // find the strongest such site on the day side (sampling the CPU relief) and look
+            // at it from <distance> to its south
+            int i;
+            std::string kind;
+            double dist, alt, pitch;
+            ss >> i >> kind >> dist >> alt >> pitch;
+            const PlanetMacro* m = world_->system ? systemRenderer_->planets()->macro(world_->system->bodies[i].id) : nullptr;
+            if (m) {
+                StarSystem& sys = *world_->system;
+                const Body& b = sys.bodies[i];
+                dvec3 sunDir;
+                sys.irradiance(b.pos, &sunDir);
+                dvec3 sb = glm::normalize(glm::inverse(b.orientation(world_->simTime)) * sunDir);
+                double slat = std::asin(sb.z) * 180.0 / PI, slon = std::atan2(sb.y, sb.x) * 180.0 / PI;
+                double best = -1e9, bl = slat, bo = slon;
+                Rng r(frame_ + 17);
+                int kEnd = planetMaxOctave(m->shape.radius) + 1;
+                int samples = kind == "volcano" ? 40000 : 6000; // cones are small targets
+                for (int k = 0; k < samples; k++) {
+                    double la = std::clamp(slat + r.range(-50, 50), -70.0, 70.0), lo = slon + r.range(-60, 60);
+                    double lr = la * PI / 180.0, orr = lo * PI / 180.0;
+                    dvec3 d(std::cos(lr) * std::cos(orr), std::cos(lr) * std::sin(orr), std::sin(lr));
+                    vec4 a0, a1;
+                    m->sample(d, a0, a1);
+                    if (m->hasSea && a0.x < 20.0f) continue;
+                    sh::OctaveSet o;
+                    sh::computeOctaves(d, o);
+                    vec4 rel = sh::surfaceRelief(o, m->shape, a0.x, a1.z, a1.y, 0.0f, kEnd, 40.0f);
+                    double score = kind == "volcano" ? rel.z : kind == "cliff" ? rel.y : kind == "terrace" ? (1.0 - a1.y) * m->shape.terraces
+                                 : kind == "flat" ? -std::abs(rel.x) - a1.z * 100.0 : rel.x;
+                    score -= std::abs(la - slat) * 0.002; // prefer well lit
+                    if (score > best) { best = score; bl = la; bo = lo; }
+                }
+                LOGI("feature %s at lat %.3f lon %.3f (score %.3f)", kind.c_str(), bl, bo, best);
+                // Height profile south to north through the site, as seen by the camera.
+                std::string prof;
+                for (int k = -20; k <= 20; k++) {
+                    double la = (bl + dist / b.radius * 180.0 / PI * k / 20.0) * PI / 180.0, lo = bo * PI / 180.0;
+                    dvec3 d(std::cos(la) * std::cos(lo), std::cos(la) * std::sin(lo), std::sin(la));
+                    char buf[48];
+                    vec4 a0, a1;
+                    m->sample(d, a0, a1);
+                    snprintf(buf, sizeof buf, "%.0f/%.0f ", m->height(d), a0.x);
+                    prof += buf;
+                }
+                LOGI("feature profile (+-%.0f m): %s", dist, prof.c_str());
+                std::ostringstream o;
+                o << "surface " << i << " " << alt << " " << (bl - dist / b.radius * 180.0 / PI) << " " << bo << " " << pitch;
+                script_.push_front(o.str());
+            }
         } else if (cmd == "landview" || cmd == "peakview") {
             // landview|peakview <body> <altitude m> <pitch>: find land (or the highest ground) on the day side
             int i;
@@ -1261,7 +1313,7 @@ void App::runScript() {
                     for (float texel : {0.0f, 5.0f, 22.0f, 43.0f, 87.0f, 174.0f, 700.0f}) {
                         int kEnd = texel > 0 ? std::min(planetMaxOctave(m->shape.radius) + 1, (int)std::floor(std::log2(m->shape.radius / (2.0 * texel))) + 1)
                                              : planetMaxOctave(m->shape.radius) + 1;
-                        float hd = sh::detailHeight(o, m->shape, b.z, std::clamp(b.z * 1.2f - 0.1f, 0.0f, 1.0f), kEnd, texel);
+                        float hd = sh::surfaceRelief(o, m->shape, a.x, b.z, b.y, 0.0f, kEnd, texel).x;
                         char buf[64];
                         snprintf(buf, sizeof buf, "t%.0f:%.1f ", texel, hd);
                         line += buf;

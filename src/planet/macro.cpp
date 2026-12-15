@@ -22,6 +22,10 @@ sh::Shape planetShape(const Body& b, int kMacro) {
     s.seed = b.surf.seed;
     s.type = (int)b.type;
     s.kMacro = kMacro;
+    s.hills = b.surf.hills;
+    s.plateaus = b.surf.plateaus;
+    s.terraces = b.surf.terraces;
+    s.volcanoes = b.surf.volcanoes;
     return s;
 }
 
@@ -292,7 +296,7 @@ void PlanetMacro::sample(const dvec3& dir, vec4& o0, vec4& o1) const {
     o1 = vec4(s1);
 }
 
-double PlanetMacro::height(const dvec3& dir, double* water, float texelM, int kLimit) const {
+double PlanetMacro::height(const dvec3& dir, double* water, float texelM, int kLimit, bool withRivers) const {
     vec4 m0, m1;
     sample(dir, m0, m1);
     sh::OctaveSet o;
@@ -300,19 +304,46 @@ double PlanetMacro::height(const dvec3& dir, double* water, float texelM, int kL
     int kEnd = planetMaxOctave(shape.radius) + 1;
     if (texelM > 0) kEnd = std::clamp(std::min(kEnd, (int)std::floor(std::log2(shape.radius / (2.0 * texelM))) + 1), kMacro, sh::NOCT);
     kEnd = std::min(kEnd, kLimit);
-    double h = m0.x;
-    h += sh::detailHeight(o, shape, m1.z, std::clamp(m1.z * 1.2f - 0.1f, 0.0f, 1.0f), kEnd, texelM);
-    if (shape.craterDensity > 0) h += sh::craterHeight(o, shape, shape.kMacro, kEnd, texelM).x;
-    if (water) {
-        double w = hasSea ? 0.0 : -1e9;
-        if (m0.z > 0.5f) w = std::max(w, (double)m0.y);
-        *water = w;
+
+    // The nearest river channel, from the same segments the GPU chunks get.
+    vec4 river(1e30f, 1e30f, 0.0f, 0.0f);
+    if (withRivers && hydrology && !rivers.empty()) {
+        std::lock_guard<std::mutex> lock(riverCacheMutex);
+        int face;
+        double a, b;
+        sphereToCube(dir, face, a, b);
+        double cell = 1000.0 / shape.radius; // reuse the list within ~1 km
+        if (face != riverCacheFace || std::abs(a - riverCacheA) > cell || std::abs(b - riverCacheB) > cell || texelM != riverCacheTexel) {
+            double span = 12000.0 / shape.radius;
+            riverCacheFace = face;
+            riverCacheA = a;
+            riverCacheB = b;
+            riverCacheRef = cubeToSphere(face, a, b);
+            riverCacheTexel = texelM;
+            // Subdivided like the finest chunks, which are what the camera stands on.
+            // Width cut-off and meander subdivision as in a chunk of this texel size
+            // (the finest chunks, which the camera stands on, when texelM is 0).
+            double chunkM = texelM > 0.0f ? 64.0 * texelM * 1.41 : 25.0;
+            chunkRivers(face, a - span, a + span, b - span, b + span, texelM, riverCacheRef, shape.radius, riverCache, chunkM);
+        }
+        vec3 q = vec3(dir - riverCacheRef);
+        for (const GpuRiverSeg& s : riverCache) river = sh::riverNearest(river, q, s.a, s.b, s.lv, shape.radius);
     }
-    return h;
+    float valley = sh::riverValley(river);
+
+    float sand = (shape.type == 5 || shape.type == 11) ? std::clamp(m1.w * 1.5f - 0.2f, 0.0f, 1.0f) : 0.0f;
+    vec4 rel = sh::surfaceRelief(o, shape, m0.x, m1.z, m1.y, sand, kEnd, texelM, valley);
+    float h = m0.x + rel.x;
+    if (shape.craterDensity > 0) h += sh::craterHeight(o, shape, shape.kMacro, kEnd, texelM).x;
+    float w = hasSea ? 0.0f : -1e6f;
+    if (m0.z > 0.5f) w = std::max(w, m0.y);
+    vec3 carved = sh::riverCarve(h, w, m0.x, river, rel.w, hasSea);
+    if (water) *water = carved.y > -1e5f ? carved.y : -1e9;
+    return carved.x;
 }
 
 void PlanetMacro::chunkRivers(int face, double a0, double a1, double b0, double b1, double texelM, const dvec3& c,
-                              double radius, std::vector<GpuRiverSeg>& out) const {
+                              double radius, std::vector<GpuRiverSeg>& out, double subdivChunk) const {
     out.clear();
     if (rivers.empty()) return;
     const double lo = -1.2, hi = 1.2;
@@ -339,12 +370,14 @@ void PlanetMacro::chunkRivers(int face, double a0, double a1, double b0, double 
     for (uint32_t si : keep) {
         const RiverSeg& r = rivers[si];
         double segLen = std::acos(std::clamp(glm::dot(r.p0, r.p1), -1.0, 1.0)) * radius;
-        double reach = (std::max(r.w0, r.w1) * 3.0 + 1500.0) / radius;
+        // Everything a channel influences: its valley (half width + max(4w, 400 m))
+        // and its banks (up to 1.5 km), so neighbouring chunks agree.
+        double reach = (std::max(r.w0, r.w1) * 5.0 + 1600.0) / radius;
         // Quick reject using the segment's bounding cap.
         dvec3 mid = glm::normalize(r.p0 + r.p1);
         double dm = std::acos(std::clamp(glm::dot(mid, c), -1.0, 1.0));
         if (dm > capR + segLen / radius * 0.75 + reach) continue;
-        double chunkSize = capR * 2.0 * radius;
+        double chunkSize = subdivChunk > 0.0 ? subdivChunk : capR * 2.0 * radius;
         int nsub = (int)std::clamp(segLen / std::max(chunkSize * 0.2, texelM * 3.0), 1.0, 48.0);
         Rng rr(r.seed);
         double m1 = rr.range(-1, 1), m2 = rr.range(-1, 1);

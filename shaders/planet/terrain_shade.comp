@@ -10,12 +10,13 @@ layout(rgba32f, binding = 3) uniform writeonly image2DArray oP;    // pos rel. r
 layout(r32f, binding = 4) uniform writeonly image2DArray oW;       // water level
 layout(rgba8_snorm, binding = 5) uniform writeonly image2DArray oN; // normal, roughness
 layout(rgba8, binding = 6) uniform writeonly image2DArray oM;      // temp, moisture, extra, crater
-layout(rgba8, binding = 7) uniform writeonly image2DArray oM2;     // wet, sand, -, -
+layout(rgba8, binding = 7) uniform writeonly image2DArray oM2;     // wet, sand, steep rock, volcanic
 
 uniform int uLayer;
 uniform vec3 uDir0;
 uniform float uRadius;
 uniform int uNoLift;
+uniform int uType;
 
 void main() {
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
@@ -35,5 +36,7 @@ void main() {
     imageStore(oN, ivec3(gid, uLayer), vec4(n, m.w * 2.0 - 1.0));
     float t01 = clamp((m.y + 80.0) / 160.0, 0.0, 1.0);
     imageStore(oM, ivec3(gid, uLayer), vec4(t01, clamp(m.z, 0.0, 1.0), clamp(m2.x, 0.0, 1.0), clamp(m2.y, 0.0, 1.0)));
-    imageStore(oM2, ivec3(gid, uLayer), vec4(clamp(m2.z, 0.0, 1.0), clamp(m2.w, 0.0, 1.0), 0.0, 0.0));
+    float sand = (uType == 5 || uType == 11) ? clamp(m2.x * 1.5 - 0.2, 0.0, 1.0) : 0.0;
+    float steep = floor(m2.w) / 255.0, volc = fract(m2.w) * 256.0 / 255.0;
+    imageStore(oM2, ivec3(gid, uLayer), vec4(clamp(m2.z, 0.0, 1.0), sand, clamp(steep, 0.0, 1.0), clamp(volc, 0.0, 1.0)));
 }

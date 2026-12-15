@@ -180,8 +180,9 @@ void PlanetRenderer::upload(PlanetGpu& pg) {
         n->size = 2;
         n->dir0 = cubeToSphere(f, 0, 0);
         n->angRadius = std::acos(glm::dot(cubeToSphere(f, 1, 1), n->dir0));
+        // The macro range plus room for volcanoes and tablelands on top of it.
         n->hCenter = (m.minH + m.maxH) * 0.5f;
-        n->hRange = (m.maxH - m.minH) * 0.5f + 2000.0f;
+        n->hRange = (m.maxH - m.minH) * 0.5f + 2000.0f + m.shape.mountainHeight * 2.4f;
         pg.roots[f] = std::move(n);
     }
     pg.uploaded = true;
@@ -211,9 +212,10 @@ void PlanetRenderer::makeChildren(TerrainNode* n, const PlanetMacro* m, double R
         double arc = ar * 2.0 * R;
         if (m) {
             double water;
-            double h = m->height(c->dir0, &water);
+            double h = m->height(c->dir0, &water, 0.0f, 99, false);
             c->hCenter = (float)std::max(h, water);
-            c->hRange = (float)std::clamp(arc * 0.3 + 40.0, 60.0, (double)(m->maxH - m->minH) + 2000.0);
+            // Generous enough for cliffs and volcano flanks within the chunk.
+            c->hRange = (float)std::clamp(arc * 0.5 + 60.0, 80.0, (double)(m->maxH - m->minH) + 2000.0 + m->shape.mountainHeight * 2.4);
         }
         n->child[i] = std::move(c);
     }
@@ -319,6 +321,11 @@ void PlanetRenderer::generate(Renderer& r, PlanetGpu& pg, const Body& b, Terrain
     gen_.set("uSeed", (float)(m.shape.seed % 289u));
     gen_.set("uType", m.shape.type);
     gen_.set("uKMacro", m.kMacro);
+    gen_.set("uHills", m.shape.hills);
+    gen_.set("uPlateaus", m.shape.plateaus);
+    gen_.set("uTerraces", m.shape.terraces);
+    gen_.set("uVolcanoes", m.shape.volcanoes);
+    gen_.set("uGeoDebug", getenv("GEO_DEBUG") ? atoi(getenv("GEO_DEBUG")) : 0);
     gen_.set("uLiquid", b.surf.liquid != 0 && b.surf.waterFraction > 0 ? b.surf.liquid : 0);
     gen_.set("uMacro0", 0);
     gen_.set("uMacro1", 1);
@@ -339,6 +346,7 @@ void PlanetRenderer::generate(Renderer& r, PlanetGpu& pg, const Body& b, Terrain
     shade_.set("uDir0", vec3(n->dir0));
     shade_.set("uRadius", (float)R);
     shade_.set("uNoLift", getenv("NO_LIFT") ? 1 : 0);
+    shade_.set("uType", m.shape.type);
     for (int i = 0; i < 3; i++) glBindImageTexture(i, scratch_[i].id, 0, GL_FALSE, sl, GL_READ_ONLY, GL_RGBA32F);
     glBindImageTexture(3, poolP_.id, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_RGBA32F);
     glBindImageTexture(4, poolW_.id, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_R32F);

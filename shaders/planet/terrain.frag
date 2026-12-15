@@ -50,7 +50,7 @@ float dnoise(vec3 np, float L) { return texture(uNoise3D, np / (L * 16.0)).r; }
 vec3 dnoise3(vec3 np, float L) { return texture(uNoise3D, np / (L * 16.0)).rgb; }
 
 vec3 landAlbedo(float temp, float moist, float extra, float crater, float wet, float sand, float slope, float h,
-                float rough, vec3 np, float dist, vec3 up, vec3 pa) {
+                float rough, vec3 np, float dist, vec3 up, vec3 pa, float steep, float volc) {
     float n1 = dnoise(np, 64.0), n2 = dnoise(np, 16.0), n3 = dnoise(np, 4.0);
     float fine = mix(0.5, n3, 1.0 - smoothstep(300.0, 1500.0, dist));
     float mid = mix(0.5, n2, 1.0 - smoothstep(1500.0, 8000.0, dist));
@@ -107,7 +107,27 @@ vec3 landAlbedo(float temp, float moist, float extra, float crater, float wet, f
         c = mix(rock, uSand, clamp(sand * 1.2 + var * 0.3, 0.0, 1.0));
     }
     // Rock shows through on steep slopes.
-    c = mix(c, rock, smoothstep(0.3, 0.55, slope));
+    float rockAmt = smoothstep(0.3, 0.55, slope);
+    c = mix(c, rock, rockAmt);
+    // Layered strata on cliffs, mesas and terrace risers: bands on absolute
+    // height, gently warped, faded out before they would alias.
+    float bandFade = 1.0 - smoothstep(1500.0, 7000.0, dist);
+    float strataW = rockAmt * clamp(steep * 1.6, 0.0, 1.0) * bandFade; // escarpments and terraces only
+    if (strataW > 0.0) {
+        // Beds of uneven thickness: a slow wobble of the layer phase.
+        float bh = h + (coarse - 0.5) * 10.0 + (mid - 0.5) * 3.0;
+        float ph = bh * 0.11 + sin(bh * 0.023) * 2.0;
+        float b1 = smoothstep(0.35, 0.65, fract(ph)), b2 = sin(bh * 0.037 + 1.3) * 0.5 + 0.5;
+        vec3 strata = mix(uRock2, uRock, b2);
+        strata = mix(strata, mix(uSand, uRock, 0.4), b1 * 0.5);
+        strata *= 0.88 + 0.24 * b1;
+        c = mix(c, strata, strataW);
+    }
+    // Volcanic cones: dark basalt and ash towards the summit.
+    if (volc > 0.0) {
+        vec3 basalt = vec3(0.075, 0.07, 0.065) * (0.85 + var * 0.6);
+        c = mix(c, basalt, smoothstep(0.45, 0.85, volc) * (uType == 3 || uType == 4 ? 0.75 : 0.9));
+    }
     // Snow and ice caps.
     float snowLine = -2.0 + var * 6.0 - uIceCap * 25.0;
     if (uType == 5) snowLine = -70.0 + uIceCap * 40.0 + var * 10.0;
@@ -128,7 +148,7 @@ void main() {
     vec4 M2 = texture(uPoolM2, uvl);
     float temp = M.x * 160.0 - 80.0;
     float moist = M.y, extra = M.z, crater = M.w;
-    float wet = M2.x, sand = M2.y;
+    float wet = M2.x, sand = M2.y, steep = M2.z, volc = M2.w;
     float rough = nr.w * 0.5 + 0.5;
 
     vec3 posAbs = uCamBody + vBodyRel;
@@ -203,7 +223,7 @@ void main() {
             color = mix(color, iceC / PI * E * max(dot(up, L), 0.0) + iceC * amb, ice);
         }
     } else {
-        vec3 alb = landAlbedo(temp, moist, extra, crater, wet, sand, slope, h, rough, np, dist, up, posAbs);
+        vec3 alb = landAlbedo(temp, moist, extra, crater, wet, sand, slope, h, rough, np, dist, up, posAbs, steep, volc);
         // Wet soil near rivers is darker.
         alb *= 1.0 - 0.25 * wet * float(uLiquid == 1);
         float ndl = max(dot(N, L), 0.0) * smoothstep(-0.05, 0.05, muSun);
@@ -226,7 +246,7 @@ void main() {
         vec3 dc = vec3(0.0);
         if (uDebug == 1) dc = mix(vec3(0.6, 0.3, 0.1), vec3(0.1, 0.4, 1.0), moist);
         else if (uDebug == 2) dc = mix(vec3(0.1, 0.2, 1.0), vec3(1.0, 0.2, 0.05), clamp((temp + 30.0) / 70.0, 0.0, 1.0));
-        else if (uDebug == 3) dc = isWater ? vec3(0.0, 0.1, 0.4) : landAlbedo(temp, moist, extra, crater, wet, sand, slope, h, rough, np, dist, up, posAbs);
+        else if (uDebug == 3) dc = isWater ? vec3(0.0, 0.1, 0.4) : landAlbedo(temp, moist, extra, crater, wet, sand, slope, h, rough, np, dist, up, posAbs, steep, volc);
         else if (uDebug == 4) dc = N * 0.5 + 0.5;
         else if (uDebug == 5) dc = isWater ? vec3(0.0, 0.0, 0.3) : vec3(fract(h / 500.0), clamp(h / 5000.0, 0.0, 1.0), wet);
         else if (uDebug == 6) {

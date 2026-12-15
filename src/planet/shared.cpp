@@ -1,6 +1,7 @@
 // Compiles the GLSL shared noise/terrain code as C++ (see shaders/common).
 #include "planet/shared.h"
 #include <cmath>
+#include <cstdlib>
 
 namespace sh {
 namespace glsl {
@@ -16,6 +17,7 @@ OctPt octavePoint(int k) {
     OctPt o;
     o.base = tlOct->base[k];
     o.p = tlOct->frac[k];
+    o.up = tlOct->up[k % 3];
     return o;
 }
 } // namespace glsl
@@ -36,6 +38,7 @@ const mat3& octaveRotation(int i) {
 void computeOctaves(const dvec3& dir, OctaveSet& out) {
     dmat3 R[3] = {dmat3(octaveRotation(0)), dmat3(octaveRotation(1)), dmat3(octaveRotation(2))};
     dvec3 rd[3] = {R[0] * dir, R[1] * dir, R[2] * dir};
+    for (int i = 0; i < 3; i++) out.up[i] = vec3(glm::normalize(rd[i]));
     double s = 1.0;
     for (int k = 0; k < NOCT; k++) {
         dvec3 q = rd[k % 3] * s;
@@ -56,12 +59,25 @@ static glsl::PlanetShape conv(const Shape& s) {
     p.seed = (float)(s.seed % 289u);
     p.type = s.type;
     p.kMacro = s.kMacro;
+    p.hills = s.hills;
+    p.plateaus = s.plateaus;
+    p.terraces = s.terraces;
+    p.volcanoes = s.volcanoes;
+    static const int dbg = getenv("GEO_DEBUG") ? atoi(getenv("GEO_DEBUG")) : 0;
+    p.debugOff = dbg;
     return p;
 }
 
-float detailHeight(const OctaveSet& o, const Shape& s, float rough, float mtn, int kEnd, float texelM) {
+vec4 surfaceRelief(const OctaveSet& o, const Shape& s, float elev, float rough, float moist, float sand, int kEnd,
+                   float texelM, float valley) {
     glsl::tlOct = &o;
-    return glsl::detailHeight(conv(s), rough, mtn, kEnd, texelM);
+    return glsl::surfaceRelief(conv(s), elev, rough, moist, sand, kEnd, texelM, valley);
+}
+
+vec4 riverNearest(vec4 best, vec3 q, vec4 a, vec4 b, vec4 lv, float radius) { return glsl::riverNearest(best, q, a, b, lv, radius); }
+float riverValley(vec4 best) { return glsl::riverValley(best); }
+vec3 riverCarve(float h, float water, float macroElev, vec4 best, float plateauFrac, bool liquid) {
+    return glsl::riverCarve(h, water, macroElev, best, plateauFrac, liquid);
 }
 
 vec2 craterHeight(const OctaveSet& o, const Shape& s, int kStart, int kEnd, float texelM) {

@@ -107,7 +107,15 @@ planet's ocean fraction. Hydrology then runs:
   prevailing winds with rain shadows
 
 The resulting river network is carved into the terrain, with meanders and with
-widths that grow downstream. The surface is a cube-sphere quadtree whose chunks
+widths that grow downstream.
+
+On top of that, every planet gets its own geology mix, and regional fields vary
+it from place to place: plains that range from nearly flat to tall hill
+country, tablelands bounded by escarpments (sheer cliffs or gentle scarps, with
+gullies and talus aprons), stepped strata and mesas in dry country, volcanic
+cones (steep stratovolcanoes and broad shields, with summit craters, some
+rising from the sea as islands), and on desert worlds dunes. Rivers cut
+canyons where they cross tablelands. The surface is a cube-sphere quadtree whose chunks
 are generated on the GPU with compute shaders, adding fractal detail down to
 about a metre.
 
@@ -151,6 +159,7 @@ select I                  nearstar K                goto / wait_travel
 ship                      circularize               info
 debug N                   ui 0|1                    quit
 lod PIXELS                bodyframe I X Y Z QW QX QY QZ
+feature I KIND DIST ALT PITCH  (KIND: volcano, cliff, terrace, flat, hilly)
 fly X Y Z FRAMES          (hold movement keys: x right, y up, z back)
 ```
 
