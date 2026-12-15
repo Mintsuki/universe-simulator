@@ -87,6 +87,8 @@ private:
     float mouseDownX_ = 0, mouseDownY_ = 0;
     bool mouseDragged_ = false;
     double pendingYaw_ = 0, pendingPitch_ = 0;  // mouse look, applied in updateCamera
+    double pendingOrbitX_ = 0, pendingOrbitY_ = 0;  // right-drag orbit around the selection
+    int dragButton_ = 0;
 
     // Travel animation
     struct Travel {

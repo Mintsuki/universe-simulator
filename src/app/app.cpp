@@ -267,11 +267,23 @@ void App::computeScaleDistance() {
 }
 
 void App::applyMouseLook() {
-    if (pendingYaw_ == 0 && pendingPitch_ == 0) return;
-    if (!travel_.active)
+    if ((pendingYaw_ != 0 || pendingPitch_ != 0) && !travel_.active)
         cam_.orient = glm::normalize(cam_.orient * glm::angleAxis(pendingYaw_, dvec3(0, 1, 0)) *
                                      glm::angleAxis(pendingPitch_, dvec3(1, 0, 0)));
     pendingYaw_ = pendingPitch_ = 0;
+
+    if ((pendingOrbitX_ != 0 || pendingOrbitY_ != 0) && !travel_.active && !shipMode_ && sel_.kind != Selection::None) {
+        // Swing the camera around the selection about the camera's own up and right
+        // axes; position and view turn together so the target stays put on screen
+        // and at the same distance. Dragging right turns the object to the right.
+        BigPos target = selectionPos();
+        dvec3 rel = cam_.pos - target;
+        dquat r = glm::angleAxis(-pendingOrbitX_, cam_.orient * dvec3(0, 1, 0)) *
+                  glm::angleAxis(-pendingOrbitY_, cam_.orient * dvec3(1, 0, 0));
+        cam_.pos = target + r * rel;
+        cam_.orient = glm::normalize(r * cam_.orient);
+    }
+    pendingOrbitX_ = pendingOrbitY_ = 0;
 }
 
 void App::updateCamera(double dt) {
@@ -307,7 +319,7 @@ void App::updateCamera(double dt) {
         if (keys[SDL_SCANCODE_S]) move.z += 1;
         if (keys[SDL_SCANCODE_A]) move.x -= 1;
         if (keys[SDL_SCANCODE_D]) move.x += 1;
-        if (keys[SDL_SCANCODE_R] || keys[SDL_SCANCODE_SPACE] * 0) move.y += 1;
+        if (keys[SDL_SCANCODE_R]) move.y += 1;
         if (keys[SDL_SCANCODE_F]) move.y -= 1;
         if (keys[SDL_SCANCODE_Q]) roll += 1;
         if (keys[SDL_SCANCODE_E]) roll -= 1;
@@ -376,28 +388,38 @@ void App::handleEvent(const SDL_Event& e) {
     case SDL_EVENT_QUIT: running_ = false; break;
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
         if (io.WantCaptureMouse) break;
-        if (e.button.button == SDL_BUTTON_LEFT || e.button.button == SDL_BUTTON_RIGHT) {
+        if ((e.button.button == SDL_BUTTON_LEFT || e.button.button == SDL_BUTTON_RIGHT) && !mouseLook_) {
             mouseLook_ = true;
+            dragButton_ = e.button.button;
             mouseDragged_ = false;
             mouseDownX_ = e.button.x;
             mouseDownY_ = e.button.y;
         }
         break;
     case SDL_EVENT_MOUSE_BUTTON_UP:
-        if (mouseLook_ && !mouseDragged_ && e.button.button == SDL_BUTTON_LEFT) pick(e.button.x, e.button.y);
-        if (mouseLook_ && !mouseDragged_ && e.button.button == SDL_BUTTON_LEFT && e.button.clicks == 2 && sel_.kind != Selection::None)
+        if (!mouseLook_ || e.button.button != dragButton_) break;
+        if (!mouseDragged_ && e.button.button == SDL_BUTTON_LEFT) pick(e.button.x, e.button.y);
+        if (!mouseDragged_ && e.button.button == SDL_BUTTON_LEFT && e.button.clicks == 2 && sel_.kind != Selection::None)
             startGoto();
         mouseLook_ = false;
         break;
     case SDL_EVENT_MOUSE_MOTION:
-        if (mouseLook_ && (e.motion.state & (SDL_BUTTON_LMASK | SDL_BUTTON_RMASK))) {
+        if (mouseLook_ && (e.motion.state & SDL_BUTTON_MASK(dragButton_))) {
             if (std::abs(e.motion.x - mouseDownX_) + std::abs(e.motion.y - mouseDownY_) > 3) mouseDragged_ = true;
             if (mouseDragged_ && !travel_.active) {
                 // Accumulated here and applied after the camera is re-attached to its
                 // reference frame, which would otherwise overwrite the rotation.
-                double s = cam_.fovY / std::max(height_, 1);
-                pendingYaw_ -= e.motion.xrel * s;
-                pendingPitch_ -= e.motion.yrel * s;
+                // Right drag orbits the selection (not in ship mode, where it would
+                // teleport the craft); left drag turns the view, dragging the sky along.
+                if (dragButton_ == SDL_BUTTON_RIGHT && sel_.kind != Selection::None && !shipMode_) {
+                    double k = 3.0 / std::max(height_, 1);
+                    pendingOrbitX_ += e.motion.xrel * k;
+                    pendingOrbitY_ += e.motion.yrel * k;
+                } else {
+                    double s = cam_.fovY / std::max(height_, 1);
+                    pendingYaw_ += e.motion.xrel * s;
+                    pendingPitch_ += e.motion.yrel * s;
+                }
             }
         }
         break;
@@ -955,7 +977,8 @@ void App::drawUi() {
     if (showHelp_) {
         ImGui::Begin("Controls", &showHelp_, ImGuiWindowFlags_AlwaysAutoResize);
         ImGui::TextUnformatted(
-            "Mouse drag            look around\n"
+            "Left drag             look around\n"
+            "Right drag            orbit the selection\n"
             "Left click            select object (double click: go to)\n"
             "W A S D / R F         move forward/left/back/right, up/down\n"
             "Q / E                 roll\n"

@@ -38,7 +38,8 @@ universe. It can also be changed at run time in the settings window (F2).
 
 | Input | Action |
 |---|---|
-| Mouse drag (left or right) | Look around |
+| Left drag | Look around (the sky follows the mouse) |
+| Right drag | Orbit around the selected object (looks around when nothing is selected or in ship mode) |
 | Left click | Select a galaxy, star, planet or moon (double click: go to it) |
 | W A S D, R F | Move forward/left/back/right, up/down |
 | Q / E | Roll |
