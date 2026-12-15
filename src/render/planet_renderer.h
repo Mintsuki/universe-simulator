@@ -72,8 +72,9 @@ public:
     }
     int lastDrawn = 0, lastGenerated = 0;
     int poolUsed() const { return POOL - (int)free_.size(); }
+    static int poolSize() { return POOL; }
 
-    float lodPixels = 420.0f;
+    float lodPixels = 640.0f; // split chunks wider than this on screen (64 cells each)
     int debugMode = 0;
     int chunkBudget = 24;
     int chunksDrawn = 0;

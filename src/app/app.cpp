@@ -793,7 +793,7 @@ void App::drawUi() {
     ImGui::Text("%.0f fps (%.1f ms)  stars %zu  F1 help, F2 settings", fps_, frameMs_, world_->stars.starCount());
     if (auto* pr = systemRenderer_->planets())
         if (world_->system && (pr->lastDrawn > 0 || pr->pendingMacros() > 0))
-            ImGui::TextDisabled("terrain: %d chunks drawn, %d generated, pool %d/1024%s", pr->lastDrawn, pr->lastGenerated, pr->poolUsed(),
+            ImGui::TextDisabled("terrain: %d chunks drawn, %d generated, pool %d/%d%s", pr->lastDrawn, pr->lastGenerated, pr->poolUsed(), PlanetRenderer::poolSize(),
                                 pr->pendingMacros() ? ", generating planet..." : "");
     ImGui::End();
 
@@ -969,6 +969,12 @@ void App::drawUi() {
         ImGui::SliderFloat("Star brightness", &starBrightness_, 0.0f, 3.0f);
         ImGui::SliderFloat("Galaxy brightness", &galaxyRenderer_.gain, 0.0f, 5.0f);
         ImGui::SliderFloat("Bloom", &renderer_.bloomStrength, 0.0f, 0.3f);
+        if (systemRenderer_ && systemRenderer_->planets()) {
+            // Chunks split when wider than this many pixels (64 grid cells each).
+            float detail = 1000.0f / systemRenderer_->planets()->lodPixels;
+            if (ImGui::SliderFloat("Terrain detail", &detail, 0.6f, 3.0f, "%.2f"))
+                systemRenderer_->planets()->lodPixels = 1000.0f / detail;
+        }
         ImGui::Checkbox("Orbits (O)", &systemRenderer_->showOrbits);
         float fov = (float)(cam_.fovY * 180.0 / PI);
         if (ImGui::SliderFloat("Field of view", &fov, 5, 120)) cam_.fovY = fov * PI / 180.0;
@@ -1008,6 +1014,19 @@ void App::saveScreenshot(const std::string& path) {
     for (int y = 0; y < height_; y++)
         memcpy(&flipped[(size_t)y * width_ * 4], &px[(size_t)(height_ - 1 - y) * width_ * 4], (size_t)width_ * 4);
     for (size_t i = 3; i < flipped.size(); i += 4) flipped[i] = 255;
+    if (path.size() > 4 && path.compare(path.size() - 4, 4, ".ppm") == 0) {
+        // Uncompressed, for frame-by-frame comparisons in tests.
+        FILE* f = fopen(path.c_str(), "wb");
+        if (!f) {
+            LOGE("failed to save %s", path.c_str());
+            return;
+        }
+        fprintf(f, "P6\n%d %d\n255\n", width_, height_);
+        for (size_t i = 0; i < flipped.size(); i += 4) fwrite(&flipped[i], 1, 3, f);
+        fclose(f);
+        LOGI("saved %s", path.c_str());
+        return;
+    }
     if (stbi_write_png(path.c_str(), width_, height_, 4, flipped.data(), width_ * 4)) LOGI("saved %s", path.c_str());
     else LOGE("failed to save %s", path.c_str());
 }
@@ -1093,6 +1112,21 @@ void App::runScript() {
                 s.id = b.id;
                 s.body = i;
                 select(s);
+            }
+        } else if (cmd == "bodyframe") {
+            // bodyframe <index> <x y z> <qw qx qy qz>: exact camera position and rotation in the
+            // body's rotating frame (as stored in camLocalPos_/camLocalRot_), for reproducing a view
+            int i;
+            dvec3 p;
+            dquat rq;
+            ss >> i >> p.x >> p.y >> p.z >> rq.w >> rq.x >> rq.y >> rq.z;
+            if (world_->system && i >= 0 && i < (int)world_->system->bodies.size()) {
+                StarSystem& sys = *world_->system;
+                dquat q = sys.bodies[i].orientation(world_->simTime);
+                cam_.pos = sys.bodyPos(i) + q * p;
+                cam_.orient = glm::normalize(q * rq);
+                cam_.vel = dvec3(0);
+                attachToBody(i);
             }
         } else if (cmd == "surface") {
             // surface <index> <altitude m> <lat> <lon> <pitch deg>: stand above terrain looking at the horizon
@@ -1301,7 +1335,12 @@ void App::runScript() {
             ss >> d;
             if (systemRenderer_->planets()) systemRenderer_->planets()->debugMode = d;
         }
-        else if (cmd == "settings") {
+        else if (cmd == "lod") {
+            // lod <pixels>: terrain chunk split threshold
+            float px;
+            ss >> px;
+            if (systemRenderer_ && systemRenderer_->planets()) systemRenderer_->planets()->lodPixels = px;
+        } else if (cmd == "settings") {
             int u;
             ss >> u;
             showSettings_ = u != 0;

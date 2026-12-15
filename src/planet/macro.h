@@ -35,6 +35,7 @@ public:
     bool hydrology = false;
     bool hasSea = false;
     float minH = 0, maxH = 0;
+    float minSurf = 0;     // lowest rendered surface: max(ground, water), before detail
     sh::Shape shape;
     // Interleaved RGBA, (6 * S * S) texels each, with PAD texels of border per face.
     std::vector<float> d0; // elevation, water level, lake mask, river flow

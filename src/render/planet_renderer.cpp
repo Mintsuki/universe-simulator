@@ -459,8 +459,9 @@ void PlanetRenderer::renderBody(Renderer& r, const FrameView& v, const StarSyste
     dvec3 camBody = Ri * (-bodyRel);
     double D = glm::length(camBody);
     double R = b.radius;
-    double minH = std::min((double)m.minH, 0.0) - 200.0, maxH = m.maxH + 1500.0;
-    double Rmin = R + minH, Rmax = R + maxH;
+    // Horizon occluder: a sphere certainly inside the rendered surface (water
+    // counts as surface), with an allowance for detail noise below the macro map.
+    const double Rocc = R + std::min((double)m.minSurf, (double)m.maxH) - 1500.0;
     double pxAngle = 2.0 * std::tan(v.fovY * 0.5) / v.height;
     int maxLevel = (int)std::ceil(std::log2(PI * R / (2.0 * 64.0 * 0.6)));
     maxLevel = std::clamp(maxLevel, 4, 22);
@@ -477,52 +478,73 @@ void PlanetRenderer::renderBody(Renderer& r, const FrameView& v, const StarSyste
 
     std::vector<TerrainNode*> draw;
     std::vector<std::pair<double, TerrainNode*>> requests;
+    const double horCam = D > Rocc ? std::acos(std::min(Rocc / D, 1.0)) : 0.0;
+    // Hidden behind the horizon or outside the view frustum: such a node needs
+    // no data at all, so its parent does not wait for it.
+    auto culled = [&](const TerrainNode* n) {
+        if (D > Rocc) {
+            double camAng = std::acos(std::clamp(glm::dot(camBody / D, n->dir0), -1.0, 1.0));
+            double top = R + n->hCenter + n->hRange;
+            double hor = horCam + (top > Rocc ? std::acos(Rocc / top) : 0.0);
+            if (camAng - n->angRadius > hor) return true;
+        }
+        dvec3 rc = n->dir0 * (R + n->hCenter) - camBody;
+        double rad = n->angRadius * (R + n->hCenter) + n->hRange;
+        for (auto& p : planes)
+            if (glm::dot(rc, p) < -rad) return true;
+        return false;
+    };
+    // Every visible node on the way to a drawn one is marked as used, so the
+    // pool never evicts the fallback a parent needs; evicting one used to make
+    // its parent drop all of its finer descendants, which were then evicted in
+    // turn and rebuilt, over and over (flickering terrain at low altitude).
     std::function<void(TerrainNode*)> visit = [&](TerrainNode* n) {
         n->lastVisited = frame_;
-        if (D > Rmin) {
-            double camAng = std::acos(std::clamp(glm::dot(camBody / D, n->dir0), -1.0, 1.0));
-            double hor = std::acos(std::min(Rmin / D, 1.0)) + std::acos(std::min(Rmin / Rmax, 1.0));
-            if (camAng - n->angRadius > hor) return;
-        }
-        dvec3 c = n->dir0 * (R + n->hCenter);
-        double rad = n->angRadius * (R + n->hCenter) + n->hRange;
-        dvec3 rc = c - camBody;
-        for (auto& p : planes)
-            if (glm::dot(rc, p) < -rad) return;
-        double dist = std::max(glm::length(rc) - rad, 1.0);
+        n->lastUsed = frame_;
+        // LOD distance: from the chunk's horizontal extent at its centre height. The
+        // vertical allowance in hRange is meant for culling; counting it here made
+        // every small chunk within ~200 m split to the finest level.
+        dvec3 rc = n->dir0 * (R + n->hCenter) - camBody;
+        double dist = std::max(glm::length(rc) - n->angRadius * (R + n->hCenter), 1.0);
         double arc = n->angRadius * 2.0 * R;
         double px = arc / dist / pxAngle;
         bool wantSplit = px > lodPixels && n->level < maxLevel;
+        bool vis[4] = {false, false, false, false};
         auto childrenReady = [&]() {
             if (!n->child[0]) return false;
-            for (auto& ch : n->child)
-                if (ch->layer < 0) return false;
+            for (int i = 0; i < 4; i++) {
+                vis[i] = !culled(n->child[i].get());
+                if (vis[i] && n->child[i]->layer < 0) return false;
+            }
             return true;
         };
         if (wantSplit) {
             if (!n->child[0]) makeChildren(n, pg.macro.get(), R);
             if (childrenReady()) {
-                for (auto& ch : n->child) visit(ch.get());
+                for (int i = 0; i < 4; i++)
+                    if (vis[i]) visit(n->child[i].get());
                 return;
             }
             for (auto& ch : n->child) {
+                if (culled(ch.get())) continue;
                 if (ch->layer < 0) requests.push_back({ch->level * 1e9 + dist, ch.get()});
                 else ch->lastUsed = frame_; // siblings waiting for the rest
             }
         }
         if (n->layer >= 0) {
             draw.push_back(n);
-            n->lastUsed = frame_;
         } else {
             requests.push_back({n->level * 1e9 + dist - 1e8, n});
             if (childrenReady())
-                for (auto& ch : n->child) visit(ch.get());
+                for (int i = 0; i < 4; i++)
+                    if (vis[i]) visit(n->child[i].get());
         }
     };
     // Roots must always exist.
     for (auto& root : pg.roots)
         if (root->layer < 0) generate(r, pg, b, root.get());
-    for (auto& root : pg.roots) visit(root.get());
+    for (auto& root : pg.roots)
+        if (!culled(root.get())) visit(root.get());
 
     std::sort(requests.begin(), requests.end(), [](auto& a, auto& b) { return a.first < b.first; });
     if (getenv("LOD_DEBUG") && frame_ % 30 == 0) {

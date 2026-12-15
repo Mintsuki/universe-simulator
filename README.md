@@ -56,7 +56,7 @@ universe. It can also be changed at run time in the settings window (F2).
 | Z / X | Zoom in / out |
 | O | Toggle orbit lines |
 | Tab | Hide the interface |
-| F1 / F2 | Help / settings (seed, exposure, star and galaxy brightness, bloom, FOV) |
+| F1 / F2 | Help / settings (seed, exposure, star and galaxy brightness, bloom, terrain detail, FOV) |
 | F3 | Cycle terrain debug views (moisture, temperature, albedo, normals, height, LOD) |
 | F12 | Screenshot |
 
@@ -150,7 +150,12 @@ peakview I ALT PITCH      riverview I RANK ALT PITCH
 select I                  nearstar K                goto / wait_travel
 ship                      circularize               info
 debug N                   ui 0|1                    quit
+lod PIXELS                bodyframe I X Y Z QW QX QY QZ
 ```
+
+`shot` writes PNG, or uncompressed PPM when the name ends in `.ppm` (handy for
+diffing consecutive frames). `bodyframe` places the camera at an exact position
+and rotation in a body's rotating frame, to reproduce a view.
 
 Body indices are those printed by `info`.
 

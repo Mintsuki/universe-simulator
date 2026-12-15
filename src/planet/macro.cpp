@@ -767,6 +767,8 @@ std::shared_ptr<PlanetMacro> generatePlanetMacro(const Body& b, const std::atomi
             }
     m->minH = *std::min_element(h.begin(), h.end());
     m->maxH = *std::max_element(h.begin(), h.end());
+    m->minSurf = m->maxH;
+    for (size_t k = 0; k < m->d0.size(); k += 4) m->minSurf = std::min(m->minSurf, std::max(m->d0[k], m->d0[k + 1]));
 
     // ---------------- River bins ----------------
     m->bins.assign((size_t)6 * PlanetMacro::NB * PlanetMacro::NB, {});
