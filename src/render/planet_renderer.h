@@ -1,0 +1,115 @@
+// Rocky planet surfaces (quadtree LOD terrain generated on the GPU), weather
+// clouds and atmospheres for all bodies.
+#pragma once
+
+#include "render/renderer.h"
+#include "system/system.h"
+#include "planet/macro.h"
+#include <unordered_map>
+#include <memory>
+#include <atomic>
+
+struct TerrainNode {
+    int face = 0, level = 0, x = 0, y = 0;
+    double a0 = 0, b0 = 0, size = 2;
+    dvec3 dir0{0};
+    double angRadius = 1;     // angular radius of the chunk footprint
+    float hCenter = 0;        // terrain height near the centre (m)
+    float hRange = 1e4f;      // conservative half range of heights in the chunk
+    int layer = -1;
+    uint32_t lastUsed = 0, lastVisited = 0;
+    TerrainNode* parent = nullptr;
+    std::unique_ptr<TerrainNode> child[4];
+};
+
+struct MacroJob {
+    std::atomic<bool> done{false};
+    std::atomic<bool> cancel{false};
+    std::shared_ptr<PlanetMacro> result;
+};
+
+struct PlanetGpu {
+    uint64_t id = 0;
+    std::shared_ptr<MacroJob> job;
+    std::shared_ptr<PlanetMacro> macro;
+    bool uploaded = false;
+    Texture macro0, macro1;
+    std::unique_ptr<TerrainNode> roots[6];
+    Texture lut;
+    bool lutReady = false;
+    Texture clouds[2];        // front is displayed while the back one is built face by face
+    int cloudFront = 0;
+    bool cloudsReady = false;
+    double cloudTime = -1e30;  // time of the displayed map
+    double cloudBuildTime = 0; // time of the map being built
+    int cloudFace = 6;         // next face of the back map (6 = idle)
+    const Texture& cloudTex() const { return clouds[cloudFront]; }
+    uint32_t lastFrame = 0;
+    float priority = 0;
+    Body body;  // copy used to start generation
+};
+
+class PlanetRenderer {
+public:
+    bool init(Renderer& r);
+    void reload();
+    // Prepares resources; returns true when the LOD terrain can draw this body.
+    bool wantsBody(const Body& b, double pixelRadius);
+    void renderBody(Renderer& r, const FrameView& v, const StarSystem& sys, int index, double simTime,
+                    const vec3& lightDir, float irradiance, const vec3& lightColor);
+    void renderAtmospheres(Renderer& r, const FrameView& v, const StarSystem& sys, double simTime);
+    double surfaceHeight(const Body& b, const dvec3& dirBody);
+    const PlanetMacro* macro(uint64_t id) const {
+        auto it = planets_.find(id);
+        return it == planets_.end() ? nullptr : it->second->macro.get();
+    }
+    void beginFrame(uint32_t frame) {
+        frame_ = frame;
+        budget_ = chunkBudget;
+        lastDrawn = chunksDrawn;
+        lastGenerated = chunksGenerated;
+        chunksDrawn = chunksGenerated = 0;
+    }
+    int lastDrawn = 0, lastGenerated = 0;
+    int poolUsed() const { return POOL - (int)free_.size(); }
+
+    float lodPixels = 420.0f;
+    int debugMode = 0;
+    int chunkBudget = 24;
+    int chunksDrawn = 0;
+    int chunksGenerated = 0;
+    size_t pendingMacros() const;
+
+private:
+    std::unordered_map<uint64_t, std::unique_ptr<PlanetGpu>> planets_;
+    Shader gen_, shade_, terrain_, lutGen_, atmo_, cloudGen_;
+    static constexpr int POOL = 1536;
+    Texture poolP_, poolW_, poolN_, poolM_, poolM2_;
+    Texture scratch_[3];
+    static constexpr int SCRATCH_LAYERS = 32;
+    int scratchNext_ = 0;
+    std::vector<TerrainNode*> owner_;
+    std::vector<int> free_;
+    GLuint gridVao_ = 0, gridVbo_ = 0, gridIbo_ = 0;
+    int gridIndexCount_ = 0;
+    GLuint riverSsbos_[32] = {}, instSsbo_ = 0;
+    uint32_t frame_ = 0;
+    int budget_ = 0;
+    int activeJobs_ = 0;
+
+    PlanetGpu& get(const Body& b);
+    void startMacro(PlanetGpu& pg, const Body& b);
+    void upload(PlanetGpu& pg);
+    void ensureLut(PlanetGpu& pg, const Body& b);
+    void updateClouds(Renderer& r, PlanetGpu& pg, const Body& b, double simTime, bool full);
+    int allocLayer(TerrainNode* n);
+    void freeNode(TerrainNode* n);
+    void generate(Renderer& r, PlanetGpu& pg, const Body& b, TerrainNode* n);
+    void makeChildren(TerrainNode* n, const PlanetMacro* m, double radius);
+    void setAtmoUniforms(Shader& s, const Body& b);
+    void scheduleMacros();
+    std::vector<TerrainNode*> lastDraw_;
+public:
+    void validate(const Body& b);
+private:
+};

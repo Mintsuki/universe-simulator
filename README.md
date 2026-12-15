@@ -1,0 +1,166 @@
+# Universe Simulator
+
+A procedural space simulator: an endless universe of galaxies, stars, planetary
+systems and explorable planets, all generated from a single seed. Planetary
+systems are simulated with real N-body gravity instead of fixed orbital rails.
+
+Nothing in it is a real astronomical object; everything comes from the seed.
+
+## Building
+
+Requirements: a C++20 compiler, CMake ≥ 3.20, Ninja (or Make), SDL3, libepoxy,
+glm and an OpenGL 4.3 driver (with `GL_ARB_clip_control`, standard on current
+Mesa and proprietary drivers). Dear ImGui and stb_image_write are vendored in
+`third_party/`.
+
+On Arch Linux:
+
+```sh
+sudo pacman -S cmake ninja sdl3 libepoxy glm
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+ninja -C build
+./build/universe --seed 1
+```
+
+Shaders are loaded at run time from `shaders/` (next to the binary, one level
+up, or the source tree; override with `UNIVERSE_SHADER_DIR`). F5 reloads them.
+
+### Command line
+
+```
+universe [--seed S] [--size WxH] [--fullscreen] [--script FILE]
+```
+
+The seed may be any text or number; the same seed always produces the same
+universe. It can also be changed at run time in the settings window (F2).
+
+## Controls
+
+| Input | Action |
+|---|---|
+| Mouse drag (left or right) | Look around |
+| Left click | Select a galaxy, star, planet or moon (double click: go to it) |
+| W A S D, R F | Move forward/left/back/right, up/down |
+| Q / E | Roll |
+| Mouse wheel | Speed multiplier (speed also scales with distance to the nearest object) |
+| Shift / Ctrl | 10× faster / slower |
+| G | Fly to the selection |
+| C | Point the camera at the selection |
+| H | Return home |
+| Space | Pause / resume time |
+| `,` / `.` / `/` | Slow down / speed up / reset time warp |
+| Backspace | Reverse time |
+| N | Newtonian ship mode: the camera becomes a spacecraft under gravity |
+| K | Enter a circular orbit around the nearest body (enables ship mode) |
+| Z / X | Zoom in / out |
+| O | Toggle orbit lines |
+| Tab | Hide the interface |
+| F1 / F2 | Help / settings (seed, exposure, star and galaxy brightness, bloom, FOV) |
+| F3 | Cycle terrain debug views (moisture, temperature, albedo, normals, height, LOD) |
+| F12 | Screenshot |
+
+In ship mode, WASD/RF fire thrusters (the wheel sets thrust in g), and touching
+the ground lands the craft, which then rotates with the planet.
+
+The selection panel's *Gravity sandbox* lets you change a body's mass or speed,
+or throw a rogue giant through the system and watch the orbits respond.
+
+## What is simulated
+
+**Universe.** Space is divided into cells of a few million light years. Each
+cell holds a seeded number of galaxies modulated by a large-scale ridged field,
+so galaxies form clusters and filaments with voids between them.
+
+**Galaxies.** Spiral, barred spiral, lenticular, elliptical and irregular
+galaxies are defined by analytic density models: an exponential disk, Sérsic
+bulge, bar, and logarithmic spiral arms with spurs, flocculent structure, star
+forming knots, HII regions and filamentary dust lanes. The model is baked into
+a 3D texture on the GPU and ray marched, both from outside and as the sky
+background from inside (a cached cube map). Far galaxies are drawn as projected
+sprites.
+
+**Stars.** Stars are generated on demand in sectors around the camera, split
+into luminosity classes (M dwarfs and white dwarfs up to O stars and
+supergiants). Rarer, brighter classes use larger sectors loaded to larger
+distances, so the sky is complete to a roughly constant apparent brightness.
+Star density follows the galaxy model, with young blue stars concentrated in
+the spiral arms.
+
+**Planetary systems.** Approaching a star generates its system: companion
+stars, planets spaced by mutual Hill stability (rocky inside the frost line,
+gas and ice giants beyond), moons, rings, and a classification into Earth-like,
+ocean, desert, ice, barren, volcanic, lava, greenhouse, hydrocarbon, gas giant
+and ice giant worlds. The system is then integrated with a 4th-order symplectic
+(Yoshida) N-body integrator. Every body attracts every other. Collisions merge
+bodies, conserving momentum.
+
+**Planets.** For each rocky body a background job builds a planet-scale cube
+map from tectonic plates (mountain belts at convergent boundaries, rifts at
+divergent ones), continents and craters. The water level is set from the
+planet's ocean fraction. Hydrology then runs:
+
+- priority-flood depression filling, which yields lakes
+- flow accumulation
+- implicit stream-power erosion, which carves dendritic valley networks
+- a climate model: temperature from latitude and elevation, and moisture from
+  prevailing winds with rain shadows
+
+The resulting river network is carved into the terrain, with meanders and with
+widths that grow downstream. The surface is a cube-sphere quadtree whose chunks
+are generated on the GPU with compute shaders, adding fractal detail down to
+about a metre.
+
+The noise and terrain functions are shared verbatim between GLSL and C++, so
+the CPU knows the exact ground height for collisions and altitude. Shading
+covers:
+
+- biomes and vegetation
+- snow and ice caps
+- sea ice
+- water with Fresnel reflection and sun glint
+- glowing lava
+- cloud shadows
+
+**Atmospheres and weather.** Rayleigh, Mie and ozone-like absorption are
+computed per planet from composition, pressure and gravity. A precomputed
+transmittance table drives sunsets and aerial perspective. Clouds come from a
+weather simulation evolving over time: zonal wind bands, mid-latitude cyclones
+and tropical storms. They are rendered as a layer inside the atmosphere pass
+and cast shadows on the ground.
+
+**Rendering.** All positions use 64-bit integer cells plus double offsets, so
+precision holds from intergalactic distances to standing on a planet. Rendering
+is camera-relative with an infinite reversed-Z depth buffer, HDR with
+auto-exposure (luminance metering plus incident-light metering near stars),
+bloom and filmic tone mapping.
+
+## Scripting and testing
+
+`--script FILE` runs commands, one per line, one per frame unless
+`wait N` pauses for N frames. Useful commands:
+
+```
+seed S                    home                      shot file.png
+wait N                    warp X                    pause
+galaxyview D ELEV         galpos X Y Z              look YAW PITCH
+body I DIST LAT LON       dayview I DIST            surface I ALT LAT LON PITCH
+daysurface I ALT DLAT DLON PITCH                    landview I ALT PITCH
+peakview I ALT PITCH      riverview I RANK ALT PITCH
+select I                  nearstar K                goto / wait_travel
+ship                      circularize               info
+debug N                   ui 0|1                    quit
+```
+
+Body indices are those printed by `info`.
+
+## Layout
+
+```
+src/core       math (BigPos), RNG, noise, thread pool
+src/universe   galaxies, universe cells, star sectors, names
+src/system     bodies, system generation, N-body integration
+src/planet     macro (climate/hydrology) generation, shared noise bindings
+src/render     renderer, galaxies, stars, system bodies, planet terrain/atmosphere
+src/app        window, camera, navigation, UI, scripting
+shaders        GLSL (shaders/common/*.glsl are also compiled as C++)
+```

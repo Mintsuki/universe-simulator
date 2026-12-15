@@ -1,0 +1,39 @@
+// Terrain chunk generation, pass 2: normals from the bordered height grid and
+// packing into the chunk pool layer.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(rgba32f, binding = 0) uniform readonly image2D iPos;
+layout(rgba32f, binding = 1) uniform readonly image2D iMat;
+layout(rgba32f, binding = 2) uniform readonly image2D iMat2;
+
+layout(rgba32f, binding = 3) uniform writeonly image2DArray oP;    // pos rel. ref, height
+layout(r32f, binding = 4) uniform writeonly image2DArray oW;       // water level
+layout(rgba8_snorm, binding = 5) uniform writeonly image2DArray oN; // normal, roughness
+layout(rgba8, binding = 6) uniform writeonly image2DArray oM;      // temp, moisture, extra, crater
+layout(rgba8, binding = 7) uniform writeonly image2DArray oM2;     // wet, sand, -, -
+
+uniform int uLayer;
+uniform vec3 uDir0;
+uniform float uRadius;
+uniform int uNoLift;
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= 65 || gid.y >= 65) return;
+    ivec2 c = gid + 1;
+    vec4 p = imageLoad(iPos, c);
+    vec3 px1 = imageLoad(iPos, c + ivec2(1, 0)).xyz, px0 = imageLoad(iPos, c - ivec2(1, 0)).xyz;
+    vec3 py1 = imageLoad(iPos, c + ivec2(0, 1)).xyz, py0 = imageLoad(iPos, c - ivec2(0, 1)).xyz;
+    vec3 n = normalize(cross(px1 - px0, py1 - py0));
+    vec4 m = imageLoad(iMat, c);
+    vec4 m2 = imageLoad(iMat2, c);
+    // Displayed surface: lifted to the liquid surface where submerged.
+    vec3 dirAbs = normalize(uDir0 * uRadius + p.xyz);
+    vec3 disp = p.xyz + dirAbs * (uNoLift == 1 ? 0.0 : max(m.x - p.w, 0.0));
+    imageStore(oP, ivec3(gid, uLayer), vec4(disp, p.w));
+    imageStore(oW, ivec3(gid, uLayer), vec4(m.x));
+    imageStore(oN, ivec3(gid, uLayer), vec4(n, m.w * 2.0 - 1.0));
+    float t01 = clamp((m.y + 80.0) / 160.0, 0.0, 1.0);
+    imageStore(oM, ivec3(gid, uLayer), vec4(t01, clamp(m.z, 0.0, 1.0), clamp(m2.x, 0.0, 1.0), clamp(m2.y, 0.0, 1.0)));
+    imageStore(oM2, ivec3(gid, uLayer), vec4(clamp(m2.z, 0.0, 1.0), clamp(m2.w, 0.0, 1.0), 0.0, 0.0));
+}

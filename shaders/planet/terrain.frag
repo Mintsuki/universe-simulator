@@ -1,0 +1,244 @@
+// Planet surface shading: biomes from climate, rock on slopes, snow and ice,
+// water with Fresnel reflection and sun glint, lava glow, cloud shadows and
+// sunlight attenuated by the atmosphere.
+#include "common/common.glsl"
+#include "planet/atmo_common.glsl"
+
+in vec3 vTex;
+in vec3 vWorldRel;
+in vec3 vBodyRel;
+flat in float vLayer;
+flat in float vLevel;
+in float vSkirt;
+out vec4 fragColor;
+
+uniform sampler2DArray uPoolP;
+uniform sampler2DArray uPoolW;
+uniform sampler2DArray uPoolN;
+uniform sampler2DArray uPoolM;
+uniform sampler2DArray uPoolM2;
+uniform sampler3D uNoise3D;
+uniform samplerCube uClouds;
+
+uniform mat3 uBodyRot;
+uniform vec3 uSunDirBody;
+uniform float uSunIrr;
+uniform vec3 uSunColor;
+uniform vec3 uCamBody;
+uniform vec3 uCamMod;
+uniform int uType;
+uniform int uLiquid;
+uniform int uLife;
+uniform float uIceCap;
+uniform float uVolcanism;
+uniform float uTime;
+uniform vec3 uRock;
+uniform vec3 uRock2;
+uniform vec3 uSand;
+uniform vec3 uLiquidColor;
+uniform vec3 uVeg;
+uniform vec3 uIce;
+uniform int uHasClouds;
+uniform float uCloudR;
+uniform float uLavaRadiance;
+uniform int uDebug;
+
+float tn(vec3 p) { return texture(uNoise3D, p).r; }
+
+// Seamless detail noise around the camera: L metres per lattice cell.
+float dnoise(vec3 np, float L) { return texture(uNoise3D, np / (L * 16.0)).r; }
+vec3 dnoise3(vec3 np, float L) { return texture(uNoise3D, np / (L * 16.0)).rgb; }
+
+vec3 landAlbedo(float temp, float moist, float extra, float crater, float wet, float sand, float slope, float h,
+                float rough, vec3 np, float dist, vec3 up, vec3 pa) {
+    float n1 = dnoise(np, 64.0), n2 = dnoise(np, 16.0), n3 = dnoise(np, 4.0);
+    float fine = mix(0.5, n3, 1.0 - smoothstep(300.0, 1500.0, dist));
+    float mid = mix(0.5, n2, 1.0 - smoothstep(1500.0, 8000.0, dist));
+    float coarse = mix(0.5, n1, 1.0 - smoothstep(6000.0, 40000.0, dist));
+    float var = (coarse - 0.5) * 0.5 + (mid - 0.5) * 0.35 + (fine - 0.5) * 0.3;
+    vec3 rock = mix(uRock2, uRock, clamp(0.5 + var * 1.5 + rough * 0.2, 0.0, 1.0));
+    vec3 c = rock;
+    if (uType == 3 || uType == 4) { // terrestrial / ocean
+        float desert = smoothstep(0.38, 0.18, moist) * smoothstep(-2.0, 14.0, temp);
+        vec3 soil = mix(uRock * 1.05 + vec3(0.04, 0.03, 0.0), uSand, desert);
+        c = mix(rock, soil, 0.6);
+        // Landscape patchiness at several scales (fields, woods, bare ground).
+        float big = tn(pa / 70000.0);
+        float med = mix(tn(pa / 9000.0 + 3.1), 0.5, smoothstep(1.5e5, 1.2e6, dist));
+        float patchV = (big - 0.5) * 0.9 + (med - 0.5) * 0.7 + (coarse - 0.5) * 0.6 + (mid - 0.5) * 0.4;
+        c *= 0.85 + patchV * 0.4;
+        if (uLife == 1) {
+            float veg = smoothstep(0.2, 0.55, moist + wet * 0.3 + extra * 0.15 + patchV * 0.25) * smoothstep(-9.0, 6.0, temp);
+            veg *= 1.0 - smoothstep(0.25, 0.5, slope);
+            float forest = smoothstep(0.42, 0.68, moist + var * 0.3 + patchV * 0.6) * smoothstep(-2.0, 8.0, temp);
+            float tropical = smoothstep(20.0, 28.0, temp) * smoothstep(0.55, 0.8, moist);
+            float boreal = 1.0 - smoothstep(-2.0, 8.0, temp);
+            vec3 grass = mix(uVeg * 1.6 + vec3(0.05, 0.04, 0.0), vec3(0.42, 0.38, 0.18), smoothstep(0.5, 0.25, moist) * 0.7);
+            vec3 trees = mix(uVeg * 0.85, uVeg * vec3(0.6, 0.8, 0.75), boreal);
+            trees = mix(trees, uVeg * vec3(0.8, 1.05, 0.7), tropical);
+            vec3 vc = mix(grass, trees, forest);
+            vc *= 0.8 + var * 0.6 + patchV * 0.3;
+            vec3 tundra = mix(uRock * 0.9, vec3(0.35, 0.33, 0.25), 0.5);
+            vc = mix(vc, tundra, smoothstep(2.0, -6.0, temp));
+            c = mix(c, vc, veg);
+        }
+        // Beaches near sea level.
+        if (uLiquid == 1) c = mix(c, uSand * (0.95 + var * 0.3), (1.0 - smoothstep(1.0, 4.0 + var * 4.0, h)) * (1.0 - smoothstep(0.1, 0.25, slope)));
+    } else if (uType == 5) { // desert
+        c = mix(rock, uSand * (0.9 + var * 0.4), clamp(sand + 0.25 - slope, 0.0, 1.0));
+        c *= 0.9 + crater * 0.15;
+    } else if (uType == 6) { // ice
+        float lines = extra;
+        c = mix(uIce * (0.92 + var * 0.15), uRock, clamp(lines * 0.8 + (var - 0.2) * 0.4, 0.0, 0.85));
+        c = mix(c, uRock2, crater * 0.3);
+    } else if (uType == 7) { // barren
+        c = mix(rock, uRock2 * (0.9 + var * 0.3), extra);
+        c *= 1.0 + crater * 0.25;
+    } else if (uType == 8) { // volcanic
+        float sulf = smoothstep(0.35, 0.65, n1 * 0.6 + tn(pa / 90000.0) * 0.6);
+        c = mix(uRock, uRock2, sulf * 0.7);
+        c = mix(c, uSand, smoothstep(0.6, 0.8, tn(pa / 30000.0 + 3.0)) * 0.6);
+        c = mix(c, vec3(0.05, 0.04, 0.035), smoothstep(0.3, 0.6, extra));
+    } else if (uType == 9) { // lava world crust
+        c = rock * (0.8 + var * 0.4);
+    } else if (uType == 10) { // greenhouse
+        c = mix(rock, uRock2, smoothstep(0.3, 0.7, extra + var));
+    } else if (uType == 11) { // titan
+        c = mix(rock, uSand, clamp(sand * 1.2 + var * 0.3, 0.0, 1.0));
+    }
+    // Rock shows through on steep slopes.
+    c = mix(c, rock, smoothstep(0.3, 0.55, slope));
+    // Snow and ice caps.
+    float snowLine = -2.0 + var * 6.0 - uIceCap * 25.0;
+    if (uType == 5) snowLine = -70.0 + uIceCap * 40.0 + var * 10.0;
+    if (uType != 6 && uType != 9 && uType != 8 && uType != 10) {
+        float snow = smoothstep(snowLine + 1.0, snowLine - 3.0, temp) * (1.0 - smoothstep(0.45, 0.75, slope));
+        c = mix(c, uIce * (0.95 + var * 0.1), snow);
+    }
+    return c;
+}
+
+void main() {
+    vec3 uvl = vTex;
+    vec4 P = texture(uPoolP, uvl);
+    float h = P.w;
+    float water = texture(uPoolW, uvl).r;
+    vec4 nr = texture(uPoolN, uvl);
+    vec4 M = texture(uPoolM, uvl);
+    vec4 M2 = texture(uPoolM2, uvl);
+    float temp = M.x * 160.0 - 80.0;
+    float moist = M.y, extra = M.z, crater = M.w;
+    float wet = M2.x, sand = M2.y;
+    float rough = nr.w * 0.5 + 0.5;
+
+    vec3 posAbs = uCamBody + vBodyRel;
+    float r = length(posAbs);
+    vec3 up = posAbs / r;
+    vec3 N = normalize(nr.xyz);
+    float dist = length(vBodyRel);
+    vec3 V = -vBodyRel / max(dist, 1e-6);
+    vec3 L = uSunDirBody;
+    vec3 np = uCamMod + vBodyRel;
+
+    float depth = water - h;
+    bool isWater = depth > 0.0 && uLiquid != 0 && vSkirt < 0.5;
+
+    // Material decisions use the geometric slope; bumps only affect lighting.
+    float geoSlope = 1.0 - clamp(dot(N, up), 0.0, 1.0);
+    // Close-up bump detail.
+    float bumpFade = 1.0 - smoothstep(200.0, 2500.0, dist);
+    if (!isWater && bumpFade > 0.0) {
+        vec3 b = (dnoise3(np, 4.0) - 0.5) * 0.5 + (dnoise3(np, 1.0) - 0.5) * 0.35 * (1.0 - smoothstep(30.0, 300.0, dist));
+        N = normalize(N + (b - up * dot(b, up)) * bumpFade * (0.4 + rough));
+    }
+    float slope = geoSlope;
+
+    float muSun = dot(up, L);
+    vec3 sunT = uHasAtm == 1 ? transmittanceToTop(max(r, uAtmR), muSun) : vec3(smoothstep(-0.02, 0.02, muSun));
+    float shadow = 1.0;
+    if (uHasClouds == 1 && muSun > -0.1) {
+        float tc = (uCloudR - r) / max(muSun, 0.08);
+        vec3 cp = posAbs + L * max(tc, 0.0);
+        float cd = texture(uClouds, normalize(cp)).r;
+        shadow = 1.0 - 0.75 * smoothstep(0.1, 0.8, cd);
+    }
+    vec3 E = uSunIrr * uSunColor * sunT * shadow;
+    vec3 amb = uSunIrr * uSunColor * skyAmbient(r, muSun);
+
+    vec3 color;
+    vec3 emissive = vec3(0.0);
+    if (isWater) {
+        vec3 Nw = up;
+        float wf = 1.0 - smoothstep(500.0, 20000.0, dist);
+        if (wf > 0.0) {
+            vec3 wp = np + vec3(uTime * 0.7, uTime * 0.4, 0.0);
+            vec3 w = (dnoise3(wp, 16.0) - 0.5) * 0.6 + (dnoise3(np - vec3(0.0, uTime * 0.9, uTime * 0.3), 4.0) - 0.5) * 0.4;
+            Nw = normalize(up + (w - up * dot(w, up)) * 0.25 * wf);
+        }
+        float cosV = max(dot(Nw, V), 0.0);
+        float fres = 0.02 + 0.98 * pow(1.0 - cosV, 5.0);
+        vec3 deep = uLiquidColor;
+        vec3 shallow = uLiquid == 1 ? mix(uLiquidColor, vec3(0.1, 0.35, 0.38), 0.6) : uLiquidColor * 1.6;
+        vec3 base = mix(shallow, deep, 1.0 - exp(-depth / 18.0));
+        float ice = (uLiquid == 1 || uLiquid == 2) ? smoothstep(-1.0, -4.0, temp) : 0.0;
+        if (uLiquid == 3) {
+            // Molten rock: dark crust floating on glowing lava.
+            float crust = smoothstep(0.45, 0.6, dnoise(np, 64.0) * 0.6 + tn(posAbs / 20000.0) * 0.6);
+            crust = mix(crust, 0.55, smoothstep(4e4, 4e5, dist)); // filter sub-pixel detail
+            vec3 hot = vec3(1.0, 0.36, 0.06) * (0.6 + tn(posAbs / 3000.0 + uTime * 0.001));
+            emissive = hot * (1.0 - crust) * uLavaRadiance;
+            base = mix(vec3(0.05), vec3(0.09, 0.07, 0.06), crust);
+            fres *= 0.3;
+        }
+        float ndl = max(dot(Nw, L), 0.0);
+        vec3 diffuse = base / PI * E * ndl + base * amb;
+        vec3 Rr = reflect(-V, Nw);
+        // Unresolved waves widen the glint with distance (normalised Phong lobe).
+        float shin = mix(800.0, 40.0, smoothstep(2e3, 1.5e6, dist));
+        float spec = pow(max(dot(Rr, L), 0.0), shin) * (shin + 2.0) / (2.0 * PI) * 0.6;
+        vec3 sky = amb * 3.0 + vec3(0.0);
+        color = diffuse * (1.0 - fres) + (sky * fres + E * spec * fres * step(0.0, muSun));
+        if (ice > 0.0) {
+            vec3 iceC = uIce * (0.85 + 0.15 * dnoise(np, 64.0));
+            color = mix(color, iceC / PI * E * max(dot(up, L), 0.0) + iceC * amb, ice);
+        }
+    } else {
+        vec3 alb = landAlbedo(temp, moist, extra, crater, wet, sand, slope, h, rough, np, dist, up, posAbs);
+        // Wet soil near rivers is darker.
+        alb *= 1.0 - 0.25 * wet * float(uLiquid == 1);
+        float ndl = max(dot(N, L), 0.0) * smoothstep(-0.05, 0.05, muSun);
+        color = alb / PI * E * ndl + alb * amb;
+        if (uType == 8 || uType == 9) {
+            // Glowing volcanic vents and lava flows.
+            float vent = uType == 8 ? smoothstep(0.55, 0.9, extra) * smoothstep(0.55, 0.75, tn(posAbs / 15000.0)) : 0.0;
+            float cracks = 0.0;
+            if (uType == 9) {
+                float n = tn(posAbs / 6000.0 + 7.0);
+                cracks = smoothstep(0.03, 0.0, abs(n - 0.5)) * 0.8;
+                cracks = mix(cracks, 0.08, smoothstep(2e4, 2e5, dist));
+            }
+            emissive = vec3(1.0, 0.3, 0.05) * (vent + cracks) * uLavaRadiance * uVolcanism;
+        }
+    }
+    color += emissive;
+    if (uDebug != 0) {
+        // Diagnostic views, displayed as if lit at a fixed brightness.
+        vec3 dc = vec3(0.0);
+        if (uDebug == 1) dc = mix(vec3(0.6, 0.3, 0.1), vec3(0.1, 0.4, 1.0), moist);
+        else if (uDebug == 2) dc = mix(vec3(0.1, 0.2, 1.0), vec3(1.0, 0.2, 0.05), clamp((temp + 30.0) / 70.0, 0.0, 1.0));
+        else if (uDebug == 3) dc = isWater ? vec3(0.0, 0.1, 0.4) : landAlbedo(temp, moist, extra, crater, wet, sand, slope, h, rough, np, dist, up, posAbs);
+        else if (uDebug == 4) dc = N * 0.5 + 0.5;
+        else if (uDebug == 5) dc = isWater ? vec3(0.0, 0.0, 0.3) : vec3(fract(h / 500.0), clamp(h / 5000.0, 0.0, 1.0), wet);
+        else if (uDebug == 6) {
+            float l = vLevel;
+            dc = 0.5 + 0.5 * cos(6.2831 * (l / 7.0 + vec3(0.0, 0.33, 0.67)));
+            vec2 g = fract(vTex.xy * 65.0);
+            if (min(g.x, g.y) < 0.06) dc *= 0.6;
+            if (vTex.x < 0.01 || vTex.y < 0.01 || vTex.x > 0.99 || vTex.y > 0.99) dc = vec3(0.0);
+        }
+        fragColor = vec4(dc * 0.5 / max(exposure(), 1e-30) * exposure(), 1.0);
+        fragColor.rgb = dc * 0.6;
+        return;
+    }
+    fragColor = vec4(min(color * exposure(), vec3(6e4)), 1.0);
+}

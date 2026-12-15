@@ -1,0 +1,39 @@
+// Transmittance from a point at radius r, along direction cosine mu, to the top
+// of the atmosphere (zero when the ray hits the ground).
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(rgba16f, binding = 0) uniform writeonly image2D oLut;
+
+uniform float uAtmR;
+uniform float uAtmTop;
+uniform vec3 uBetaR;
+uniform vec3 uBetaM;
+uniform vec3 uBetaMA;
+uniform vec3 uBetaO;
+uniform float uHR;
+uniform float uHM;
+
+void main() {
+    ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+    if (id.x >= 256 || id.y >= 64) return;
+    float mu = (float(id.x) + 0.5) / 256.0 * 2.0 - 1.0;
+    float v = (float(id.y) + 0.5) / 64.0;
+    float r = uAtmR + v * v * (uAtmTop - uAtmR);
+    float disc = r * r * (mu * mu - 1.0) + uAtmR * uAtmR;
+    if (mu < 0.0 && disc > 0.0) {
+        imageStore(oLut, id, vec4(0.0));
+        return;
+    }
+    float tTop = -r * mu + sqrt(max(r * r * (mu * mu - 1.0) + uAtmTop * uAtmTop, 0.0));
+    const int N = 96;
+    float dt = tTop / float(N);
+    vec3 od = vec3(0.0);
+    for (int i = 0; i < N; i++) {
+        float t = (float(i) + 0.5) * dt;
+        float rr = sqrt(r * r + t * t + 2.0 * r * mu * t);
+        float h = max(rr - uAtmR, 0.0);
+        float dR = exp(-h / uHR), dM = exp(-h / uHM);
+        float dO = max(0.0, 1.0 - abs(h - 25000.0) / 15000.0);
+        od += (uBetaR * dR + (uBetaM + uBetaMA) * dM + uBetaO * dO) * dt;
+    }
+    imageStore(oLut, id, vec4(exp(-od), 1.0));
+}

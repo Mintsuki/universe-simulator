@@ -1,0 +1,379 @@
+#include "render/system_renderer.h"
+#include "render/planet_renderer.h"
+#include "system/system.h"
+#include "core/log.h"
+#include <algorithm>
+
+using namespace units;
+
+SystemRenderer::SystemRenderer() = default;
+SystemRenderer::~SystemRenderer() = default;
+
+bool SystemRenderer::init(Renderer& r) {
+    bool ok = true;
+    ok &= point_.loadGraphics("system/point.vert", "system/point.frag");
+    ok &= orbit_.loadGraphics("system/orbit.vert", "system/orbit.frag");
+    ok &= star_.loadGraphics("system/sphere.vert", "system/star.frag");
+    ok &= giant_.loadGraphics("system/sphere.vert", "system/giant.frag");
+    ok &= rocky_.loadGraphics("system/sphere.vert", "system/rocky_simple.frag");
+    ok &= glare_.loadGraphics("system/glare.vert", "system/glare.frag");
+    ok &= ring_.loadGraphics("system/ring.vert", "system/ring.frag");
+    {
+        std::vector<float> rv;
+        const int SEG = 512;
+        for (int i = 0; i <= SEG; i++) {
+            float a = (float)(TAU * i / SEG);
+            rv.insert(rv.end(), {std::cos(a), std::sin(a), 0.0f, std::cos(a), std::sin(a), 1.0f});
+        }
+        ringVerts_ = (SEG + 1) * 2;
+        glGenVertexArrays(1, &ringVao_);
+        glGenBuffers(1, &ringVbo_);
+        glBindVertexArray(ringVao_);
+        glBindBuffer(GL_ARRAY_BUFFER, ringVbo_);
+        glBufferData(GL_ARRAY_BUFFER, rv.size() * 4, rv.data(), GL_STATIC_DRAW);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 12, (void*)0);
+        glBindVertexArray(0);
+    }
+
+    glGenVertexArrays(1, &pointVao_);
+    glGenBuffers(1, &pointVbo_);
+    glBindVertexArray(pointVao_);
+    glBindBuffer(GL_ARRAY_BUFFER, pointVbo_);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 7 * sizeof(float), (void*)0);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 1, GL_FLOAT, GL_FALSE, 7 * sizeof(float), (void*)(3 * sizeof(float)));
+    glEnableVertexAttribArray(2);
+    glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, 7 * sizeof(float), (void*)(4 * sizeof(float)));
+
+    glGenVertexArrays(1, &orbitVao_);
+    glGenBuffers(1, &orbitVbo_);
+    glBindVertexArray(orbitVao_);
+    glBindBuffer(GL_ARRAY_BUFFER, orbitVbo_);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void*)0);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 1, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void*)(3 * sizeof(float)));
+    glBindVertexArray(0);
+    buildSphere();
+
+    planets_ = std::make_unique<PlanetRenderer>();
+    ok &= planets_->init(r);
+    return ok;
+}
+
+void SystemRenderer::reload() {
+    point_.reload();
+    orbit_.reload();
+    star_.reload();
+    giant_.reload();
+    rocky_.reload();
+    glare_.reload();
+    ring_.reload();
+    if (planets_) planets_->reload();
+}
+
+void SystemRenderer::buildSphere() {
+    const int N = 48;
+    std::vector<float> v;
+    std::vector<uint32_t> idx;
+    for (int f = 0; f < 6; f++) {
+        uint32_t base = (uint32_t)(v.size() / 3);
+        for (int j = 0; j <= N; j++)
+            for (int i = 0; i <= N; i++) {
+                dvec3 d = cubeToSphere(f, -1.0 + 2.0 * i / N, -1.0 + 2.0 * j / N);
+                v.push_back((float)d.x);
+                v.push_back((float)d.y);
+                v.push_back((float)d.z);
+            }
+        for (int j = 0; j < N; j++)
+            for (int i = 0; i < N; i++) {
+                uint32_t a = base + j * (N + 1) + i, b = a + 1, c = a + (N + 1), d = c + 1;
+                idx.insert(idx.end(), {a, b, d, a, d, c});
+            }
+    }
+    glGenVertexArrays(1, &sphereVao_);
+    glGenBuffers(1, &sphereVbo_);
+    glGenBuffers(1, &sphereIbo_);
+    glBindVertexArray(sphereVao_);
+    glBindBuffer(GL_ARRAY_BUFFER, sphereVbo_);
+    glBufferData(GL_ARRAY_BUFFER, v.size() * 4, v.data(), GL_STATIC_DRAW);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 12, (void*)0);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, sphereIbo_);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, idx.size() * 4, idx.data(), GL_STATIC_DRAW);
+    glBindVertexArray(0);
+    sphereIndexCount_ = (int)idx.size();
+}
+
+static vec3 bodyColor(const Body& b) {
+    switch (b.type) {
+    case BodyType::Star: return blackbodyColor(b.temperature);
+    case BodyType::GasGiant:
+    case BodyType::IceGiant: return (b.surf.bandColors[0] + b.surf.bandColors[1]) * 0.5f;
+    case BodyType::Terrestrial:
+    case BodyType::Ocean: return vec3(0.45f, 0.55f, 0.75f);
+    case BodyType::Venusian: return b.atm.cloudColor;
+    case BodyType::Ice: return b.surf.iceColor;
+    default: return b.surf.rockColor * 1.4f;
+    }
+}
+
+double SystemRenderer::surfaceHeight(World& w, int body, const dvec3& dirBody) {
+    if (!planets_ || !w.system) return 0.0;
+    return planets_->surfaceHeight(w.system->bodies[body], dirBody);
+}
+
+void SystemRenderer::render(Renderer& r, const FrameView& v, World& w, int selectedBody) {
+    screen_.clear();
+    if (planets_) planets_->beginFrame(v.frame);
+    if (!w.system) return;
+    StarSystem& sys = *w.system;
+    double pxAngle = 2.0 * std::tan(v.fovY * 0.5) / v.height;
+    double simT = w.simTime;
+
+    struct PointV { float x, y, z, flux, r, g, b; };
+    std::vector<PointV> points;
+
+    glEnable(GL_DEPTH_TEST);
+    glDepthMask(GL_TRUE);
+    glDepthFunc(GL_GREATER);
+    glEnable(GL_CULL_FACE);
+    glCullFace(GL_BACK);
+    glFrontFace(GL_CCW);
+
+    for (size_t i = 0; i < sys.bodies.size(); i++) {
+        const Body& b = sys.bodies[i];
+        if (!b.alive) continue;
+        dvec3 rel = sys.bodyPos((int)i) - v.camPos;
+        double d = glm::length(rel);
+        double angR = std::asin(std::min(b.radius / d, 1.0));
+        double px = angR / pxAngle;
+        BodyScreenInfo si{(int)i, vec2(0), (float)px, d, false};
+        si.visible = v.project(rel, si.ndc);
+        screen_.push_back(si);
+
+        dvec3 lightDir(0, 0, 1);
+        double E = sys.irradiance(b.pos, &lightDir);
+        vec3 lightColor(1.0f);
+        {
+            // Colour of the dominant star.
+            double best = 0;
+            for (auto& s : sys.bodies)
+                if (s.alive && s.type == BodyType::Star) {
+                    double e = s.luminosity / glm::length2(s.pos - b.pos);
+                    if (e > best) { best = e; lightColor = blackbodyColor(s.temperature); }
+                }
+        }
+
+        // Point sprite while unresolved.
+        if (px < 2.0) {
+            double flux;
+            vec3 col;
+            if (b.type == BodyType::Star) {
+                flux = b.luminosity / (4.0 * PI * d * d) * W_TO_SCENE;
+                col = blackbodyColor(b.temperature);
+            } else {
+                dvec3 toCam = -rel / d;
+                double alpha = std::acos(std::clamp(glm::dot(toCam, lightDir), -1.0, 1.0));
+                double phase = (std::sin(alpha) + (PI - alpha) * std::cos(alpha)) / PI;
+                double I = (2.0 / 3.0) * b.albedo * E * b.radius * b.radius * phase;
+                flux = I / (d * d) * W_TO_SCENE;
+                col = bodyColor(b) * lightColor;
+                float m = std::max(col.r, std::max(col.g, col.b));
+                col /= std::max(m, 1e-3f);
+            }
+            float fade = (float)std::clamp(2.0 - px, 0.0, 1.0);
+            vec3 rf = toF(rel);
+            points.push_back({rf.x, rf.y, rf.z, (float)(flux * fade), col.r, col.g, col.b});
+        }
+        if (px < 0.7) continue;
+
+        mat3 rot = mat3(glm::mat3_cast(b.orientation(simT)));
+        if (b.type == BodyType::Star) {
+            star_.use();
+            star_.set("uCenter", toF(rel));
+            star_.set("uRadius", (float)b.radius);
+            star_.set("uBodyRot", rot);
+            star_.set("uColor", blackbodyColor(b.temperature));
+            double radiance = b.luminosity / (4.0 * PI * b.radius * b.radius) / PI * W_TO_SCENE;
+            star_.set("uRadiance", (float)radiance);
+            star_.set("uNoise3D", 5);
+            star_.set("uTime", (float)std::fmod(simT, 1e5));
+            star_.set("uSeed", (float)(b.id % 997) * 0.13f);
+            r.noise3D().bind(5);
+        } else if (b.type == BodyType::GasGiant || b.type == BodyType::IceGiant) {
+            giant_.use();
+            giant_.set("uCenter", toF(rel));
+            giant_.set("uRadius", (float)b.radius);
+            giant_.set("uBodyRot", rot);
+            giant_.set("uLightDir", toF(lightDir));
+            giant_.set("uIrradiance", (float)(E * W_TO_SCENE));
+            giant_.set("uLightColor", lightColor);
+            giant_.setArr("uBand", b.surf.bandColors, 4);
+            giant_.set("uBandCount", b.surf.bandCount);
+            giant_.set("uTurb", b.surf.turbulence);
+            giant_.set("uSeed", (float)(b.surf.seed % 1000) * 0.0137f);
+            giant_.set("uTime", (float)std::fmod(simT, 3.0e7));
+            giant_.set("uStorms", b.surf.storms);
+            giant_.set("uNoise3D", 5);
+            giant_.set("uHasRings", b.rings ? 1 : 0);
+            giant_.set("uRingRadii", vec2((float)b.ringInner, (float)b.ringOuter));
+            r.noise3D().bind(5);
+        } else {
+            if (planets_ && planets_->wantsBody(b, px)) {
+                planets_->renderBody(r, v, sys, (int)i, simT, toF(lightDir), (float)(E * W_TO_SCENE), lightColor);
+                continue;
+            }
+            rocky_.use();
+            rocky_.set("uCenter", toF(rel));
+            rocky_.set("uRadius", (float)b.radius);
+            rocky_.set("uBodyRot", rot);
+            rocky_.set("uLightDir", toF(lightDir));
+            rocky_.set("uIrradiance", (float)(E * W_TO_SCENE));
+            rocky_.set("uLightColor", lightColor);
+            rocky_.set("uRock", b.surf.rockColor);
+            rocky_.set("uRock2", b.surf.rockColor2);
+            rocky_.set("uLiquid", b.surf.liquid == 3 ? vec3(1.0f, 0.4f, 0.1f) : b.surf.liquidColor);
+            rocky_.set("uWater", b.surf.waterFraction);
+            rocky_.set("uSeed", (float)(b.surf.seed % 1000) * 0.0137f);
+            rocky_.set("uNoise3D", 5);
+            r.noise3D().bind(5);
+        }
+        glBindVertexArray(sphereVao_);
+        glDrawElements(GL_TRIANGLES, sphereIndexCount_, GL_UNSIGNED_INT, nullptr);
+    }
+    glBindVertexArray(0);
+    glDisable(GL_CULL_FACE);
+
+    // Rings: translucent, depth tested against bodies.
+    glDepthMask(GL_FALSE);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    for (size_t i = 0; i < sys.bodies.size(); i++) {
+        const Body& b = sys.bodies[i];
+        if (!b.alive || !b.rings) continue;
+        dvec3 rel = sys.bodyPos((int)i) - v.camPos;
+        double px = b.ringOuter / glm::length(rel) / pxAngle;
+        if (px < 1.5) continue;
+        dvec3 lightDir(0, 0, 1);
+        double E = sys.irradiance(b.pos, &lightDir);
+        ring_.use();
+        ring_.set("uCenter", toF(rel));
+        ring_.set("uAxis", mat3(glm::mat3_cast(b.axisFrame)));
+        ring_.set("uInner", (float)b.ringInner);
+        ring_.set("uOuter", (float)b.ringOuter);
+        ring_.set("uPlanetR", (float)b.radius);
+        ring_.set("uSunDir", toF(lightDir));
+        ring_.set("uIrr", (float)(E * W_TO_SCENE));
+        ring_.set("uSunColor", blackbodyColor(sys.bodies[0].temperature));
+        ring_.set("uRingColor", b.ringColor);
+        ring_.set("uSeed", (float)(b.ringSeed % 1000) * 0.0131f);
+        ring_.set("uNoise3D", 5);
+        r.noise3D().bind(5);
+        glBindVertexArray(ringVao_);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, ringVerts_);
+    }
+    glBindVertexArray(0);
+    glDisable(GL_BLEND);
+    glDepthMask(GL_TRUE);
+
+    // Additive overlays: depth-tested but not written.
+    glDepthMask(GL_FALSE);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE);
+
+    if (!points.empty()) {
+        point_.use();
+        point_.set("uGain", 1.0f);
+        glBindBuffer(GL_ARRAY_BUFFER, pointVbo_);
+        glBufferData(GL_ARRAY_BUFFER, points.size() * sizeof(PointV), points.data(), GL_STREAM_DRAW);
+        glBindVertexArray(pointVao_);
+        glDrawArrays(GL_POINTS, 0, (GLsizei)points.size());
+    }
+
+    // Orbits
+    if (showOrbits) {
+        std::vector<float> verts;
+        struct Draw { int first, count; vec4 color; };
+        std::vector<Draw> draws;
+        const int SEG = 256;
+        for (size_t i = 0; i < sys.bodies.size(); i++) {
+            const Body& b = sys.bodies[i];
+            if (!b.alive || (b.type == BodyType::Star && i == 0)) continue;
+            double a, e;
+            dvec3 peri, nrm;
+            if (!sys.osculating((int)i, a, e, peri, nrm)) continue;
+            dvec3 center;
+            if (b.parent >= 0) center = sys.bodyPos(b.parent) - v.camPos;
+            else {
+                dvec3 c(0);
+                double M = 0;
+                for (auto& s : sys.bodies)
+                    if (s.alive && s.type == BodyType::Star) { c += s.pos * s.mass; M += s.mass; }
+                center = (sys.origin + c / M) - v.camPos;
+            }
+            double dist = std::max(glm::length(center) - a, a * 0.05);
+            double orbitPx = a / dist / pxAngle;
+            float fade = (float)std::clamp((orbitPx - 8.0) / 30.0, 0.0, 1.0);
+            if (fade <= 0.0f) continue;
+            dvec3 q = glm::cross(nrm, peri);
+            double p = a * (1.0 - e * e);
+            Draw dr{(int)(verts.size() / 4), SEG + 1, vec4(0)};
+            for (int k = 0; k <= SEG; k++) {
+                double th = TAU * k / SEG;
+                double rr = p / (1.0 + e * std::cos(th));
+                dvec3 pt = center + (peri * std::cos(th) + q * std::sin(th)) * rr;
+                vec3 f = toF(pt);
+                verts.insert(verts.end(), {f.x, f.y, f.z, 1.0f});
+            }
+            bool sel = (int)i == selectedBody;
+            vec3 col = sel ? vec3(1.0f, 0.85f, 0.3f) : (b.level <= 1 ? vec3(0.35f, 0.6f, 1.0f) : vec3(0.6f, 0.6f, 0.65f));
+            dr.color = vec4(col, orbitAlpha * fade * (sel ? 1.6f : 1.0f));
+            draws.push_back(dr);
+        }
+        if (!draws.empty()) {
+            orbit_.use();
+            glBindBuffer(GL_ARRAY_BUFFER, orbitVbo_);
+            glBufferData(GL_ARRAY_BUFFER, verts.size() * 4, verts.data(), GL_STREAM_DRAW);
+            glBindVertexArray(orbitVao_);
+            for (auto& d : draws) {
+                orbit_.set("uColor", d.color);
+                glDrawArrays(GL_LINE_STRIP, d.first, d.count);
+            }
+        }
+    }
+
+    // Star glare
+    glare_.use();
+    glBindVertexArray(r.fullscreenVao());
+    for (size_t i = 0; i < sys.bodies.size(); i++) {
+        const Body& b = sys.bodies[i];
+        if (!b.alive || b.type != BodyType::Star || b.luminosity <= 0) continue;
+        dvec3 rel = sys.bodyPos((int)i) - v.camPos;
+        double d = glm::length(rel);
+        double flux = b.luminosity / (4.0 * PI * d * d) * W_TO_SCENE;
+        double val = flux * r.exposure() / v.pixelSolidAngle;
+        if (val < 0.05) continue;
+        double size = std::clamp(0.012 * std::pow(val, 0.25), 0.01, 1.2);
+        double angR = b.radius / d;
+        double tanHalf = std::tan(v.fovY * 0.5);
+        size = std::max(size, angR / tanHalf * 4.0);
+        glare_.set("uCenter", toF(rel));
+        glare_.set("uSizeNdc", (float)size);
+        vec3 col = blackbodyColor(b.temperature) * (float)std::min(val * 0.02, 3.0);
+        glare_.set("uColor", col);
+        glare_.set("uCore", 0.08f);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    }
+
+    glBindVertexArray(0);
+    glDisable(GL_BLEND);
+    glDepthMask(GL_TRUE);
+}
+
+void SystemRenderer::renderPost(Renderer& r, const FrameView& v, World& w) {
+    if (!w.system || !planets_) return;
+    planets_->renderAtmospheres(r, v, *w.system, w.simTime);
+}

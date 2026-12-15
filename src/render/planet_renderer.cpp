@@ -1,0 +1,793 @@
+#include "render/planet_renderer.h"
+#include "render/system_renderer.h"
+#include "core/jobs.h"
+#include "core/log.h"
+#include <algorithm>
+#include <cstdlib>
+#include <functional>
+#include <stb/stb_image_write.h>
+
+using namespace units;
+
+bool PlanetRenderer::init(Renderer& r) {
+    bool ok = true;
+    ok &= gen_.loadCompute("planet/terrain_gen.comp");
+    ok &= shade_.loadCompute("planet/terrain_shade.comp");
+    ok &= terrain_.loadGraphics("planet/terrain.vert", "planet/terrain.frag");
+    ok &= lutGen_.loadCompute("planet/atmo_lut.comp");
+    ok &= atmo_.loadGraphics("post/fullscreen.vert", "planet/atmosphere.frag");
+    ok &= cloudGen_.loadCompute("planet/cloud_gen.comp");
+
+    poolP_.create2DArray(65, 65, POOL, GL_RGBA32F);
+    poolW_.create2DArray(65, 65, POOL, GL_R32F);
+    poolN_.create2DArray(65, 65, POOL, GL_RGBA8_SNORM);
+    poolM_.create2DArray(65, 65, POOL, GL_RGBA8);
+    poolM2_.create2DArray(65, 65, POOL, GL_RGBA8);
+    // Each in-flight chunk gets its own scratch layer so consecutive dispatches
+    // never overwrite data another dispatch is still reading.
+    for (auto& s : scratch_) {
+        s.create2DArray(67, 67, SCRATCH_LAYERS, GL_RGBA32F);
+        s.filter(GL_NEAREST, GL_NEAREST);
+    }
+    owner_.assign(POOL, nullptr);
+    for (int i = POOL - 1; i >= 0; i--) free_.push_back(i);
+
+    // Shared chunk grid: 65x65 vertices (one per texel) plus a skirt ring.
+    std::vector<float> v;
+    std::vector<uint16_t> idx;
+    const int G = 65;
+    for (int y = 0; y < G; y++)
+        for (int x = 0; x < G; x++) v.insert(v.end(), {(float)x, (float)y, 0.0f});
+    for (int y = 0; y < G - 1; y++)
+        for (int x = 0; x < G - 1; x++) {
+            uint16_t a = (uint16_t)(y * G + x), b = a + 1, c = (uint16_t)(a + G), d = c + 1;
+            idx.insert(idx.end(), {a, b, d, a, d, c});
+        }
+    std::vector<int> perim;
+    for (int x = 0; x < G; x++) perim.push_back(x);
+    for (int y = 1; y < G; y++) perim.push_back(y * G + G - 1);
+    for (int x = G - 2; x >= 0; x--) perim.push_back((G - 1) * G + x);
+    for (int y = G - 2; y >= 0; y--) perim.push_back(y * G);
+    uint16_t skirtBase = (uint16_t)(v.size() / 3);
+    for (int p : perim) v.insert(v.end(), {(float)(p % G), (float)(p / G), 1.0f});
+    for (size_t i = 0; i + 1 < perim.size(); i++) {
+        uint16_t e0 = (uint16_t)perim[i], e1 = (uint16_t)perim[i + 1];
+        uint16_t s0 = (uint16_t)(skirtBase + i), s1 = (uint16_t)(skirtBase + i + 1);
+        idx.insert(idx.end(), {e0, s0, s1, e0, s1, e1});
+    }
+    glGenVertexArrays(1, &gridVao_);
+    glGenBuffers(1, &gridVbo_);
+    glGenBuffers(1, &gridIbo_);
+    glBindVertexArray(gridVao_);
+    glBindBuffer(GL_ARRAY_BUFFER, gridVbo_);
+    glBufferData(GL_ARRAY_BUFFER, v.size() * 4, v.data(), GL_STATIC_DRAW);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 12, (void*)0);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, gridIbo_);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, idx.size() * 2, idx.data(), GL_STATIC_DRAW);
+    glBindVertexArray(0);
+    gridIndexCount_ = (int)idx.size();
+    glGenBuffers(SCRATCH_LAYERS, riverSsbos_);
+    glGenBuffers(1, &instSsbo_);
+    for (GLuint b : riverSsbos_) {
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, b);
+        glBufferData(GL_SHADER_STORAGE_BUFFER, 48 * 16, nullptr, GL_DYNAMIC_DRAW);
+    }
+    return ok;
+}
+
+void PlanetRenderer::reload() {
+    gen_.reload();
+    shade_.reload();
+    terrain_.reload();
+    lutGen_.reload();
+    atmo_.reload();
+    cloudGen_.reload();
+    // Regenerate all terrain with the new shaders.
+    for (auto& [id, pg] : planets_) {
+        for (auto& root : pg->roots)
+            if (root) {
+                std::function<void(TerrainNode*)> drop = [&](TerrainNode* n) {
+                    if (n->layer >= 0) {
+                        owner_[n->layer] = nullptr;
+                        free_.push_back(n->layer);
+                        n->layer = -1;
+                    }
+                    for (auto& c : n->child)
+                        if (c) drop(c.get());
+                };
+                drop(root.get());
+            }
+        pg->cloudsReady = false;
+        pg->lutReady = false;
+    }
+}
+
+size_t PlanetRenderer::pendingMacros() const {
+    size_t n = 0;
+    for (auto& [id, pg] : planets_)
+        if (pg->job) n++;
+    return n;
+}
+
+PlanetGpu& PlanetRenderer::get(const Body& b) {
+    auto it = planets_.find(b.id);
+    if (it != planets_.end()) return *it->second;
+    auto pg = std::make_unique<PlanetGpu>();
+    pg->id = b.id;
+    pg->body = b;
+    auto& ref = *pg;
+    planets_[b.id] = std::move(pg);
+    return ref;
+}
+
+void PlanetRenderer::startMacro(PlanetGpu& pg, const Body& b) {
+    auto job = std::make_shared<MacroJob>();
+    pg.job = job;
+    activeJobs_++;
+    Body copy = b;
+    JobSystem::get().submit([job, copy]() {
+        job->result = generatePlanetMacro(copy, &job->cancel);
+        job->done = true;
+    }, 1);
+}
+
+void PlanetRenderer::scheduleMacros() {
+    // Collect finished jobs.
+    for (auto& [id, pg] : planets_) {
+        if (pg->job && pg->job->done) {
+            pg->macro = pg->job->result;
+            pg->job.reset();
+            activeJobs_--;
+            if (pg->macro) upload(*pg);
+        }
+    }
+    // Start the most important pending ones (largest on screen).
+    while (activeJobs_ < 2) {
+        PlanetGpu* best = nullptr;
+        for (auto& [id, pg] : planets_) {
+            if (pg->macro || pg->job || !isRocky(pg->body.type)) continue;
+            if (frame_ - pg->lastFrame > 2) continue;
+            if (!best || pg->priority > best->priority) best = pg.get();
+        }
+        if (!best) break;
+        startMacro(*best, best->body);
+    }
+    // Forget planets not seen for a while (another system).
+    for (auto it = planets_.begin(); it != planets_.end();) {
+        PlanetGpu& pg = *it->second;
+        if (frame_ - pg.lastFrame > 900 && !pg.job) {
+            for (auto& root : pg.roots)
+                if (root) freeNode(root.get());
+            it = planets_.erase(it);
+        } else ++it;
+    }
+}
+
+void PlanetRenderer::upload(PlanetGpu& pg) {
+    PlanetMacro& m = *pg.macro;
+    pg.macro0.create2DArray(m.S, m.S, 6, GL_RGBA32F);
+    pg.macro0.filter(GL_NEAREST, GL_NEAREST);
+    glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, m.S, m.S, 6, GL_RGBA, GL_FLOAT, m.d0.data());
+    pg.macro1.create2DArray(m.S, m.S, 6, GL_RGBA16F);
+    pg.macro1.filter(GL_NEAREST, GL_NEAREST);
+    glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, m.S, m.S, 6, GL_RGBA, GL_FLOAT, m.d1.data());
+    for (int f = 0; f < 6; f++) {
+        auto n = std::make_unique<TerrainNode>();
+        n->face = f;
+        n->a0 = -1;
+        n->b0 = -1;
+        n->size = 2;
+        n->dir0 = cubeToSphere(f, 0, 0);
+        n->angRadius = std::acos(glm::dot(cubeToSphere(f, 1, 1), n->dir0));
+        n->hCenter = (m.minH + m.maxH) * 0.5f;
+        n->hRange = (m.maxH - m.minH) * 0.5f + 2000.0f;
+        pg.roots[f] = std::move(n);
+    }
+    pg.uploaded = true;
+}
+
+void PlanetRenderer::makeChildren(TerrainNode* n, const PlanetMacro* m, double R) {
+    for (int i = 0; i < 4; i++) {
+        auto c = std::make_unique<TerrainNode>();
+        int cx = i & 1, cy = i >> 1;
+        c->face = n->face;
+        c->level = n->level + 1;
+        c->x = n->x * 2 + cx;
+        c->y = n->y * 2 + cy;
+        c->size = n->size * 0.5;
+        c->a0 = n->a0 + cx * c->size;
+        c->b0 = n->b0 + cy * c->size;
+        c->dir0 = cubeToSphere(c->face, c->a0 + c->size * 0.5, c->b0 + c->size * 0.5);
+        double ar = 0;
+        for (int k = 0; k < 4; k++) {
+            dvec3 cd = cubeToSphere(c->face, c->a0 + (k & 1) * c->size, c->b0 + (k >> 1) * c->size);
+            ar = std::max(ar, std::acos(std::clamp(glm::dot(cd, c->dir0), -1.0, 1.0)));
+        }
+        c->angRadius = ar;
+        c->parent = n;
+        // Height bounds from the CPU terrain function at the centre plus a
+        // relief allowance that shrinks with the chunk size.
+        double arc = ar * 2.0 * R;
+        if (m) {
+            double water;
+            double h = m->height(c->dir0, &water);
+            c->hCenter = (float)std::max(h, water);
+            c->hRange = (float)std::clamp(arc * 0.3 + 40.0, 60.0, (double)(m->maxH - m->minH) + 2000.0);
+        }
+        n->child[i] = std::move(c);
+    }
+}
+
+void PlanetRenderer::freeNode(TerrainNode* n) {
+    if (n->layer >= 0) {
+        owner_[n->layer] = nullptr;
+        free_.push_back(n->layer);
+        n->layer = -1;
+    }
+    for (auto& c : n->child)
+        if (c) freeNode(c.get());
+}
+
+int PlanetRenderer::allocLayer(TerrainNode* n) {
+    if (free_.empty()) {
+        // Evict the least recently used chunk that was not drawn this frame.
+        int best = -1;
+        uint32_t oldest = UINT32_MAX;
+        for (int i = 0; i < POOL; i++) {
+            TerrainNode* o = owner_[i];
+            if (!o || o->lastUsed + 1 >= frame_) continue;
+            if (o->level == 0) continue; // keep roots
+            if (o->lastUsed < oldest) {
+                oldest = o->lastUsed;
+                best = i;
+            }
+        }
+        if (best < 0) {
+            static uint32_t lastLog = 0;
+            if (frame_ - lastLog > 120) {
+                lastLog = frame_;
+                int recent = 0, roots = 0;
+                for (auto* o : owner_)
+                    if (o) {
+                        if (o->level == 0) roots++;
+                        else if (o->lastUsed + 1 >= frame_) recent++;
+                    }
+                LOGW("chunk pool exhausted: %d recently used, %d roots", recent, roots);
+            }
+            return -1;
+        }
+        owner_[best]->layer = -1;
+        owner_[best] = nullptr;
+        free_.push_back(best);
+    }
+    int l = free_.back();
+    free_.pop_back();
+    owner_[l] = n;
+    n->layer = l;
+    return l;
+}
+
+void PlanetRenderer::generate(Renderer& r, PlanetGpu& pg, const Body& b, TerrainNode* n) {
+    if (allocLayer(n) < 0) return;
+    n->lastUsed = frame_; // protect from eviction until it has had a chance to be drawn
+    const PlanetMacro& m = *pg.macro;
+    const CubeFace& cf = cubeFace(n->face);
+    double R = b.radius;
+    double arc = n->size * 0.25 * PI * R;
+    double texelM = arc / 64.0;
+    int kEnd = std::min(planetMaxOctave(R) + 1, (int)std::floor(std::log2(R / (2.0 * texelM))) + 1);
+    kEnd = std::clamp(kEnd, m.kMacro, sh::NOCT);
+
+    vec3 off9[9];
+    for (int j = 0; j < 3; j++)
+        for (int i = 0; i < 3; i++) {
+            dvec3 d = cubeToSphere(n->face, n->a0 + n->size * i * 0.5, n->b0 + n->size * j * 0.5);
+            off9[j * 3 + i] = vec3(d - n->dir0);
+        }
+    sh::OctaveSet oct;
+    sh::computeOctaves(n->dir0, oct);
+
+    std::vector<GpuRiverSeg> rivers;
+    if (m.hydrology && !getenv("NO_RIVERS")) m.chunkRivers(n->face, n->a0, n->a0 + n->size, n->b0, n->b0 + n->size, texelM, n->dir0, R, rivers);
+    GLuint rbuf = riverSsbos_[scratchNext_];
+    if (!rivers.empty()) {
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, rbuf);
+        glBufferData(GL_SHADER_STORAGE_BUFFER, rivers.size() * sizeof(GpuRiverSeg), rivers.data(), GL_DYNAMIC_DRAW);
+    }
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, rbuf);
+
+    gen_.use();
+    gen_.set("uFace", n->face);
+    gen_.set("uA0", vec2((float)n->a0, (float)n->b0));
+    gen_.set("uSize", (float)n->size);
+    gen_.set("uDir0", vec3(n->dir0));
+    gen_.setArr("uOff9", off9, 9);
+    gen_.set("uLagrange", n->level >= 6 ? 1 : 0);
+    gen_.set("uFaceN", vec3(cf.n));
+    gen_.set("uFaceT", vec3(cf.t));
+    gen_.set("uFaceB", vec3(cf.b));
+    glUniform3fv(gen_.loc("uOctBase"), sh::NOCT, &oct.base[0].x);
+    glUniform3fv(gen_.loc("uOctFrac"), sh::NOCT, &oct.frac[0].x);
+    mat3 rots[3] = {sh::octaveRotation(0), sh::octaveRotation(1), sh::octaveRotation(2)};
+    glUniformMatrix3fv(gen_.loc("uOctRot"), 3, GL_FALSE, &rots[0][0][0]);
+    gen_.set("uKEnd", kEnd);
+    gen_.set("uRadius", (float)R);
+    gen_.set("uMountainHeight", m.shape.mountainHeight);
+    gen_.set("uCraterDensity", m.shape.craterDensity);
+    gen_.set("uVolcanism", m.shape.volcanism);
+    gen_.set("uSeed", (float)(m.shape.seed % 289u));
+    gen_.set("uType", m.shape.type);
+    gen_.set("uKMacro", m.kMacro);
+    gen_.set("uLiquid", b.surf.liquid != 0 && b.surf.waterFraction > 0 ? b.surf.liquid : 0);
+    gen_.set("uMacro0", 0);
+    gen_.set("uMacro1", 1);
+    pg.macro0.bind(0);
+    pg.macro1.bind(1);
+    gen_.set("uMacroN", m.N);
+    gen_.set("uRiverCount", (int)rivers.size());
+    gen_.set("uTexelM", (float)texelM);
+    gen_.set("uGenDebug", getenv("GEN_DEBUG") ? atoi(getenv("GEN_DEBUG")) : 0);
+    int sl = scratchNext_;
+    scratchNext_ = (scratchNext_ + 1) % SCRATCH_LAYERS;
+    for (int i = 0; i < 3; i++) glBindImageTexture(i, scratch_[i].id, 0, GL_FALSE, sl, GL_WRITE_ONLY, GL_RGBA32F);
+    glDispatchCompute(9, 9, 1);
+    glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+
+    shade_.use();
+    shade_.set("uLayer", n->layer);
+    shade_.set("uDir0", vec3(n->dir0));
+    shade_.set("uRadius", (float)R);
+    shade_.set("uNoLift", getenv("NO_LIFT") ? 1 : 0);
+    for (int i = 0; i < 3; i++) glBindImageTexture(i, scratch_[i].id, 0, GL_FALSE, sl, GL_READ_ONLY, GL_RGBA32F);
+    glBindImageTexture(3, poolP_.id, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_RGBA32F);
+    glBindImageTexture(4, poolW_.id, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_R32F);
+    glBindImageTexture(5, poolN_.id, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_RGBA8_SNORM);
+    glBindImageTexture(6, poolM_.id, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_RGBA8);
+    glBindImageTexture(7, poolM2_.id, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_RGBA8);
+    glDispatchCompute(9, 9, 1);
+    glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
+    if (getenv("GEN_FINISH")) glFinish();
+    chunksGenerated++;
+}
+
+void PlanetRenderer::setAtmoUniforms(Shader& s, const Body& b) {
+    const Atmosphere& a = b.atm;
+    s.set("uAtmR", (float)b.radius);
+    s.set("uAtmTop", (float)(b.radius + a.height));
+    s.set("uBetaR", a.rayleigh);
+    s.set("uBetaM", a.mie);
+    s.set("uBetaMA", a.mieAbsorb);
+    s.set("uBetaO", a.ozone);
+    s.set("uHR", (float)a.scaleHeightR);
+    s.set("uHM", (float)a.scaleHeightM);
+    s.set("uMieG", a.mieG);
+    s.set("uHasAtm", a.present ? 1 : 0);
+}
+
+void PlanetRenderer::ensureLut(PlanetGpu& pg, const Body& b) {
+    if (pg.lutReady || !b.atm.present) return;
+    pg.lut.create2D(256, 64, GL_RGBA16F);
+    lutGen_.use();
+    setAtmoUniforms(lutGen_, b);
+    glBindImageTexture(0, pg.lut.id, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA16F);
+    glDispatchCompute(32, 8, 1);
+    glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
+    pg.lutReady = true;
+}
+
+void PlanetRenderer::updateClouds(Renderer& r, PlanetGpu& pg, const Body& b, double simTime, bool full) {
+    if (!b.atm.clouds) return;
+    const int SIZE = 1024;
+    auto renderFace = [&](Texture& tex, int face, double t) {
+        cloudGen_.use();
+        cloudGen_.set("uSize", SIZE);
+        cloudGen_.set("uTime", (float)std::fmod(t, 1.0e7));
+        cloudGen_.set("uCover", b.atm.cloudCover);
+        cloudGen_.set("uStorm", b.atm.stormFrequency);
+        cloudGen_.set("uWind", b.atm.windSpeed);
+        cloudGen_.set("uSeed", (float)(b.surf.seed % 977) * 0.37f);
+        cloudGen_.set("uOpaque", b.atm.opaqueDeck ? 1 : 0);
+        cloudGen_.set("uNoise3D", 5);
+        cloudGen_.set("uFace", face);
+        r.noise3D().bind(5);
+        glBindImageTexture(0, tex.id, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_R8);
+        glDispatchCompute(SIZE / 8, SIZE / 8, 1);
+    };
+    if (!pg.cloudsReady) {
+        for (auto& t : pg.clouds) t.createCube(SIZE, GL_R8);
+        for (int f = 0; f < 6; f++) renderFace(pg.clouds[pg.cloudFront], f, simTime);
+        pg.cloudTime = simTime;
+        pg.cloudsReady = true;
+        pg.cloudFace = 6;
+        if (const char* dir = getenv("CLOUD_DUMP")) {
+            glMemoryBarrier(GL_ALL_BARRIER_BITS);
+            std::vector<uint8_t> px((size_t)SIZE * SIZE);
+            pg.clouds[pg.cloudFront].bind(0);
+            for (int f = 0; f < 6; f++) {
+                glPixelStorei(GL_PACK_ALIGNMENT, 1);
+                glGetTexImage(GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, 0, GL_RED, GL_UNSIGNED_BYTE, px.data());
+                std::string path = std::string(dir) + "/cloud_" + std::to_string(f) + ".png";
+                stbi_write_png(path.c_str(), SIZE, SIZE, 1, px.data(), SIZE);
+            }
+        }
+    } else if (pg.cloudFace < 6) {
+        // Continue building the back map; all its faces share one time.
+        renderFace(pg.clouds[1 - pg.cloudFront], pg.cloudFace++, pg.cloudBuildTime);
+        if (pg.cloudFace == 6) {
+            pg.cloudFront = 1 - pg.cloudFront;
+            pg.cloudTime = pg.cloudBuildTime;
+        }
+    } else if (std::abs(simTime - pg.cloudTime) > 900.0) {
+        pg.cloudBuildTime = simTime;
+        pg.cloudFace = 0;
+    }
+    glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
+    (void)full;
+}
+
+bool PlanetRenderer::wantsBody(const Body& b, double px) {
+    PlanetGpu& pg = get(b);
+    pg.lastFrame = frame_;
+    pg.priority = (float)px;
+    pg.body = b;
+    if (!isRocky(b.type)) return false;
+    return pg.uploaded && px > 1.0;
+}
+
+double PlanetRenderer::surfaceHeight(const Body& b, const dvec3& dir) {
+    auto it = planets_.find(b.id);
+    if (it == planets_.end() || !it->second->macro) return 0.0;
+    double water;
+    double h = it->second->macro->height(dir, &water);
+    return std::max(h, water);
+}
+
+void PlanetRenderer::renderBody(Renderer& r, const FrameView& v, const StarSystem& sys, int index, double simTime,
+                                const vec3& lightDir, float irradiance, const vec3& lightColor) {
+    const Body& b = sys.bodies[index];
+    PlanetGpu& pg = get(b);
+    if (!pg.uploaded) return;
+    ensureLut(pg, b);
+    updateClouds(r, pg, b, simTime, false);
+    const PlanetMacro& m = *pg.macro;
+
+    dquat q = b.orientation(simTime);
+    dmat3 Rm = glm::mat3_cast(q);
+    dmat3 Ri = glm::transpose(Rm);
+    dvec3 bodyRel = sys.bodyPos(index) - v.camPos;
+    dvec3 camBody = Ri * (-bodyRel);
+    double D = glm::length(camBody);
+    double R = b.radius;
+    double minH = std::min((double)m.minH, 0.0) - 200.0, maxH = m.maxH + 1500.0;
+    double Rmin = R + minH, Rmax = R + maxH;
+    double pxAngle = 2.0 * std::tan(v.fovY * 0.5) / v.height;
+    int maxLevel = (int)std::ceil(std::log2(PI * R / (2.0 * 64.0 * 0.6)));
+    maxLevel = std::clamp(maxLevel, 4, 22);
+
+    // Camera frustum in the body frame.
+    dmat3 camB = Ri * v.camRot;
+    dvec3 cr = camB[0], cu = camB[1], cf = -camB[2];
+    double th = std::tan(v.fovY * 0.5), tw = th * v.width / v.height;
+    dvec3 planes[4] = {glm::normalize(glm::cross(cu, cf + cr * tw)), glm::normalize(glm::cross(cf - cr * tw, cu)),
+                       glm::normalize(glm::cross(cf + cu * th, cr)), glm::normalize(glm::cross(cr, cf - cu * th))};
+    // Make sure normals point inwards.
+    for (auto& p : planes)
+        if (glm::dot(p, cf) < 0) p = -p;
+
+    std::vector<TerrainNode*> draw;
+    std::vector<std::pair<double, TerrainNode*>> requests;
+    std::function<void(TerrainNode*)> visit = [&](TerrainNode* n) {
+        n->lastVisited = frame_;
+        if (D > Rmin) {
+            double camAng = std::acos(std::clamp(glm::dot(camBody / D, n->dir0), -1.0, 1.0));
+            double hor = std::acos(std::min(Rmin / D, 1.0)) + std::acos(std::min(Rmin / Rmax, 1.0));
+            if (camAng - n->angRadius > hor) return;
+        }
+        dvec3 c = n->dir0 * (R + n->hCenter);
+        double rad = n->angRadius * (R + n->hCenter) + n->hRange;
+        dvec3 rc = c - camBody;
+        for (auto& p : planes)
+            if (glm::dot(rc, p) < -rad) return;
+        double dist = std::max(glm::length(rc) - rad, 1.0);
+        double arc = n->angRadius * 2.0 * R;
+        double px = arc / dist / pxAngle;
+        bool wantSplit = px > lodPixels && n->level < maxLevel;
+        auto childrenReady = [&]() {
+            if (!n->child[0]) return false;
+            for (auto& ch : n->child)
+                if (ch->layer < 0) return false;
+            return true;
+        };
+        if (wantSplit) {
+            if (!n->child[0]) makeChildren(n, pg.macro.get(), R);
+            if (childrenReady()) {
+                for (auto& ch : n->child) visit(ch.get());
+                return;
+            }
+            for (auto& ch : n->child) {
+                if (ch->layer < 0) requests.push_back({ch->level * 1e9 + dist, ch.get()});
+                else ch->lastUsed = frame_; // siblings waiting for the rest
+            }
+        }
+        if (n->layer >= 0) {
+            draw.push_back(n);
+            n->lastUsed = frame_;
+        } else {
+            requests.push_back({n->level * 1e9 + dist - 1e8, n});
+            if (childrenReady())
+                for (auto& ch : n->child) visit(ch.get());
+        }
+    };
+    // Roots must always exist.
+    for (auto& root : pg.roots)
+        if (root->layer < 0) generate(r, pg, b, root.get());
+    for (auto& root : pg.roots) visit(root.get());
+
+    std::sort(requests.begin(), requests.end(), [](auto& a, auto& b) { return a.first < b.first; });
+    if (getenv("LOD_DEBUG") && frame_ % 30 == 0) {
+        int hist[24] = {0};
+        for (auto* n : draw) hist[std::min(n->level, 23)]++;
+        std::string hs;
+        for (int i = 0; i < 24; i++)
+            if (hist[i]) hs += std::to_string(i) + ":" + std::to_string(hist[i]) + " ";
+        int reqLevelMin = requests.empty() ? -1 : requests.front().second->level;
+        LOGI("lod %s: D-R=%.0f drawn [%s] requests %zu (min level %d) budget %d free %zu", b.name.c_str(), D - R, hs.c_str(),
+             requests.size(), reqLevelMin, budget_, free_.size());
+    }
+    for (auto& [p, n] : requests) {
+        if (budget_ <= 0) break;
+        if (n->layer >= 0) continue;
+        generate(r, pg, b, n);
+        budget_--;
+    }
+
+    // Prune subtrees that have not been visited for a while.
+    std::function<void(TerrainNode*)> prune = [&](TerrainNode* n) {
+        if (!n->child[0]) return;
+        bool stale = true;
+        for (auto& ch : n->child)
+            if (frame_ - ch->lastVisited < 600) stale = false;
+        if (stale) {
+            for (auto& ch : n->child) {
+                freeNode(ch.get());
+                ch.reset();
+            }
+            return;
+        }
+        for (auto& ch : n->child) prune(ch.get());
+    };
+    if (frame_ % 60 == 0)
+        for (auto& root : pg.roots) prune(root.get());
+
+    lastDraw_ = draw;
+    if (draw.empty()) return;
+    struct Inst {
+        vec4 refRel, dir0, info;
+    };
+    std::vector<Inst> inst;
+    inst.reserve(draw.size());
+    for (TerrainNode* n : draw) {
+        dvec3 ref = bodyRel + Rm * (n->dir0 * R);
+        double arc = n->angRadius * 2.0 * R;
+        inst.push_back({vec4(vec3(ref), (float)n->layer), vec4(vec3(n->dir0), getenv("NO_SKIRT") ? 0.0f : (float)std::clamp(arc / 64.0 * 1.5 + 2.0, 2.0, 1500.0)),
+                        vec4((float)n->level, 0, 0, 0)});
+    }
+    chunksDrawn += (int)draw.size();
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, instSsbo_);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, inst.size() * sizeof(Inst), inst.data(), GL_STREAM_DRAW);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, instSsbo_);
+
+    terrain_.use();
+    terrain_.set("uBodyRot", mat3(Rm));
+    terrain_.set("uPoolP", 0);
+    terrain_.set("uPoolW", 1);
+    terrain_.set("uPoolN", 2);
+    terrain_.set("uPoolM", 3);
+    terrain_.set("uPoolM2", 4);
+    terrain_.set("uNoise3D", 5);
+    terrain_.set("uClouds", 6);
+    terrain_.set("uTransLUT", 7);
+    poolP_.bind(0);
+    poolW_.bind(1);
+    poolN_.bind(2);
+    poolM_.bind(3);
+    poolM2_.bind(4);
+    r.noise3D().bind(5);
+    if (pg.cloudsReady) pg.cloudTex().bind(6);
+    if (pg.lutReady) pg.lut.bind(7);
+    setAtmoUniforms(terrain_, b);
+    terrain_.set("uSunDirBody", vec3(Ri * dvec3(lightDir)));
+    terrain_.set("uSunIrr", irradiance);
+    terrain_.set("uSunColor", lightColor);
+    terrain_.set("uCamBody", vec3(camBody));
+    dvec3 cm = glm::mod(camBody, dvec3(1024.0));
+    terrain_.set("uCamMod", vec3(cm));
+    terrain_.set("uType", (int)b.type);
+    terrain_.set("uLiquid", b.surf.liquid != 0 && b.surf.waterFraction > 0 ? b.surf.liquid : 0);
+    terrain_.set("uLife", b.surf.life ? 1 : 0);
+    terrain_.set("uIceCap", b.surf.iceCap);
+    terrain_.set("uVolcanism", std::max(b.surf.volcanism, 0.0f));
+    terrain_.set("uTime", (float)std::fmod(simTime, 10000.0));
+    terrain_.set("uRock", b.surf.rockColor);
+    terrain_.set("uRock2", b.surf.rockColor2);
+    terrain_.set("uSand", b.surf.sandColor);
+    terrain_.set("uLiquidColor", b.surf.liquidColor);
+    terrain_.set("uVeg", b.surf.vegColor);
+    terrain_.set("uIce", b.surf.iceColor);
+    terrain_.set("uHasClouds", (b.atm.clouds && pg.cloudsReady) ? 1 : 0);
+    terrain_.set("uCloudR", (float)(R + b.atm.cloudHeight));
+    // Glowing lava: visible-band radiance of rock near 1300 K, comparable to
+    // sunlit ground even close to the star.
+    terrain_.set("uLavaRadiance", (float)((b.type == BodyType::Lava ? 2.0e4 : 8.0e3) * W_TO_SCENE));
+    terrain_.set("uDebug", debugMode);
+    glDisable(GL_CULL_FACE);
+    glEnable(GL_DEPTH_TEST);
+    glDepthMask(GL_TRUE);
+    glBindVertexArray(gridVao_);
+    glDrawElementsInstanced(GL_TRIANGLES, gridIndexCount_, GL_UNSIGNED_SHORT, nullptr, (GLsizei)inst.size());
+    glBindVertexArray(0);
+}
+
+void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const StarSystem& sys, double simTime) {
+    scheduleMacros();
+    struct Item {
+        int idx;
+        double dist;
+    };
+    std::vector<Item> items;
+    double pxAngle = 2.0 * std::tan(v.fovY * 0.5) / v.height;
+    for (size_t i = 0; i < sys.bodies.size(); i++) {
+        const Body& b = sys.bodies[i];
+        if (!b.alive || !b.atm.present) continue;
+        dvec3 rel = sys.bodyPos((int)i) - v.camPos;
+        double d = glm::length(rel);
+        double px = (b.radius + b.atm.height) / d / pxAngle;
+        if (px < 1.5) continue;
+        items.push_back({(int)i, d});
+    }
+    if (items.empty() || getenv("NO_ATMO")) return;
+    std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) { return a.dist > b.dist; });
+    r.snapshotDepth();
+    r.bindColorOnlyFbo();
+    glDisable(GL_DEPTH_TEST);
+    glDepthMask(GL_FALSE);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_SRC1_COLOR);
+    for (auto& it : items) {
+        const Body& b = sys.bodies[it.idx];
+        PlanetGpu& pg = get(b);
+        pg.lastFrame = frame_;
+        pg.body = b;
+        ensureLut(pg, b);
+        if (b.atm.clouds && !isRocky(b.type)) updateClouds(r, pg, b, simTime, false);
+        dvec3 lightDir(0, 0, 1);
+        double E = sys.irradiance(b.pos, &lightDir);
+        vec3 lightColor(1.0f);
+        double best = 0;
+        for (auto& s : sys.bodies)
+            if (s.alive && s.type == BodyType::Star) {
+                double e = s.luminosity / glm::length2(s.pos - b.pos);
+                if (e > best) {
+                    best = e;
+                    lightColor = blackbodyColor(s.temperature);
+                }
+            }
+        atmo_.use();
+        setAtmoUniforms(atmo_, b);
+        atmo_.set("uTransLUT", 7);
+        pg.lut.bind(7);
+        atmo_.set("uDepth", 0);
+        r.depthCopy().bind(0);
+        atmo_.set("uCenterRel", vec3(sys.bodyPos(it.idx) - v.camPos));
+        atmo_.set("uSunDir", vec3(lightDir));
+        atmo_.set("uSunColor", lightColor);
+        atmo_.set("uSunIrr", (float)(E * W_TO_SCENE));
+        atmo_.set("uBodyRot", mat3(glm::mat3_cast(b.orientation(simTime))));
+        bool clouds = b.atm.clouds && pg.cloudsReady && !getenv("NO_CLOUDS");
+        atmo_.set("uHasClouds", clouds ? 1 : 0);
+        atmo_.set("uCloudR", (float)(b.radius + b.atm.cloudHeight));
+        atmo_.set("uCloudThick", b.atm.cloudThickness);
+        atmo_.set("uCloudColor", b.atm.cloudColor);
+        atmo_.set("uOpaqueDeck", b.atm.opaqueDeck ? 1 : 0);
+        atmo_.set("uClouds", 6);
+        if (clouds) pg.cloudTex().bind(6);
+        atmo_.set("uNoise3D", 5);
+        r.noise3D().bind(5);
+        atmo_.set("uTime", (float)std::fmod(simTime, 10000.0));
+        atmo_.set("uSteps", 32);
+        atmo_.set("uAtmoDebug", getenv("ATMO_ONLY") ? 1 : 0);
+        r.drawFullscreen();
+    }
+    glDisable(GL_BLEND);
+    r.bindSceneFbo();
+}
+
+
+void PlanetRenderer::validate(const Body& b) {
+    auto it = planets_.find(b.id);
+    if (it == planets_.end() || !it->second->macro) return;
+    const PlanetMacro& m = *it->second->macro;
+    std::vector<float> all((size_t)65 * 65 * POOL * 4);
+    poolP_.bind(0);
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    glGetTexImage(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA, GL_FLOAT, all.data());
+    double R = b.radius;
+    int bad = 0;
+    for (TerrainNode* n : lastDraw_) {
+        if (n->layer < 0) continue;
+        double worst = 0;
+        int wi = 0, wj = 0;
+        vec4 wv(0);
+        dvec3 we(0);
+        for (int j = 0; j < 65; j += 4)
+            for (int i = 0; i < 65; i += 4) {
+                const float* px = &all[(((size_t)n->layer * 65 + j) * 65 + i) * 4];
+                double a = n->a0 + n->size * i / 64.0, bb = n->b0 + n->size * j / 64.0;
+                dvec3 d = cubeToSphere(n->face, a, bb);
+                double h = px[3];
+                dvec3 expect = n->dir0 * h + (d - n->dir0) * (R + h);
+                dvec3 got(px[0], px[1], px[2]);
+                double err = glm::length(got - expect);
+                // Lifting to water level moves vertices radially; ignore that part.
+                double radial = glm::dot(got - expect, d);
+                err = glm::length((got - expect) - d * radial);
+                if (err > worst) {
+                    worst = err;
+                    wi = i;
+                    wj = j;
+                    wv = vec4(px[0], px[1], px[2], px[3]);
+                    we = expect;
+                }
+            }
+        // Height check against the CPU terrain function.
+        double hw = 0;
+        int hi = 0, hj = 0;
+        float texelM = (float)(n->size * 0.25 * PI * R / 64.0);
+        double hg = 0, hc = 0;
+        for (int j = 0; j < 65; j += 2)
+            for (int i = 0; i < 65; i += 2) {
+                const float* px = &all[(((size_t)n->layer * 65 + j) * 65 + i) * 4];
+                double a = n->a0 + n->size * i / 64.0, bb = n->b0 + n->size * j / 64.0;
+                dvec3 d = cubeToSphere(n->face, a, bb);
+                double hcpu;
+                if (getenv("GEN_DEBUG") && atoi(getenv("GEN_DEBUG")) == 1) {
+                    vec4 a0, a1;
+                    m.sample(d, a0, a1);
+                    hcpu = a0.x;
+                } else {
+                    int gd = getenv("GEN_DEBUG") ? atoi(getenv("GEN_DEBUG")) : 0;
+                    hcpu = m.height(d, nullptr, texelM, gd >= 100 ? gd - 100 : 99);
+                }
+                double e = std::abs(hcpu - px[3]);
+                if (e > hw) { hw = e; hi = i; hj = j; hg = px[3]; hc = hcpu; }
+            }
+        if (hw > (getenv("VAL_TOL") ? atof(getenv("VAL_TOL")) : 15.0)) {
+            if (bad < 12)
+                LOGW("chunk f%d L%d (%d,%d): height error %.1f m at texel (%d,%d): gpu %.1f cpu %.1f", n->face, n->level, n->x, n->y, hw, hi, hj, hg, hc);
+            bad++;
+        }
+        if (worst > 5.0) {
+            if (bad < 12)
+                LOGW("chunk f%d L%d (%d,%d) layer %d: horizontal error %.1f m at texel (%d,%d): got (%.1f %.1f %.1f h %.1f) expect (%.1f %.1f %.1f)",
+                     n->face, n->level, n->x, n->y, n->layer, worst, wi, wj, wv.x, wv.y, wv.z, wv.w, we.x, we.y, we.z);
+            bad++;
+        }
+    }
+    // Pool ownership consistency.
+    int ownerMismatch = 0, dup = 0;
+    std::unordered_map<int, TerrainNode*> seen;
+    std::function<void(TerrainNode*)> walk = [&](TerrainNode* n) {
+        if (n->layer >= 0) {
+            if (owner_[n->layer] != n) ownerMismatch++;
+            if (seen.count(n->layer)) dup++;
+            seen[n->layer] = n;
+        }
+        for (auto& c : n->child)
+            if (c) walk(c.get());
+    };
+    for (auto& [id, pg] : planets_)
+        for (auto& r : pg->roots)
+            if (r) walk(r.get());
+    LOGI("validated %zu chunks, %d bad; owner mismatches %d, duplicate layers %d", lastDraw_.size(), bad, ownerMismatch, dup);
+}

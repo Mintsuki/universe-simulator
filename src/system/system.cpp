@@ -1,0 +1,810 @@
+#include "system/system.h"
+#include "universe/names.h"
+#include "core/rng.h"
+#include "core/log.h"
+#include <algorithm>
+
+using namespace units;
+
+const char* bodyTypeName(BodyType t) {
+    switch (t) {
+    case BodyType::Star: return "Star";
+    case BodyType::GasGiant: return "Gas giant";
+    case BodyType::IceGiant: return "Ice giant";
+    case BodyType::Terrestrial: return "Terrestrial world";
+    case BodyType::Ocean: return "Ocean world";
+    case BodyType::Desert: return "Desert world";
+    case BodyType::Ice: return "Ice world";
+    case BodyType::Barren: return "Barren world";
+    case BodyType::Volcanic: return "Volcanic world";
+    case BodyType::Lava: return "Lava world";
+    case BodyType::Venusian: return "Greenhouse world";
+    case BodyType::Titan: return "Hydrocarbon world";
+    default: return "Body";
+    }
+}
+
+const char* bodyTypeDescription(const Body& b) {
+    switch (b.type) {
+    case BodyType::Star: return starKindName(b.star.kind);
+    case BodyType::GasGiant: return "Hydrogen-helium giant with banded cloud decks";
+    case BodyType::IceGiant: return "Ice giant with a deep methane-tinted atmosphere";
+    case BodyType::Terrestrial: return b.surf.life ? "Temperate world with oceans, rivers and life" : "Temperate world with oceans and rivers";
+    case BodyType::Ocean: return "Global ocean dotted with islands";
+    case BodyType::Desert: return "Dry world of dust, dunes and ancient river beds";
+    case BodyType::Ice: return "Frozen world with a cracked ice crust";
+    case BodyType::Barren: return "Airless, heavily cratered rock";
+    case BodyType::Volcanic: return "Tidally heated world covered in sulfur and lava flows";
+    case BodyType::Lava: return "Molten surface under a scorching sun";
+    case BodyType::Venusian: return "Runaway greenhouse under an opaque cloud deck";
+    case BodyType::Titan: return "Hydrocarbon lakes beneath an orange haze";
+    default: return "";
+    }
+}
+
+dquat Body::orientation(double t) const {
+    double ang = std::fmod(TAU * t / rotPeriod, TAU) + rotPhase;
+    return axisFrame * glm::angleAxis(ang, dvec3(0, 0, 1));
+}
+
+static dquat randomQuat(Rng& r) {
+    double u1 = r.uniform(), u2 = r.uniform(), u3 = r.uniform();
+    double a = std::sqrt(1 - u1), b = std::sqrt(u1);
+    return glm::normalize(dquat(a * std::sin(TAU * u2), a * std::cos(TAU * u2), b * std::sin(TAU * u3), b * std::cos(TAU * u3)));
+}
+
+static dquat quatFromZ(const dvec3& z) {
+    dmat3 m = basisFromZ(glm::normalize(z));
+    return glm::quat_cast(m);
+}
+
+// Orbital elements -> state vector in the reference frame (z = reference normal).
+static void keplerToState(double mu, double a, double e, double inc, double lan, double argp, double M, dvec3& r, dvec3& v) {
+    double E = M;
+    for (int it = 0; it < 30; it++) {
+        double dE = (E - e * std::sin(E) - M) / (1.0 - e * std::cos(E));
+        E -= dE;
+        if (std::abs(dE) < 1e-14) break;
+    }
+    double cE = std::cos(E), sE = std::sin(E);
+    double sq = std::sqrt(1.0 - e * e);
+    double rr = a * (1.0 - e * cE);
+    dvec3 p(a * (cE - e), a * sq * sE, 0.0);
+    double k = std::sqrt(mu * a) / rr;
+    dvec3 vel(-k * sE, k * sq * cE, 0.0);
+    dquat q = glm::angleAxis(lan, dvec3(0, 0, 1)) * glm::angleAxis(inc, dvec3(1, 0, 0)) * glm::angleAxis(argp, dvec3(0, 0, 1));
+    r = q * p;
+    v = q * vel;
+}
+
+static double rockyRadius(double me) {
+    if (me < 2.0) return R_EARTH * std::pow(me, 0.28);
+    return R_EARTH * std::pow(2.0, 0.28) * std::pow(me / 2.0, 0.5);
+}
+
+static vec3 jitter(Rng& r, vec3 c, float amt) {
+    return glm::clamp(c * vec3((float)r.range(1 - amt, 1 + amt), (float)r.range(1 - amt, 1 + amt), (float)r.range(1 - amt, 1 + amt)), vec3(0.0f), vec3(1.0f));
+}
+
+static double scaleHeight(double tempK, double gravity, double mu) {
+    return 8.314 * tempK / (mu * 1e-3 * gravity);
+}
+
+// Fill in surface and atmosphere parameters for a body of a given type.
+static void configureBody(Body& b, Rng& r, double teq) {
+    SurfaceParams& s = b.surf;
+    Atmosphere& a = b.atm;
+    s.seed = (uint32_t)r.next();
+    double g = b.gm() / (b.radius * b.radius);
+    double me = b.mass / M_EARTH;
+    s.mountainHeight = (float)(std::clamp(9.81 / g, 0.4, 4.0) * r.range(3500, 8000));
+    s.plates = r.irange(7, 18);
+    s.continentScale = (float)r.range(0.7, 1.4);
+    double tSurf = teq;
+
+    // Atmosphere from its column density relative to Earth's (what sets how
+    // hazy it looks) and its scale height.
+    auto earthAtm = [&](double pressure, double tK, double mu) {
+        a.present = true;
+        double H = scaleHeight(tK, g, mu);
+        a.scaleHeightR = H;
+        a.scaleHeightM = H * 0.15;
+        a.pressure = pressure;
+        // Density at the datum relative to Earth's sea level.
+        double rho = pressure * (288.0 / std::max(tK, 50.0)) * (mu / 29.0);
+        a.rayleigh = vec3(5.802e-6f, 13.558e-6f, 33.1e-6f) * (float)rho;
+        a.mie = vec3(3.996e-6f) * (float)rho;
+        a.mieAbsorb = vec3(0.44e-6f) * (float)rho;
+        a.mieG = 0.8f;
+        a.height = std::min(H * 10.0, b.radius * 0.25);
+    };
+    // Pressure giving a chosen column (Earth = 1) for a given temperature.
+    auto pressureForColumn = [&](double column, double tK, double mu) {
+        double H = scaleHeight(tK, g, mu);
+        double rho = column * 8000.0 / H;
+        return rho * std::max(tK, 50.0) / 288.0 * 29.0 / mu;
+    };
+
+    switch (b.type) {
+    case BodyType::Terrestrial:
+    case BodyType::Ocean: {
+        bool ocean = b.type == BodyType::Ocean;
+        double column = r.range(0.6, 1.5);
+        tSurf = teq + 33.0 * std::pow(column, 0.4);
+        double p = pressureForColumn(column, tSurf, 29.0);
+        earthAtm(p, tSurf, 29.0);
+        a.ozone = vec3(0.650e-6f, 1.881e-6f, 0.085e-6f) * (float)p;
+        a.clouds = true;
+        a.cloudCover = (float)(ocean ? r.range(0.55, 0.8) : r.range(0.4, 0.65));
+        a.cloudHeight = (float)r.range(1500, 3500);
+        a.cloudThickness = (float)r.range(3000, 7000);
+        a.stormFrequency = (float)r.range(0.3, 1.0);
+        a.windSpeed = (float)r.range(0.6, 1.5);
+        s.liquid = 1;
+        s.waterFraction = (float)(ocean ? r.range(0.93, 0.985) : r.range(0.35, 0.8));
+        s.erosion = 1.0f;
+        s.rainfall = (float)r.range(0.7, 1.3);
+        s.life = b.type == BodyType::Terrestrial ? r.chance(0.85) : r.chance(0.5);
+        s.meanTempC = (float)(tSurf - 273.15);
+        s.tempRangeC = (float)r.range(45, 75);
+        s.rockColor = jitter(r, vec3(0.42f, 0.38f, 0.33f), 0.15f);
+        s.rockColor2 = jitter(r, vec3(0.28f, 0.25f, 0.22f), 0.15f);
+        s.sandColor = jitter(r, vec3(0.78f, 0.7f, 0.52f), 0.1f);
+        s.liquidColor = jitter(r, vec3(0.012f, 0.05f, 0.11f), 0.25f);
+        double hue = r.uniform();
+        if (hue < 0.75) s.vegColor = jitter(r, vec3(0.10f, 0.20f, 0.05f), 0.25f);
+        else if (hue < 0.85) s.vegColor = jitter(r, vec3(0.22f, 0.08f, 0.16f), 0.2f); // purple
+        else if (hue < 0.93) s.vegColor = jitter(r, vec3(0.30f, 0.12f, 0.04f), 0.2f); // rust
+        else s.vegColor = jitter(r, vec3(0.05f, 0.18f, 0.16f), 0.2f);                // teal
+        break;
+    }
+    case BodyType::Desert: {
+        bool hot = teq > 300;
+        double p = hot ? r.logUniform(0.3, 4.0) : r.logUniform(0.004, 0.4);
+        tSurf = teq + (hot ? 40.0 * std::pow(p, 0.4) : 5.0);
+        earthAtm(p, tSurf, hot ? 35.0 : 43.0);
+        // Suspended dust: warm forward scattering, absorbs blue. Set by its
+        // vertical optical depth so the surface stays visible.
+        a.scaleHeightM = a.scaleHeightR * 0.8;
+        double tau = r.range(0.05, 0.45);
+        float bm = (float)(tau / a.scaleHeightM);
+        a.mie = vec3(1.0f, 0.75f, 0.5f) * bm;
+        a.mieAbsorb = vec3(0.3f, 0.6f, 1.0f) * bm * 0.5f;
+        a.mieG = 0.7f;
+        a.clouds = r.chance(0.5);
+        a.cloudCover = (float)r.range(0.03, 0.15);
+        a.cloudHeight = 8000;
+        a.cloudThickness = 3000;
+        s.liquid = 0;
+        s.waterFraction = 0;
+        s.erosion = (float)r.range(0.3, 0.9); // ancient rivers
+        s.rainfall = 0.6f;
+        s.craterDensity = (float)r.range(0.1, 0.5);
+        s.meanTempC = (float)(tSurf - 273.15);
+        s.tempRangeC = (float)r.range(50, 90);
+        s.iceCap = hot ? 0.0f : (float)r.range(0.0, 0.6);
+        double t = r.uniform();
+        vec3 base = t < 0.5 ? vec3(0.55f, 0.28f, 0.14f) : (t < 0.8 ? vec3(0.62f, 0.48f, 0.3f) : vec3(0.5f, 0.42f, 0.38f));
+        s.rockColor = jitter(r, base, 0.12f);
+        s.rockColor2 = jitter(r, base * 0.6f, 0.12f);
+        s.sandColor = jitter(r, glm::min(base * 1.25f, vec3(1.0f)), 0.1f);
+        break;
+    }
+    case BodyType::Venusian: {
+        double p = r.logUniform(30, 120);
+        tSurf = teq + 400.0;
+        earthAtm(std::min(p, 8.0), tSurf, 44.0);
+        a.pressure = p;
+        a.mie = vec3(1.0f, 0.9f, 0.65f) * 4e-5f;
+        a.mieAbsorb = vec3(0.2f, 0.35f, 0.8f) * 1e-5f;
+        a.scaleHeightM = a.scaleHeightR * 1.5;
+        a.clouds = true;
+        a.opaqueDeck = true;
+        a.cloudCover = 1.0f;
+        a.cloudHeight = (float)r.range(40000, 55000);
+        a.cloudThickness = 15000;
+        a.cloudColor = jitter(r, vec3(0.95f, 0.88f, 0.68f), 0.06f);
+        a.height = std::max(a.height, (double)a.cloudHeight + 25000.0);
+        s.liquid = 0;
+        s.erosion = 0.1f;
+        s.volcanism = 0.3f;
+        s.craterDensity = 0.05f;
+        s.meanTempC = (float)(tSurf - 273.15);
+        s.tempRangeC = 5;
+        s.rockColor = jitter(r, vec3(0.35f, 0.28f, 0.2f), 0.1f);
+        s.rockColor2 = s.rockColor * 0.6f;
+        s.sandColor = s.rockColor * 1.2f;
+        break;
+    }
+    case BodyType::Titan: {
+        double p = r.logUniform(0.5, 3.0);
+        tSurf = std::max(teq, 70.0) + 8.0;
+        earthAtm(p, tSurf, 28.0);
+        a.scaleHeightR = std::min(a.scaleHeightR, b.radius * 0.03);
+        a.mie = vec3(0.95f, 0.6f, 0.25f) * 3e-5f * (float)p;
+        a.mieAbsorb = vec3(0.4f, 0.9f, 1.6f) * 3e-5f * (float)p;
+        a.scaleHeightM = a.scaleHeightR * 1.2;
+        a.height = std::min(a.scaleHeightR * 10.0, b.radius * 0.3);
+        a.mieG = 0.65f;
+        a.clouds = true;
+        a.cloudCover = 0.15f;
+        a.cloudHeight = 15000;
+        a.cloudThickness = 5000;
+        s.liquid = 2;
+        s.waterFraction = (float)r.range(0.03, 0.2);
+        s.erosion = 0.8f;
+        s.rainfall = 0.5f;
+        s.meanTempC = (float)(tSurf - 273.15);
+        s.tempRangeC = 4;
+        s.rockColor = jitter(r, vec3(0.32f, 0.22f, 0.12f), 0.15f);
+        s.rockColor2 = jitter(r, vec3(0.18f, 0.13f, 0.08f), 0.15f);
+        s.sandColor = jitter(r, vec3(0.4f, 0.28f, 0.15f), 0.1f);
+        s.liquidColor = vec3(0.01f, 0.01f, 0.008f);
+        break;
+    }
+    case BodyType::Ice: {
+        if (me > 0.05 && r.chance(0.35)) {
+            earthAtm(r.logUniform(0.001, 0.05), teq, 28.0);
+            a.mie *= 0.2f;
+        }
+        s.liquid = 0;
+        s.craterDensity = (float)r.range(0.05, 0.5);
+        s.erosion = 0.0f;
+        s.meanTempC = (float)(teq - 273.15);
+        s.tempRangeC = 30;
+        s.iceCap = 1.0f;
+        s.mountainHeight *= 0.4f;
+        s.iceColor = jitter(r, vec3(0.88f, 0.9f, 0.92f), 0.06f);
+        s.rockColor = jitter(r, vec3(0.6f, 0.45f, 0.35f), 0.2f); // lineae
+        s.rockColor2 = jitter(r, vec3(0.75f, 0.78f, 0.82f), 0.1f);
+        s.sandColor = s.iceColor;
+        break;
+    }
+    case BodyType::Barren: {
+        s.liquid = 0;
+        s.craterDensity = (float)r.range(0.6, 1.0);
+        s.erosion = 0.0f;
+        s.meanTempC = (float)(teq - 273.15);
+        s.tempRangeC = 100;
+        double t = r.uniform();
+        vec3 base = t < 0.6 ? vec3(0.2f, 0.195f, 0.19f) : (t < 0.85 ? vec3(0.24f, 0.2f, 0.16f) : vec3(0.17f, 0.17f, 0.18f));
+        s.rockColor = jitter(r, base, 0.08f);
+        s.rockColor2 = s.rockColor * 0.5f; // maria
+        s.sandColor = s.rockColor * 1.15f;
+        break;
+    }
+    case BodyType::Volcanic: {
+        s.liquid = 0;
+        s.volcanism = (float)r.range(0.5, 1.0);
+        s.craterDensity = 0.0f;
+        s.erosion = 0.0f;
+        s.meanTempC = (float)(teq - 273.15);
+        s.rockColor = jitter(r, vec3(0.82f, 0.72f, 0.32f), 0.12f);
+        s.rockColor2 = jitter(r, vec3(0.6f, 0.3f, 0.12f), 0.15f);
+        s.sandColor = jitter(r, vec3(0.9f, 0.88f, 0.75f), 0.05f);
+        break;
+    }
+    case BodyType::Lava: {
+        if (me > 0.2 && r.chance(0.35)) {
+            earthAtm(r.logUniform(0.005, 0.1), teq, 40.0);
+            a.mie = vec3(1.0f, 0.6f, 0.3f) * (float)(0.03 / std::max(a.scaleHeightM, 1.0));
+        }
+        s.liquid = 3;
+        s.waterFraction = (float)r.range(0.2, 0.7);
+        s.volcanism = 1.0f;
+        s.erosion = 0.2f;
+        s.craterDensity = 0.0f;
+        s.meanTempC = (float)(teq - 273.15);
+        s.rockColor = jitter(r, vec3(0.1f, 0.09f, 0.085f), 0.1f);
+        s.rockColor2 = vec3(0.05f);
+        s.sandColor = vec3(0.15f, 0.12f, 0.1f);
+        s.liquidColor = vec3(1.0f, 0.35f, 0.06f);
+        break;
+    }
+    case BodyType::GasGiant: {
+        double H = scaleHeight(std::max(teq, 100.0), g, 2.3);
+        a.present = true;
+        a.pressure = 1.0;
+        a.scaleHeightR = H;
+        a.scaleHeightM = H;
+        // Thin haze above the cloud tops: set by optical depth, not column mass.
+        a.rayleigh = vec3(5.802e-6f, 13.558e-6f, 33.1e-6f) * (float)(0.25 / (33.1e-6 * H));
+        a.mie = vec3(0.04f / (float)H);
+        a.mieAbsorb = vec3(0.0f);
+        a.scaleHeightM = H * 0.5;
+        a.height = H * 8.0;
+        double t = r.uniform();
+        bool hot = teq > 700;
+        vec3 c0, c1, c2, c3;
+        if (hot) { c0 = {0.55f, 0.4f, 0.32f}; c1 = {0.28f, 0.16f, 0.12f}; c2 = {0.7f, 0.45f, 0.3f}; c3 = {0.2f, 0.12f, 0.14f}; }
+        else if (t < 0.45) { c0 = {0.92f, 0.87f, 0.78f}; c1 = {0.76f, 0.6f, 0.45f}; c2 = {0.58f, 0.42f, 0.32f}; c3 = {0.85f, 0.6f, 0.4f}; }
+        else if (t < 0.75) { c0 = {0.93f, 0.86f, 0.66f}; c1 = {0.85f, 0.75f, 0.52f}; c2 = {0.78f, 0.68f, 0.5f}; c3 = {0.9f, 0.8f, 0.6f}; }
+        else if (t < 0.9) { c0 = {0.75f, 0.78f, 0.82f}; c1 = {0.55f, 0.6f, 0.7f}; c2 = {0.68f, 0.62f, 0.58f}; c3 = {0.45f, 0.5f, 0.62f}; }
+        else { c0 = {0.88f, 0.75f, 0.7f}; c1 = {0.7f, 0.45f, 0.4f}; c2 = {0.55f, 0.35f, 0.38f}; c3 = {0.9f, 0.85f, 0.8f}; }
+        s.bandColors[0] = jitter(r, c0, 0.06f);
+        s.bandColors[1] = jitter(r, c1, 0.08f);
+        s.bandColors[2] = jitter(r, c2, 0.08f);
+        s.bandColors[3] = jitter(r, c3, 0.08f);
+        s.bandCount = (float)r.range(8, 20);
+        s.turbulence = (float)r.range(0.6, 1.4);
+        s.storms = r.irange(0, 3);
+        break;
+    }
+    case BodyType::IceGiant: {
+        double H = scaleHeight(std::max(teq, 60.0), g, 2.6);
+        a.present = true;
+        a.pressure = 1.0;
+        a.scaleHeightR = H;
+        a.scaleHeightM = H;
+        a.rayleigh = vec3(5.802e-6f, 13.558e-6f, 33.1e-6f) * (float)(0.6 / (33.1e-6 * H));
+        a.ozone = vec3(3.0f, 0.8f, 0.1f) * (float)(0.3 / H); // methane absorbs red
+        a.mie = vec3(0.02f / (float)H);
+        a.height = H * 8.0;
+        bool deep = r.chance(0.5);
+        vec3 c0 = deep ? vec3(0.3f, 0.5f, 0.85f) : vec3(0.6f, 0.82f, 0.88f);
+        s.bandColors[0] = jitter(r, c0, 0.05f);
+        s.bandColors[1] = jitter(r, c0 * 0.88f, 0.05f);
+        s.bandColors[2] = jitter(r, glm::min(c0 * 1.1f, vec3(1.0f)), 0.05f);
+        s.bandColors[3] = vec3(0.95f);
+        s.bandCount = (float)r.range(4, 9);
+        s.turbulence = (float)r.range(0.3, 0.8);
+        s.storms = r.irange(0, 2);
+        break;
+    }
+    default: break;
+    }
+    b.temperature = tSurf;
+}
+
+static BodyType classifyRocky(Rng& r, double me, double teq, bool moonOfGiant, double moonDistRadii) {
+    if (teq > 1000) return BodyType::Lava;
+    if (moonOfGiant && moonDistRadii < 8.0 && r.chance(0.55)) return BodyType::Volcanic;
+    if (me < 0.06) {
+        if (teq < 170) {
+            if (me > 0.015 && teq < 130 && r.chance(0.2)) return BodyType::Titan;
+            return r.chance(0.6) ? BodyType::Ice : BodyType::Barren;
+        }
+        return BodyType::Barren;
+    }
+    if (teq > 340) return (me > 0.4 && r.chance(0.6)) ? BodyType::Venusian : BodyType::Desert;
+    if (teq > 285) return r.chance(0.7) ? BodyType::Desert : BodyType::Ocean;
+    if (teq > 212) {
+        double x = r.uniform();
+        if (x < 0.6) return BodyType::Terrestrial;
+        if (x < 0.78) return BodyType::Ocean;
+        return BodyType::Desert;
+    }
+    if (teq > 100) {
+        double x = r.uniform();
+        if (x < 0.45) return BodyType::Desert;
+        if (x < 0.8) return BodyType::Ice;
+        return BodyType::Titan;
+    }
+    return r.chance(0.75) ? BodyType::Ice : BodyType::Titan;
+}
+
+static Body makeStarBody(const StarDesc& s, Rng& r) {
+    Body b;
+    b.type = BodyType::Star;
+    b.star = s;
+    b.id = s.id;
+    b.name = s.name();
+    b.mass = s.mass * M_SUN;
+    b.radius = std::max((double)s.radius * R_SUN, 2e3);
+    b.luminosity = s.lum * L_SUN;
+    b.temperature = s.temp;
+    b.level = 0;
+    b.rotPeriod = s.kind == StarKind::NeutronStar ? r.range(0.05, 2.0) :
+                  s.kind == StarKind::WhiteDwarf ? r.range(3600, 86400) :
+                  r.range(10, 40) * DAY * std::max(1.0, (double)s.radius);
+    return b;
+}
+
+std::unique_ptr<StarSystem> StarSystem::generate(const StarDesc& s, const BigPos& origin, double t) {
+    auto sys = std::make_unique<StarSystem>();
+    sys->star = s;
+    sys->origin = origin;
+    sys->time = t;
+    Rng r(hashCombine(s.id, 0x5157E3ull));
+    dquat sysRot = randomQuat(r);
+    dvec3 sysN = sysRot * dvec3(0, 0, 1);
+
+    Body A = makeStarBody(s, r);
+    A.axisFrame = quatFromZ(sysRot * glm::angleAxis(r.rayleigh(0.1), dvec3(1, 0, 0)) * dvec3(0, 0, 1));
+    A.spinAxis = A.axisFrame * dvec3(0, 0, 1);
+    sys->bodies.push_back(A);
+
+    // Companion star.
+    bool remnant = s.kind == StarKind::WhiteDwarf || s.kind == StarKind::NeutronStar || s.kind == StarKind::BlackHole;
+    double binProb = remnant ? 0.15 : std::clamp(0.25 + 0.15 * std::log10(std::max((double)s.mass, 0.1)) + 0.1, 0.15, 0.6);
+    double sepB = 0;
+    bool circumbinary = false;
+    double totalStarMass = A.mass;
+    double totalLum = s.lum;
+    if (s.kind != StarKind::BlackHole && r.chance(binProb)) {
+        StarDesc c = s;
+        double q = r.range(0.1, 0.95);
+        c.mass = (float)std::max(0.08, s.mass * q);
+        if (s.kind == StarKind::MainSequence || r.chance(0.7)) {
+            c.kind = StarKind::MainSequence;
+            mainSequence(c.mass, c.lum, c.radius, c.temp);
+        }
+        c.id = hashCombine(s.id, 2);
+        Body B = makeStarBody(c, r);
+        B.name = s.name() + " B";
+        sys->bodies[0].name = s.name() + " A";
+        sepB = r.logUniform(0.04, 2000.0) * AU;
+        double e = std::min(r.rayleigh(0.25), 0.8);
+        if (sepB < 1.0 * AU) e *= 0.2;
+        double mu = units::G * (A.mass + B.mass);
+        dvec3 rr, vv;
+        keplerToState(mu, sepB, e, r.rayleigh(0.05), r.uniform() * TAU, r.uniform() * TAU,
+                      std::fmod(r.uniform() * TAU + t * std::sqrt(mu / (sepB * sepB * sepB)), TAU), rr, vv);
+        rr = sysRot * rr;
+        vv = sysRot * vv;
+        // Place both about their barycentre.
+        double fa = B.mass / (A.mass + B.mass), fb = A.mass / (A.mass + B.mass);
+        sys->bodies[0].pos = -rr * fa;
+        sys->bodies[0].vel = -vv * fa;
+        B.pos = rr * fb;
+        B.vel = vv * fb;
+        B.parent = 0;
+        B.sma = sepB;
+        B.ecc = e;
+        B.axisFrame = quatFromZ(sysN);
+        B.spinAxis = sysN;
+        sys->bodies.push_back(B);
+        circumbinary = sepB < 0.6 * AU;
+        if (circumbinary) {
+            totalStarMass += B.mass;
+            totalLum += c.lum;
+        }
+    }
+
+    // Planets
+    double Ms = totalStarMass / M_SUN;
+    double frost = 2.7 * std::sqrt(std::max(totalLum, 1e-4));
+    double inner = std::max({0.02 * std::cbrt(Ms), 4.0 * sys->bodies[0].radius / AU, circumbinary ? 3.5 * sepB / AU : 0.0});
+    double outer = 60.0 * std::sqrt(Ms);
+    if (!circumbinary && sepB > 0) outer = std::min(outer, sepB / AU / 4.0);
+    if (s.kind == StarKind::Giant || s.kind == StarKind::BrightGiant || s.kind == StarKind::Supergiant)
+        inner = std::max(inner, 8.0 * sys->bodies[0].radius / AU);
+    double lambda = remnant ? 1.2 : 6.0 * std::clamp(1.0 + s.metal, 0.4, 1.8);
+    int nPlanets = std::min(r.poisson(lambda), 12);
+    double a = inner * r.logUniform(1.0, 3.5);
+    int pIdx = 0;
+    double muStar = units::G * totalStarMass;
+    std::vector<int> planetIdx;
+    for (int k = 0; k < nPlanets && a < outer; k++) {
+        Body p;
+        p.level = 1;
+        p.parent = circumbinary ? -1 : 0;
+        p.id = hashCombine(s.id, 100 + (uint64_t)k);
+        Rng pr(p.id);
+        double me;
+        bool giant = false, iceGiant = false;
+        if (a < frost) {
+            if (a < 0.1 && pr.chance(0.05)) { me = pr.logUniform(100, 1500); giant = true; }
+            else me = 0.04 * std::pow(10.0, pr.uniform() * 2.3);
+        } else if (a < frost * 6) {
+            if (pr.chance(0.5 + 0.4 * s.metal)) { me = pr.logUniform(40, 1800); giant = true; }
+            else { me = pr.logUniform(8, 40); iceGiant = true; }
+        } else {
+            if (pr.chance(0.5)) { me = pr.logUniform(8, 30); iceGiant = true; }
+            else me = pr.logUniform(0.005, 0.4);
+        }
+        p.mass = me * M_EARTH;
+        double teq = 278.6 * std::pow(std::max(totalLum, 1e-6), 0.25) / std::sqrt(a) * std::pow((1 - 0.3) / 0.7, 0.25);
+        if (giant) {
+            p.type = BodyType::GasGiant;
+            double mj = p.mass / M_JUPITER;
+            p.radius = R_JUPITER * (mj < 0.3 ? 0.75 + mj : 1.0) * std::pow(std::max(mj, 0.3), -0.04) * (teq > 1000 ? 1.25 : 1.0);
+        } else if (iceGiant) {
+            p.type = BodyType::IceGiant;
+            p.radius = 3.9 * R_EARTH * std::pow(me / 15.0, 0.3);
+        } else {
+            p.radius = rockyRadius(me);
+            p.type = classifyRocky(pr, me, teq, false, 0);
+        }
+        double e = std::min(pr.rayleigh(0.035), 0.35);
+        double inc = pr.rayleigh(1.2 * PI / 180.0);
+        double mu = muStar + units::G * p.mass;
+        double n = std::sqrt(mu / (a * a * a * AU * AU * AU));
+        dvec3 rr, vv;
+        keplerToState(mu, a * AU, e, inc, pr.uniform() * TAU, pr.uniform() * TAU, std::fmod(pr.uniform() * TAU + n * t, TAU), rr, vv);
+        p.pos = sysRot * rr;
+        p.vel = sysRot * vv;
+        p.sma = a * AU;
+        p.ecc = e;
+        p.inc = inc;
+        // Spin
+        double tilt = pr.chance(0.1) ? pr.range(0.0, PI) : std::min(pr.rayleigh(0.3), 1.4);
+        bool locked = a < 0.08 * std::sqrt(std::max(totalLum, 1e-3)) && !giant;
+        dvec3 axis = sysRot * (glm::angleAxis(tilt, dvec3(1, 0, 0)) * glm::angleAxis(pr.uniform() * TAU, dvec3(0, 0, 1)) * dvec3(0, 0, 1));
+        if (locked) axis = sysN;
+        p.axisFrame = quatFromZ(axis);
+        p.spinAxis = axis;
+        p.rotPeriod = giant || iceGiant ? pr.range(9, 18) * 3600 : pr.logUniform(10, 50) * 3600;
+        if (locked) {
+            p.tidallyLocked = true;
+            p.rotPeriod = TAU / n;
+        }
+        p.rotPhase = pr.uniform() * TAU;
+        p.albedo = giant ? 0.45 : (p.type == BodyType::Ice ? 0.7 : 0.25);
+        p.name = s.name() + " " + std::string(1, (char)('b' + pIdx));
+        configureBody(p, pr, teq);
+        if ((giant || iceGiant) && pr.chance(giant ? 0.35 : 0.25)) {
+            p.rings = true;
+            p.ringInner = p.radius * pr.range(1.2, 1.5);
+            p.ringOuter = p.radius * pr.range(1.9, 2.6);
+            p.ringSeed = (uint32_t)pr.next();
+            p.ringColor = iceGiant ? vec3(0.5f, 0.5f, 0.52f) : jitter(pr, vec3(0.85f, 0.78f, 0.66f), 0.1f);
+        }
+        planetIdx.push_back((int)sys->bodies.size());
+        sys->bodies.push_back(p);
+        pIdx++;
+        double spacing = pr.range(1.45, 2.1);
+        if (giant) spacing *= 1.25;
+        a *= spacing;
+    }
+
+    // Moons
+    for (int pi : planetIdx) {
+        Body P = sys->bodies[pi];
+        Rng mr(hashCombine(P.id, 0x30017));
+        double me = P.mass / M_EARTH;
+        bool giant = P.type == BodyType::GasGiant || P.type == BodyType::IceGiant;
+        double hill = P.sma * std::cbrt(P.mass / (3.0 * totalStarMass));
+        int n = 0;
+        if (P.type == BodyType::GasGiant) n = std::min(mr.poisson(3.5), 7);
+        else if (P.type == BodyType::IceGiant) n = std::min(mr.poisson(2.0), 5);
+        else if (me > 0.15 && mr.chance(0.45)) n = 1;
+        double am = P.radius * (giant ? mr.range(4.0, 7.0) : mr.range(18.0, 60.0));
+        if (P.rings) am = std::max(am, P.ringOuter * 1.3);
+        double teqP = 278.6 * std::pow(std::max(totalLum, 1e-6), 0.25) / std::sqrt(P.sma / AU);
+        for (int k = 0; k < n; k++) {
+            if (am > 0.3 * hill) break;
+            Body m;
+            m.level = 2;
+            m.parent = pi;
+            m.id = hashCombine(P.id, 0x3003 + (uint64_t)k);
+            Rng q(m.id);
+            double frac = giant ? q.logUniform(3e-6, 9e-5) : q.logUniform(0.002, 0.025);
+            m.mass = P.mass * frac;
+            double mme = m.mass / M_EARTH;
+            m.radius = mme < 0.01 ? R_EARTH * std::pow(mme, 0.3) * 1.1 : rockyRadius(mme);
+            if (P.type == BodyType::IceGiant || teqP < 150) m.radius *= 1.15; // icy, less dense
+            m.type = classifyRocky(q, mme, teqP, giant, am / P.radius);
+            if (m.type == BodyType::Terrestrial || m.type == BodyType::Ocean) {
+                if (mme < 0.08) m.type = BodyType::Barren;
+            }
+            double mu = P.gm() + m.gm();
+            double e = std::min(q.rayleigh(0.01), 0.1);
+            double inc = q.rayleigh(0.5 * PI / 180.0);
+            double nmo = std::sqrt(mu / (am * am * am));
+            dvec3 rr, vv;
+            keplerToState(mu, am, e, inc, q.uniform() * TAU, q.uniform() * TAU, std::fmod(q.uniform() * TAU + nmo * t, TAU), rr, vv);
+            // Moons orbit in the planet's equatorial plane.
+            m.pos = P.pos + P.axisFrame * rr;
+            m.vel = P.vel + P.axisFrame * vv;
+            m.sma = am;
+            m.ecc = e;
+            m.inc = inc;
+            m.tidallyLocked = true;
+            m.rotPeriod = TAU / nmo;
+            m.axisFrame = P.axisFrame;
+            m.spinAxis = P.spinAxis;
+            // Face the planet: body +X towards the parent at time t.
+            dvec3 toP = glm::normalize(P.pos - m.pos);
+            dvec3 lx = glm::inverse(m.axisFrame) * toP;
+            m.rotPhase = std::atan2(lx.y, lx.x) - std::fmod(TAU * t / m.rotPeriod, TAU);
+            m.albedo = m.type == BodyType::Ice ? 0.65 : 0.15;
+            m.name = P.name + " " + romanNumeral(k + 1);
+            configureBody(m, q, teqP);
+            sys->bodies.push_back(m);
+            am *= q.range(1.5, 2.2);
+        }
+    }
+
+    // Remove net momentum so the system does not drift away from its origin.
+    dvec3 p(0), c(0);
+    double M = 0;
+    for (auto& b : sys->bodies) {
+        p += b.vel * b.mass;
+        c += b.pos * b.mass;
+        M += b.mass;
+    }
+    for (auto& b : sys->bodies) {
+        b.vel -= p / M;
+    }
+    sys->recomputeTimestep();
+    return sys;
+}
+
+int StarSystem::findById(uint64_t id) const {
+    for (size_t i = 0; i < bodies.size(); i++)
+        if (bodies[i].id == id && bodies[i].alive) return (int)i;
+    return -1;
+}
+
+void StarSystem::recomputeTimestep() {
+    minPeriod_ = 1e12;
+    for (size_t i = 0; i < bodies.size(); i++) {
+        const Body& b = bodies[i];
+        if (!b.alive || (b.parent < 0 && i == 0)) continue;
+        double M = b.parent >= 0 ? bodies[b.parent].mass : bodies[0].mass;
+        double r = b.parent >= 0 ? glm::length(b.pos - bodies[b.parent].pos) : glm::length(b.pos - bodies[0].pos);
+        double P = TAU * std::sqrt(r * r * r / (units::G * (M + b.mass)));
+        minPeriod_ = std::min(minPeriod_, P);
+    }
+    dt_ = std::clamp(minPeriod_ / 120.0, 1.0, 86400.0 * 5);
+}
+
+void StarSystem::accelerations(std::vector<dvec3>& acc) const {
+    size_t n = bodies.size();
+    acc.assign(n, dvec3(0));
+    for (size_t i = 0; i < n; i++) {
+        if (!bodies[i].alive) continue;
+        for (size_t j = i + 1; j < n; j++) {
+            if (!bodies[j].alive) continue;
+            dvec3 d = bodies[j].pos - bodies[i].pos;
+            double r2 = glm::dot(d, d) + 1.0;
+            double inv = 1.0 / (r2 * std::sqrt(r2));
+            acc[i] += d * (units::G * bodies[j].mass * inv);
+            acc[j] -= d * (units::G * bodies[i].mass * inv);
+        }
+    }
+}
+
+void StarSystem::handleCollisions() {
+    size_t n = bodies.size();
+    for (size_t i = 0; i < n; i++) {
+        if (!bodies[i].alive) continue;
+        for (size_t j = i + 1; j < n; j++) {
+            if (!bodies[j].alive) continue;
+            double rr = bodies[i].radius + bodies[j].radius;
+            if (glm::length2(bodies[j].pos - bodies[i].pos) < rr * rr) {
+                size_t big = bodies[i].mass >= bodies[j].mass ? i : j, small = big == i ? j : i;
+                Body& B = bodies[big];
+                Body& S = bodies[small];
+                double M = B.mass + S.mass;
+                B.vel = (B.vel * B.mass + S.vel * S.mass) / M;
+                B.pos = (B.pos * B.mass + S.pos * S.mass) / M;
+                if (B.type != BodyType::Star)
+                    B.radius = std::cbrt(B.radius * B.radius * B.radius + S.radius * S.radius * S.radius);
+                B.mass = M;
+                S.alive = false;
+                // Orphans now orbit whatever absorbed their parent.
+                for (auto& o : bodies)
+                    if (o.parent == (int)small) o.parent = (int)big;
+                collisions++;
+                LOGI("collision: %s absorbed %s", B.name.c_str(), S.name.c_str());
+            }
+        }
+    }
+}
+
+int StarSystem::advance(double newTime, int maxSteps) {
+    double delta = newTime - time;
+    if (delta == 0) {
+        lastSteps = 0;
+        return 0;
+    }
+    int steps = (int)std::ceil(std::abs(delta) / dt_);
+    double h;
+    if (steps > maxSteps) {
+        steps = maxSteps;
+        h = dt_ * (delta > 0 ? 1 : -1);
+    } else {
+        h = delta / steps;
+    }
+    static const double w1 = 1.0 / (2.0 - std::cbrt(2.0));
+    static const double w0 = -std::cbrt(2.0) * w1;
+    const double c[4] = {w1 * 0.5, (w0 + w1) * 0.5, (w0 + w1) * 0.5, w1 * 0.5};
+    const double d[3] = {w1, w0, w1};
+    std::vector<dvec3> acc;
+    size_t n = bodies.size();
+    for (int s = 0; s < steps; s++) {
+        for (int k = 0; k < 4; k++) {
+            for (size_t i = 0; i < n; i++)
+                if (bodies[i].alive) bodies[i].pos += bodies[i].vel * (c[k] * h);
+            if (k < 3) {
+                accelerations(acc);
+                for (size_t i = 0; i < n; i++)
+                    if (bodies[i].alive) bodies[i].vel += acc[i] * (d[k] * h);
+            }
+        }
+        time += h;
+        if ((s & 3) == 3 || s == steps - 1) {
+            int before = collisions;
+            handleCollisions();
+            if (collisions != before) recomputeTimestep();
+        }
+    }
+    lastSteps = steps;
+    return steps;
+}
+
+int StarSystem::dominantBody(const dvec3& p) const {
+    int best = 0;
+    int bestLevel = -1;
+    double bestRatio = 1e300;
+    for (size_t i = 0; i < bodies.size(); i++) {
+        const Body& b = bodies[i];
+        if (!b.alive) continue;
+        double d = glm::length(p - b.pos);
+        double soi;
+        if (b.type == BodyType::Star) soi = 1e300;
+        else {
+            int par = b.parent >= 0 ? b.parent : 0;
+            double D = glm::length(b.pos - bodies[par].pos);
+            soi = D * std::cbrt(b.mass / (3.0 * bodies[par].mass));
+            soi = std::max(soi, b.radius * 3.0);
+        }
+        if (d < soi && (b.level > bestLevel || (b.level == bestLevel && d / soi < bestRatio))) {
+            best = (int)i;
+            bestLevel = b.level;
+            bestRatio = d / soi;
+        }
+    }
+    return best;
+}
+
+double StarSystem::irradiance(const dvec3& p, dvec3* dir) const {
+    double total = 0, best = 0;
+    for (const auto& b : bodies) {
+        if (!b.alive || b.type != BodyType::Star) continue;
+        dvec3 d = b.pos - p;
+        double r2 = std::max(glm::dot(d, d), b.radius * b.radius);
+        double e = b.luminosity / (4.0 * PI * r2);
+        total += e;
+        if (e > best) {
+            best = e;
+            if (dir) *dir = glm::normalize(d);
+        }
+    }
+    return total;
+}
+
+bool StarSystem::osculating(int i, double& a, double& e, dvec3& peri, dvec3& normal) const {
+    const Body& b = bodies[i];
+    int par = b.parent;
+    dvec3 pp, pv;
+    double M;
+    if (par >= 0) {
+        pp = bodies[par].pos;
+        pv = bodies[par].vel;
+        M = bodies[par].mass;
+    } else {
+        // Barycentre of the stars.
+        pp = dvec3(0);
+        pv = dvec3(0);
+        M = 0;
+        for (auto& s : bodies)
+            if (s.alive && s.type == BodyType::Star) {
+                pp += s.pos * s.mass;
+                pv += s.vel * s.mass;
+                M += s.mass;
+            }
+        pp /= M;
+        pv /= M;
+    }
+    dvec3 r = b.pos - pp, v = b.vel - pv;
+    double mu = units::G * (M + b.mass);
+    dvec3 h = glm::cross(r, v);
+    double rl = glm::length(r);
+    double energy = glm::dot(v, v) * 0.5 - mu / rl;
+    if (energy >= 0) return false;
+    a = -mu / (2.0 * energy);
+    dvec3 ev = glm::cross(v, h) / mu - r / rl;
+    e = glm::length(ev);
+    normal = glm::normalize(h);
+    peri = e > 1e-9 ? ev / e : r / rl;
+    return e < 1.0;
+}
+
+int StarSystem::addBody(const Body& b) {
+    bodies.push_back(b);
+    recomputeTimestep();
+    return (int)bodies.size() - 1;
+}

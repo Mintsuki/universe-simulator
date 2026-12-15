@@ -1,0 +1,109 @@
+// Weather: global cloud cover for one cube face, evolving with simulation time.
+// Zonal winds shear the patterns (flow-map blending keeps them bounded),
+// cyclones spin up in mid latitudes and tropical storms near the equator.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(r8, binding = 0) uniform writeonly imageCube oClouds;
+
+uniform int uFace;
+uniform int uSize;
+uniform float uTime;      // seconds
+uniform float uCover;
+uniform float uStorm;
+uniform float uWind;
+uniform float uSeed;
+uniform int uOpaque;
+uniform sampler3D uNoise3D;
+
+const float PI = 3.14159265358979;
+const float PERIOD = 3.0 * 86400.0;
+
+vec3 cubeDir(int face, vec2 uv) {
+    if (face == 0) return vec3(1.0, -uv.y, -uv.x);
+    if (face == 1) return vec3(-1.0, -uv.y, uv.x);
+    if (face == 2) return vec3(uv.x, 1.0, uv.y);
+    if (face == 3) return vec3(uv.x, -1.0, -uv.y);
+    if (face == 4) return vec3(uv.x, -uv.y, 1.0);
+    return vec3(-uv.x, -uv.y, -1.0);
+}
+
+float n3(vec3 p) { return texture(uNoise3D, p * 0.0625).r; }
+float fbm(vec3 p) {
+    float s = 0.0, a = 0.5;
+    for (int i = 0; i < 8; i++) {
+        s += a * n3(p);
+        p = p * 2.03 + vec3(3.1, 1.7, 5.3);
+        a *= 0.5;
+    }
+    return s;
+}
+
+vec3 rotZ(vec3 p, float a) {
+    float c = cos(a), s = sin(a);
+    return vec3(c * p.x - s * p.y, s * p.x + c * p.y, p.z);
+}
+
+vec3 rotAxis(vec3 p, vec3 k, float a) {
+    return p * cos(a) + cross(k, p) * sin(a) + k * dot(k, p) * (1.0 - cos(a));
+}
+
+float hash1(float x) { return fract(sin(x * 127.1 + uSeed * 31.7) * 43758.5453); }
+
+float zonalSpeed(float lat) {
+    // Smooth profile: easterly trades at the equator, westerlies near 45
+    // degrees, polar easterlies. Discontinuities here would tear the clouds.
+    float s = 0.25 - 0.55 * cos(4.0 * lat);
+    return s * uWind * 4e-6;
+}
+
+float weather(vec3 d, float epoch) {
+    float lat = asin(clamp(d.z, -1.0, 1.0));
+    vec3 p = d;
+    // Cyclones: rotate the domain around storm centres.
+    for (int i = 0; i < 7; i++) {
+        float fi = float(i) + epoch * 13.0;
+        float tropical = step(5.0, float(i));
+        float slat = tropical > 0.5 ? (hash1(fi) * 0.25 + 0.12) : (hash1(fi) * 0.5 + 0.55);
+        slat *= hash1(fi + 1.0) > 0.5 ? 1.0 : -1.0;
+        float slon = hash1(fi + 2.0) * 2.0 * PI;
+        vec3 c = vec3(cos(slat) * cos(slon), cos(slat) * sin(slon), sin(slat));
+        float dist = acos(clamp(dot(p, c), -1.0, 1.0));
+        float r0 = tropical > 0.5 ? 0.06 : 0.16;
+        float strength = uStorm * (tropical > 0.5 ? 9.0 : 5.0) * hash1(fi + 3.0);
+        float ang = strength * exp(-dist / r0) * sign(slat);
+        p = rotAxis(p, c, ang);
+    }
+    vec3 q = p * 3.0 + vec3(uSeed, epoch * 7.31, 0.0);
+    vec3 w = vec3(fbm(q + 11.0), fbm(q + 23.0), fbm(q + 37.0));
+    float n = fbm(q * 1.4 + w * 1.8);
+    // Climate bands: wet ITCZ, dry subtropics, stormy mid latitudes.
+    float al = abs(lat);
+    float band = 0.55 + 0.45 * cos(lat * 6.0);
+    band = mix(band, 0.7, smoothstep(1.2, 1.5, al));
+    float cover = clamp(uCover * (0.55 + 0.75 * band), 0.0, 0.98);
+    return smoothstep(1.0 - cover - 0.12, 1.0 - cover + 0.2, n * 1.15);
+}
+
+void main() {
+    ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+    if (id.x >= uSize || id.y >= uSize) return;
+    vec2 uv = (vec2(id) + 0.5) / float(uSize) * 2.0 - 1.0;
+    vec3 d = normalize(cubeDir(uFace, uv));
+    float v;
+    if (uOpaque == 1) {
+        // Banded overcast: noise stretched along latitude circles. Sampled on
+        // the direction itself (no longitude angle, which would seam at +-pi).
+        vec3 dr = rotZ(d, uTime * uWind * 2e-6);
+        v = 0.75 + 0.25 * fbm(vec3(dr.xy * 1.5, dr.z * 9.0) + vec3(uSeed, 0.0, 0.0));
+    } else {
+        float lat = asin(clamp(d.z, -1.0, 1.0));
+        float x = uTime / PERIOD;
+        float ea = floor(x), eb = floor(x + 0.5);
+        float fa = fract(x), fb = fract(x + 0.5);
+        float wa = 1.0 - abs(fa * 2.0 - 1.0);
+        float sp = zonalSpeed(lat);
+        float va = weather(normalize(rotZ(d, -sp * fa * PERIOD)), ea);
+        float vb = weather(normalize(rotZ(d, -sp * fb * PERIOD)), eb + 0.5);
+        v = va * wa + vb * (1.0 - wa);
+    }
+    imageStore(oClouds, ivec3(id, uFace), vec4(v));
+}

@@ -1,0 +1,57 @@
+// Planet-scale ("macro") generation on the CPU: a cube map of elevation and
+// climate built from plate tectonics and noise, then shaped by hydrology
+// (depression filling, flow accumulation, stream-power erosion), producing
+// lakes and a river network that the GPU terrain generator carves in detail.
+#pragma once
+
+#include "core/math.h"
+#include "system/body.h"
+#include "planet/shared.h"
+#include <vector>
+#include <memory>
+#include <atomic>
+
+struct RiverSeg {
+    dvec3 p0, p1;        // endpoint directions (unit vectors, body frame)
+    dvec3 prev, next;    // neighbours along the river for smooth curves
+    float w0, w1;        // width (m)
+    float l0, l1;        // water surface level (m)
+    uint32_t seed;
+};
+
+struct GpuRiverSeg {     // std430 layout used by the chunk generator
+    vec4 a;              // xyz: start offset from chunk centre direction, w: width (m)
+    vec4 b;              // xyz: end offset, w: width
+    vec4 lv;             // x: start level, y: end level, z,w unused
+};
+
+class PlanetMacro {
+public:
+    static constexpr int PAD = 2;
+    static constexpr int NB = 48; // river bins per face side
+    int N = 256;
+    int S = 260;
+    int kMacro = 7;
+    bool hydrology = false;
+    bool hasSea = false;
+    float minH = 0, maxH = 0;
+    sh::Shape shape;
+    // Interleaved RGBA, (6 * S * S) texels each, with PAD texels of border per face.
+    std::vector<float> d0; // elevation, water level, lake mask, river flow
+    std::vector<float> d1; // temperature C, moisture, roughness, extra
+    std::vector<RiverSeg> rivers;
+    std::vector<std::vector<uint32_t>> bins; // [face * NB * NB]
+
+    size_t idx(int f, int x, int y) const { return ((size_t)f * S + (y + PAD)) * S + (x + PAD); }
+    // Bicubic B-spline sample of both maps at a body-frame direction.
+    void sample(const dvec3& dir, vec4& o0, vec4& o1) const;
+    // Terrain height (m above datum) with full detail, and the water level there.
+    double height(const dvec3& dir, double* water = nullptr, float texelM = 0.0f, int kLimit = 99) const;
+    // River sub-segments relevant to a chunk, as offsets from centerDir.
+    void chunkRivers(int face, double a0, double a1, double b0, double b1, double texelM, const dvec3& centerDir,
+                     double radius, std::vector<GpuRiverSeg>& out) const;
+};
+
+std::shared_ptr<PlanetMacro> generatePlanetMacro(const Body& b, const std::atomic<bool>* cancel = nullptr);
+sh::Shape planetShape(const Body& b, int kMacro);
+int planetMaxOctave(double radius);

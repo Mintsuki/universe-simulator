@@ -1,0 +1,26 @@
+// Bakes a galaxy's emission (rgb) and dust absorption (a) into a 3D texture,
+// supersampled 2x2x2 to avoid aliasing the analytic structure.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 2) in;
+const float PI = 3.14159265358979;
+#include "galaxy/galaxy_model.glsl"
+
+layout(rgba16f, binding = 0) uniform writeonly image3D oVol;
+uniform ivec3 uSize;
+uniform vec3 uExtent;
+
+void main() {
+    ivec3 id = ivec3(gl_GlobalInvocationID);
+    if (any(greaterThanEqual(id, uSize))) return;
+    vec3 acc = vec3(0.0);
+    float ka = 0.0;
+    for (int s = 0; s < 8; s++) {
+        vec3 o = vec3(float(s & 1), float((s >> 1) & 1), float((s >> 2) & 1)) * 0.5 + 0.25;
+        vec3 q = ((vec3(id) + o) / vec3(uSize) * 2.0 - 1.0) * uExtent;
+        vec3 e;
+        float k;
+        galaxySample(q, 1, e, k);
+        acc += e;
+        ka += k;
+    }
+    imageStore(oVol, id, vec4(acc / 8.0, ka / 8.0));
+}

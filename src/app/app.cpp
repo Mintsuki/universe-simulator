@@ -1,0 +1,1365 @@
+#include "app/app.h"
+#include "world/world.h"
+#include "system/system.h"
+#include "render/system_renderer.h"
+#include "render/planet_renderer.h"
+#include "planet/shared.h"
+#include "core/log.h"
+#include "core/rng.h"
+#include "core/jobs.h"
+#include <imgui.h>
+#include <imgui_impl_sdl3.h>
+#include <imgui_impl_opengl3.h>
+#include <stb/stb_image_write.h>
+#include <fstream>
+#include <sstream>
+#include <algorithm>
+
+using namespace units;
+
+App::App(const AppOptions& o) : opt_(o) {}
+
+App::~App() {
+    world_.reset();
+    systemRenderer_.reset();
+    if (gl_) {
+        ImGui_ImplOpenGL3_Shutdown();
+        ImGui_ImplSDL3_Shutdown();
+        ImGui::DestroyContext();
+        SDL_GL_DestroyContext(gl_);
+    }
+    if (window_) SDL_DestroyWindow(window_);
+    SDL_Quit();
+}
+
+bool App::initWindow() {
+    if (!SDL_Init(SDL_INIT_VIDEO)) {
+        LOGE("SDL_Init: %s", SDL_GetError());
+        return false;
+    }
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 4);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+    SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+    SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 0);
+    SDL_WindowFlags flags = SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+    if (opt_.fullscreen) flags |= SDL_WINDOW_FULLSCREEN;
+    window_ = SDL_CreateWindow("Universe Simulator", opt_.width, opt_.height, flags);
+    if (!window_) {
+        LOGE("SDL_CreateWindow: %s", SDL_GetError());
+        return false;
+    }
+    gl_ = SDL_GL_CreateContext(window_);
+    if (!gl_) {
+        LOGE("SDL_GL_CreateContext: %s", SDL_GetError());
+        return false;
+    }
+    SDL_GL_MakeCurrent(window_, gl_);
+    SDL_GL_SetSwapInterval(1);
+    LOGI("OpenGL %s on %s", (const char*)glGetString(GL_VERSION), (const char*)glGetString(GL_RENDERER));
+
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    ImGui::StyleColorsDark();
+    ImGuiStyle& st = ImGui::GetStyle();
+    st.WindowRounding = 6.0f;
+    st.FrameRounding = 4.0f;
+    st.Colors[ImGuiCol_WindowBg].w = 0.72f;
+    const char* fonts[] = {"/usr/share/fonts/noto/NotoSans-Regular.ttf", "/usr/share/fonts/TTF/DejaVuSans.ttf",
+                           "/usr/share/fonts/liberation/LiberationSans-Regular.ttf"};
+    for (const char* f : fonts) {
+        if (FILE* fp = fopen(f, "rb")) {
+            fclose(fp);
+            io.Fonts->AddFontFromFileTTF(f, 16.0f);
+            break;
+        }
+    }
+    ImGui_ImplSDL3_InitForOpenGL(window_, gl_);
+    ImGui_ImplOpenGL3_Init("#version 430");
+    return true;
+}
+
+void App::setSeed(const std::string& s) {
+    opt_.seed = s;
+    snprintf(seedBuf_, sizeof seedBuf_, "%s", s.c_str());
+    uint64_t seed = hashString(s);
+    world_ = std::make_unique<World>(seed);
+    sel_ = Selection();
+    travel_.active = false;
+    gotoHome();
+}
+
+void App::gotoHome() {
+    const StarDesc* hs = world_->homeStar();
+    if (!hs) {
+        cam_.pos = world_->universe.home().pos + dvec3(0, 0, world_->universe.home().radius * LY * 2.0);
+        return;
+    }
+    world_->activateSystem(*hs);
+    StarSystem& sys = *world_->system;
+    int planet = -1;
+    for (size_t i = 0; i < sys.bodies.size(); i++)
+        if (sys.bodies[i].type == BodyType::Terrestrial && sys.bodies[i].level == 1) { planet = (int)i; break; }
+    if (planet < 0) planet = 0;
+    const Body& b = sys.bodies[planet];
+    dvec3 toStar = glm::normalize(sys.bodies[0].pos - b.pos);
+    dvec3 side = glm::normalize(glm::cross(toStar, b.spinAxis));
+    dvec3 dir = glm::normalize(toStar * 0.8 + side * 0.5 + b.spinAxis * 0.3);
+    cam_.pos = sys.bodyPos(planet) + dir * (b.radius * 3.2);
+    cam_.vel = dvec3(0);
+    lookAt(-dir);
+    Selection s;
+    s.kind = Selection::BodyK;
+    s.id = b.id;
+    s.body = planet;
+    select(s);
+    attachToBody(planet);
+}
+
+void App::attachToBody(int i) {
+    StarSystem& sys = *world_->system;
+    const Body& b = sys.bodies[i];
+    double r = glm::length(cam_.pos - sys.bodyPos(i));
+    camFrameId_ = b.id;
+    camCorot_ = b.type != BodyType::Star && r < b.radius * 3.0;
+    dquat q = camCorot_ ? b.orientation(world_->simTime) : dquat(1, 0, 0, 0);
+    dquat qi = glm::inverse(q);
+    camLocalPos_ = qi * (cam_.pos - sys.bodyPos(i));
+    camLocalRot_ = glm::normalize(qi * cam_.orient);
+}
+
+void App::lookAt(const dvec3& worldDir, const dvec3* upVec) {
+    dvec3 f = glm::normalize(worldDir);
+    dvec3 upHint = upVec ? *upVec : cam_.orient * dvec3(0, 1, 0);
+    if (std::abs(glm::dot(upHint, f)) > 0.99) upHint = glm::abs(f.z) < 0.9 ? dvec3(0, 0, 1) : dvec3(1, 0, 0);
+    dvec3 back = -f;
+    dvec3 right = glm::normalize(glm::cross(upHint, back));
+    dvec3 up = glm::cross(back, right);
+    cam_.orient = glm::normalize(glm::quat_cast(dmat3(right, up, back)));
+}
+
+void App::select(const Selection& s) { sel_ = s; }
+
+BigPos App::selectionPos() const {
+    switch (sel_.kind) {
+    case Selection::GalaxyK: return sel_.galaxy.pos;
+    case Selection::StarK: {
+        if (world_->system && world_->system->star.id == sel_.star.id) return world_->system->bodyPos(0);
+        const Galaxy* g = world_->universe.findById(sel_.star.galaxyId);
+        return g ? g->fromLocalLy(sel_.star.posLy) : cam_.pos;
+    }
+    case Selection::BodyK:
+        if (world_->system) {
+            int i = world_->system->findById(sel_.id);
+            if (i >= 0) return world_->system->bodyPos(i);
+        }
+        return cam_.pos;
+    default: return cam_.pos;
+    }
+}
+
+double App::selectionRadius() const {
+    switch (sel_.kind) {
+    case Selection::GalaxyK: return sel_.galaxy.radius * LY;
+    case Selection::StarK: return std::max((double)sel_.star.radius * R_SUN, 1e4);
+    case Selection::BodyK:
+        if (world_->system) {
+            int i = world_->system->findById(sel_.id);
+            if (i >= 0) return world_->system->bodies[i].radius;
+        }
+        return 1.0;
+    default: return 1.0;
+    }
+}
+
+void App::startGoto() {
+    if (sel_.kind == Selection::None) return;
+    BigPos target = selectionPos();
+    dvec3 off = cam_.pos - target;
+    double d0 = glm::length(off);
+    double R = selectionRadius();
+    double endDist;
+    switch (sel_.kind) {
+    case Selection::GalaxyK: endDist = R * 2.2; break;
+    case Selection::StarK: endDist = std::max(R * 12.0, 0.02 * AU); break;
+    default: endDist = R * 3.5; break;
+    }
+    if (d0 < 1e-3) off = cam_.orient * dvec3(0, 0, 1) * endDist, d0 = endDist;
+    travel_.active = true;
+    travel_.t = 0;
+    travel_.startOffset = off;
+    travel_.endDist = endDist;
+    travel_.duration = std::clamp(1.5 + 0.3 * std::abs(std::log(d0 / endDist)), 1.5, 9.0);
+    travel_.startRot = cam_.orient;
+    camFrameId_ = 0;
+}
+
+void App::updateTravel(double dt) {
+    if (!travel_.active) return;
+    travel_.t += dt / travel_.duration;
+    double s = std::min(travel_.t, 1.0);
+    double e = s * s * (3.0 - 2.0 * s);
+    double d0 = glm::length(travel_.startOffset);
+    double d = std::exp(lerpd(std::log(d0), std::log(travel_.endDist), e));
+    BigPos target = selectionPos();
+    dvec3 dir = travel_.startOffset / d0;
+    cam_.pos = target + dir * d;
+    // Turn towards the target during the first part of the trip.
+    dquat start = travel_.startRot;
+    dquat saved = cam_.orient;
+    cam_.orient = start;
+    lookAt(-dir);
+    dquat goal = cam_.orient;
+    double rs = std::min(1.0, s / 0.35);
+    rs = rs * rs * (3.0 - 2.0 * rs);
+    cam_.orient = glm::normalize(glm::slerp(start, goal, rs));
+    (void)saved;
+    cam_.vel = dvec3(0);
+    if (travel_.t >= 1.0) travel_.active = false;
+}
+
+void App::computeScaleDistance() {
+    double best = 1e300;
+    if (world_->system) {
+        StarSystem& sys = *world_->system;
+        for (size_t i = 0; i < sys.bodies.size(); i++) {
+            const Body& b = sys.bodies[i];
+            if (!b.alive) continue;
+            double d = glm::length(sys.bodyPos((int)i) - cam_.pos) - b.radius;
+            if (b.type != BodyType::Star && systemRenderer_) {
+                // Altitude above the actual terrain when close.
+                dvec3 rel = cam_.pos - sys.bodyPos((int)i);
+                if (glm::length(rel) < b.radius * 1.5) {
+                    dvec3 dirBody = glm::inverse(b.orientation(world_->simTime)) * glm::normalize(rel);
+                    d -= systemRenderer_->surfaceHeight(*world_, (int)i, dirBody);
+                }
+            }
+            best = std::min(best, std::max(d, 0.5));
+        }
+    }
+    if (world_->host) {
+        dvec3 camLy = world_->host->toLocalLy(cam_.pos);
+        if (frame_ % 8 == 0 || nearestStarLy_ < 0) {
+            const StarDesc* s = world_->stars.nearest(camLy, 2000.0);
+            nearestStarLy_ = s ? glm::length(s->posLy - camLy) : 2000.0;
+        }
+        best = std::min(best, nearestStarLy_ * LY);
+    } else {
+        for (auto* g : world_->universe.nearby()) {
+            double d = glm::length(g->pos - cam_.pos) - g->radius * LY;
+            best = std::min(best, std::max(d, g->radius * LY * 0.05));
+        }
+    }
+    scaleDist_ = std::min(best, 5e6 * LY);
+}
+
+void App::updateCamera(double dt) {
+    if (shipMode_ && world_->system) {
+        updateShip(dt);
+        return;
+    }
+    StarSystem* sys = world_->system.get();
+    // Re-attach to the reference frame so the camera follows its body.
+    if (sys && camFrameId_) {
+        int bi = sys->findById(camFrameId_);
+        if (bi >= 0) {
+            const Body& b = sys->bodies[bi];
+            dquat q = camCorot_ ? b.orientation(world_->simTime) : dquat(1, 0, 0, 0);
+            cam_.pos = sys->bodyPos(bi) + q * camLocalPos_;
+            cam_.orient = glm::normalize(q * camLocalRot_);
+        } else camFrameId_ = 0;
+    }
+
+    updateTravel(dt);
+    computeScaleDistance();
+
+    ImGuiIO& io = ImGui::GetIO();
+    const bool* keys = SDL_GetKeyboardState(nullptr);
+    dvec3 move(0);
+    double roll = 0;
+    if (!io.WantCaptureKeyboard && !travel_.active) {
+        if (keys[SDL_SCANCODE_W]) move.z -= 1;
+        if (keys[SDL_SCANCODE_S]) move.z += 1;
+        if (keys[SDL_SCANCODE_A]) move.x -= 1;
+        if (keys[SDL_SCANCODE_D]) move.x += 1;
+        if (keys[SDL_SCANCODE_R] || keys[SDL_SCANCODE_SPACE] * 0) move.y += 1;
+        if (keys[SDL_SCANCODE_F]) move.y -= 1;
+        if (keys[SDL_SCANCODE_Q]) roll += 1;
+        if (keys[SDL_SCANCODE_E]) roll -= 1;
+    }
+    double boost = 1.0;
+    if (keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT]) boost = 10.0;
+    if (keys[SDL_SCANCODE_LCTRL] || keys[SDL_SCANCODE_RCTRL]) boost = 0.1;
+    double speed = scaleDist_ * 0.8 * speedMul_ * boost;
+    currentSpeed_ = speed;
+    dvec3 target = glm::length2(move) > 0 ? cam_.orient * (glm::normalize(move) * speed) : dvec3(0);
+    double k = 1.0 - std::exp(-dt * 6.0);
+    cam_.vel += (target - cam_.vel) * k;
+    if (glm::length2(move) == 0 && glm::length(cam_.vel) < speed * 0.01) cam_.vel = dvec3(0);
+    // Never move further than a fraction of the distance to the nearest surface per frame.
+    dvec3 step = cam_.vel * dt;
+    double maxStep = scaleDist_ * 0.9;
+    if (glm::length(step) > maxStep) step *= maxStep / glm::length(step);
+    cam_.pos += step;
+    if (roll != 0) cam_.orient = glm::normalize(cam_.orient * glm::angleAxis(roll * dt * 1.2, dvec3(0, 0, 1)));
+
+    // Stay above the terrain.
+    if (sys) {
+        for (size_t i = 0; i < sys->bodies.size(); i++) {
+            const Body& b = sys->bodies[i];
+            if (!b.alive || b.type == BodyType::Star) continue;
+            dvec3 rel = cam_.pos - sys->bodyPos((int)i);
+            double r = glm::length(rel);
+            if (r > b.radius * 1.2) continue;
+            double ground = b.radius;
+            if (isRocky(b.type) && systemRenderer_) {
+                dvec3 dirBody = glm::inverse(b.orientation(world_->simTime)) * (rel / r);
+                ground += std::max(systemRenderer_->surfaceHeight(*world_, (int)i, dirBody), 0.0);
+                ground = std::max(ground, b.radius + systemRenderer_->surfaceHeight(*world_, (int)i, dirBody));
+            }
+            double minR = ground + 1.8;
+            if (r < minR) cam_.pos = sys->bodyPos((int)i) + rel / r * minR;
+        }
+    }
+
+    // Choose the reference frame: the dominant body, co-rotating when close.
+    camFrameId_ = 0;
+    if (sys) {
+        int bi = sys->dominantBody(cam_.pos - sys->origin);
+        const Body& b = sys->bodies[bi];
+        double r = glm::length(cam_.pos - sys->bodyPos(bi));
+        if (b.type != BodyType::Star || r < b.radius * 50.0) {
+            camFrameId_ = b.id;
+            camCorot_ = b.type != BodyType::Star && r < b.radius * 3.0;
+            dquat q = camCorot_ ? b.orientation(world_->simTime) : dquat(1, 0, 0, 0);
+            dquat qi = glm::inverse(q);
+            camLocalPos_ = qi * (cam_.pos - sys->bodyPos(bi));
+            camLocalRot_ = glm::normalize(qi * cam_.orient);
+        }
+    }
+}
+
+void App::handleEvent(const SDL_Event& e) {
+    ImGui_ImplSDL3_ProcessEvent(&e);
+    ImGuiIO& io = ImGui::GetIO();
+    switch (e.type) {
+    case SDL_EVENT_QUIT: running_ = false; break;
+    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+        if (io.WantCaptureMouse) break;
+        if (e.button.button == SDL_BUTTON_LEFT || e.button.button == SDL_BUTTON_RIGHT) {
+            mouseLook_ = true;
+            mouseDragged_ = false;
+            mouseDownX_ = e.button.x;
+            mouseDownY_ = e.button.y;
+        }
+        break;
+    case SDL_EVENT_MOUSE_BUTTON_UP:
+        if (mouseLook_ && !mouseDragged_ && e.button.button == SDL_BUTTON_LEFT) pick(e.button.x, e.button.y);
+        if (mouseLook_ && !mouseDragged_ && e.button.button == SDL_BUTTON_LEFT && e.button.clicks == 2 && sel_.kind != Selection::None)
+            startGoto();
+        mouseLook_ = false;
+        break;
+    case SDL_EVENT_MOUSE_MOTION:
+        if (mouseLook_ && (e.motion.state & (SDL_BUTTON_LMASK | SDL_BUTTON_RMASK))) {
+            if (std::abs(e.motion.x - mouseDownX_) + std::abs(e.motion.y - mouseDownY_) > 3) mouseDragged_ = true;
+            if (mouseDragged_ && !travel_.active) {
+                double s = cam_.fovY / height_ * 1.0;
+                cam_.orient = glm::normalize(cam_.orient * glm::angleAxis(-e.motion.xrel * s, dvec3(0, 1, 0)) *
+                                             glm::angleAxis(-e.motion.yrel * s, dvec3(1, 0, 0)));
+            }
+        }
+        break;
+    case SDL_EVENT_MOUSE_WHEEL:
+        if (io.WantCaptureMouse) break;
+        if (shipMode_) thrustG_ = std::clamp(thrustG_ * std::pow(1.5, e.wheel.y), 0.01, 1e5);
+        else {
+            speedMul_ *= std::pow(1.5, e.wheel.y);
+            speedMul_ = std::clamp(speedMul_, 1e-4, 1e8);
+        }
+        break;
+    case SDL_EVENT_KEY_DOWN: {
+        if (io.WantCaptureKeyboard) break;
+        SDL_Keycode k = e.key.key;
+        if (k == SDLK_G) startGoto();
+        else if (k == SDLK_H) gotoHome();
+        else if (k == SDLK_SPACE) world_->paused = !world_->paused;
+        else if (k == SDLK_PERIOD) world_->timeWarp = std::min(world_->timeWarp * 10.0, 1e10);
+        else if (k == SDLK_COMMA) world_->timeWarp = std::max(world_->timeWarp / 10.0, 1e-3);
+        else if (k == SDLK_SLASH) world_->timeWarp = 1.0;
+        else if (k == SDLK_BACKSPACE) world_->timeWarp = -world_->timeWarp;
+        else if (k == SDLK_TAB) showUi_ = !showUi_;
+        else if (k == SDLK_F1) showHelp_ = !showHelp_;
+        else if (k == SDLK_F2) showSettings_ = !showSettings_;
+        else if (k == SDLK_O && systemRenderer_) systemRenderer_->showOrbits = !systemRenderer_->showOrbits;
+        else if (k == SDLK_F3 && systemRenderer_->planets()) systemRenderer_->planets()->debugMode = (systemRenderer_->planets()->debugMode + 1) % 7;
+        else if (k == SDLK_C && sel_.kind != Selection::None) lookAt(selectionPos() - cam_.pos);
+        else if (k == SDLK_N) toggleShip();
+        else if (k == SDLK_K) circularize();
+        else if (k == SDLK_ESCAPE) sel_ = Selection();
+        else if (k == SDLK_F5) {
+            renderer_.reloadShaders();
+            galaxyRenderer_.reload();
+            starRenderer_.reload();
+            systemRenderer_->reload();
+            LOGI("shaders reloaded");
+        } else if (k == SDLK_F12) {
+            char buf[64];
+            snprintf(buf, sizeof buf, "screenshot-%u.png", frame_);
+            pendingShot_ = buf;
+        } else if (k == SDLK_Z) cam_.fovY = std::max(cam_.fovY / 1.25, 0.002);
+        else if (k == SDLK_X) cam_.fovY = std::min(cam_.fovY * 1.25, 2.4);
+        break;
+    }
+    default: break;
+    }
+}
+
+void App::pick(float x, float y) {
+    FrameView v = makeView();
+    vec2 click((x / width_) * 2.0f - 1.0f, 1.0f - (y / height_) * 2.0f);
+    vec2 pxScale(width_ * 0.5f, height_ * 0.5f);
+    double bestScore = 1e300;
+    Selection best;
+    auto consider = [&](const dvec3& rel, double pixelRadius, double priority, auto&& make) {
+        vec2 ndc;
+        if (!v.project(rel, ndc)) return;
+        float dpx = glm::length((ndc - click) * pxScale);
+        double reach = std::max(pixelRadius, 9.0);
+        if (dpx > reach) return;
+        double score = dpx / reach - priority;
+        if (score < bestScore) {
+            bestScore = score;
+            best = make();
+        }
+    };
+    double pxAngle = 2.0 * std::tan(cam_.fovY * 0.5) / height_;
+    if (world_->system) {
+        StarSystem& sys = *world_->system;
+        for (size_t i = 0; i < sys.bodies.size(); i++) {
+            const Body& b = sys.bodies[i];
+            if (!b.alive) continue;
+            dvec3 rel = sys.bodyPos((int)i) - cam_.pos;
+            double pr = b.radius / glm::length(rel) / pxAngle;
+            consider(rel, pr, 2.0 + (b.level == 1 ? 0.3 : 0.0), [&] {
+                Selection s;
+                s.kind = Selection::BodyK;
+                s.id = b.id;
+                s.body = (int)i;
+                return s;
+            });
+        }
+    }
+    if (world_->host) {
+        const Galaxy& g = *world_->host;
+        dvec3 camLy = g.toLocalLy(cam_.pos);
+        dmat3 rot = glm::mat3_cast(g.orient);
+        for (auto& sec : world_->stars.sectors())
+            for (auto& s : sec->stars) {
+                dvec3 relLy = s.posLy - camLy;
+                double d = glm::length(relLy);
+                if (d < 1e-9) continue;
+                if (world_->system && world_->system->star.id == s.id) continue;
+                double mag = s.absMag() + 5.0 * std::log10(d / 3.2616) ;
+                if (mag > 9.0) continue;
+                consider(rot * relLy * LY, 0.0, 1.0 - mag * 0.05, [&] {
+                    Selection sl;
+                    sl.kind = Selection::StarK;
+                    sl.id = s.id;
+                    sl.star = s;
+                    return sl;
+                });
+            }
+    }
+    for (auto* g : world_->universe.nearby()) {
+        if (world_->host && world_->host->id == g->id) continue;
+        dvec3 rel = g->pos - cam_.pos;
+        double pr = g->radius * LY / glm::length(rel) / pxAngle;
+        consider(rel, pr, 0.5, [&] {
+            Selection s;
+            s.kind = Selection::GalaxyK;
+            s.id = g->id;
+            s.galaxy = *g;
+            return s;
+        });
+    }
+    sel_ = best;
+}
+
+FrameView App::makeView() {
+    FrameView v;
+    v.camPos = cam_.pos;
+    v.camRot = glm::mat3_cast(cam_.orient);
+    v.fovY = cam_.fovY;
+    v.width = width_;
+    v.height = height_;
+    v.time = wallTime_;
+    v.frame = frame_;
+    // Near plane shrinks close to surfaces; reversed-Z keeps precision everywhere.
+    v.nearPlane = std::clamp(scaleDist_ * 0.01, 0.02, 1e7);
+    return v;
+}
+
+static std::string formatDistance(double m) {
+    char buf[64];
+    double am = std::abs(m);
+    if (am < 1e3) snprintf(buf, sizeof buf, "%.1f m", m);
+    else if (am < 1e8) snprintf(buf, sizeof buf, "%.2f km", m / 1e3);
+    else if (am < 0.05 * LY) snprintf(buf, sizeof buf, "%.3f AU", m / AU);
+    else if (am < 1e6 * LY) snprintf(buf, sizeof buf, "%.2f ly", m / LY);
+    else snprintf(buf, sizeof buf, "%.3f Mly", m / LY / 1e6);
+    return buf;
+}
+
+static std::string formatTime(double t) {
+    char buf[96];
+    double years = std::floor(t / YEAR);
+    double rem = t - years * YEAR;
+    int day = (int)(rem / DAY);
+    rem -= day * DAY;
+    int h = (int)(rem / 3600), mi = (int)((rem - h * 3600) / 60), s = (int)(rem - h * 3600 - mi * 60);
+    snprintf(buf, sizeof buf, "Year %.0f, day %d, %02d:%02d:%02d", years + 1, day + 1, h, mi, s);
+    return buf;
+}
+
+static std::string formatWarp(double w) {
+    char buf[32];
+    if (std::abs(w) >= 1000) snprintf(buf, sizeof buf, "%.0e x", w);
+    else snprintf(buf, sizeof buf, "%g x", w);
+    return buf;
+}
+
+void App::drawLabels(const FrameView& v) {
+    ImDrawList* dl = ImGui::GetBackgroundDrawList();
+    auto label = [&](const dvec3& rel, float pr, const std::string& text, ImU32 col) {
+        vec2 ndc;
+        if (!v.project(rel, ndc)) return;
+        if (std::abs(ndc.x) > 1.05f || std::abs(ndc.y) > 1.05f) return;
+        float x = (ndc.x * 0.5f + 0.5f) * width_, y = (0.5f - ndc.y * 0.5f) * height_;
+        float off = std::max(pr * 0.7071f, 4.0f) + 3.0f;
+        dl->AddText(ImVec2(x + off + 1, y + off + 1), IM_COL32(0, 0, 0, 160), text.c_str());
+        dl->AddText(ImVec2(x + off, y + off), col, text.c_str());
+    };
+    if (world_->system && systemRenderer_) {
+        StarSystem& sys = *world_->system;
+        for (auto& si : systemRenderer_->screenInfo()) {
+            const Body& b = sys.bodies[si.index];
+            if (!si.visible) continue;
+            bool show = b.level <= 1;
+            if (b.level == 2) {
+                double dp = glm::length(sys.bodyPos(b.parent) - cam_.pos);
+                show = dp < sys.bodies[b.parent].radius * 400.0;
+            }
+            if (si.pixelRadius > height_ * 0.6f) show = false;
+            if (sel_.kind == Selection::BodyK && sel_.id == b.id) show = true;
+            if (!show) continue;
+            ImU32 col = b.type == BodyType::Star ? IM_COL32(255, 230, 160, 230) : (b.level == 1 ? IM_COL32(170, 210, 255, 220) : IM_COL32(200, 200, 200, 200));
+            if (sel_.kind == Selection::BodyK && sel_.id == b.id) col = IM_COL32(255, 220, 80, 255);
+            label(selectionPosFor(si.index) - cam_.pos, si.pixelRadius, b.name, col);
+        }
+    }
+    if (sel_.kind == Selection::StarK || sel_.kind == Selection::GalaxyK) {
+        std::string name = sel_.kind == Selection::StarK ? sel_.star.name() : sel_.galaxy.name;
+        label(selectionPos() - cam_.pos, 0.0f, name, IM_COL32(255, 220, 80, 255));
+        // Selection marker
+        vec2 ndc;
+        if (v.project(selectionPos() - cam_.pos, ndc)) {
+            float x = (ndc.x * 0.5f + 0.5f) * width_, y = (0.5f - ndc.y * 0.5f) * height_;
+            dl->AddCircle(ImVec2(x, y), 9.0f, IM_COL32(255, 220, 80, 200), 24, 1.5f);
+        }
+    }
+}
+
+BigPos App::selectionPosFor(int bodyIndex) const { return world_->system->bodyPos(bodyIndex); }
+
+void App::toggleShip() {
+    if (!world_->system) {
+        shipMode_ = false;
+        return;
+    }
+    shipMode_ = !shipMode_;
+    travel_.active = false;
+    landed_ = false;
+    if (shipMode_) {
+        // Start co-moving with the dominant body (plus its surface rotation when close).
+        StarSystem& sys = *world_->system;
+        int bi = sys.dominantBody(cam_.pos - sys.origin);
+        const Body& b = sys.bodies[bi];
+        dvec3 rel = cam_.pos - sys.bodyPos(bi);
+        dvec3 omega = b.spinAxis * (units::TAU / b.rotPeriod);
+        cam_.vel = b.vel + (camCorot_ ? glm::cross(omega, rel) : dvec3(0));
+    } else {
+        cam_.vel = dvec3(0);
+    }
+}
+
+void App::circularize() {
+    if (!world_->system) return;
+    StarSystem& sys = *world_->system;
+    int bi = sys.dominantBody(cam_.pos - sys.origin);
+    const Body& b = sys.bodies[bi];
+    dvec3 r = cam_.pos - sys.bodyPos(bi);
+    double d = glm::length(r);
+    dvec3 up = r / d;
+    // Prograde direction: along the body's rotation if possible.
+    dvec3 dir = glm::cross(b.spinAxis, up);
+    if (glm::length2(dir) < 1e-6) dir = glm::cross(dvec3(0, 0, 1), up);
+    dir = glm::normalize(dir);
+    double v = std::sqrt(b.gm() / d);
+    cam_.vel = b.vel + dir * v;
+    landed_ = false;
+    shipMode_ = true;
+}
+
+void App::updateShip(double dt) {
+    StarSystem& sys = *world_->system;
+    double simDt = world_->paused ? 0.0 : dt * world_->timeWarp;
+    ImGuiIO& io = ImGui::GetIO();
+    const bool* keys = SDL_GetKeyboardState(nullptr);
+    dvec3 thrust(0);
+    double roll = 0;
+    if (!io.WantCaptureKeyboard) {
+        if (keys[SDL_SCANCODE_W]) thrust.z -= 1;
+        if (keys[SDL_SCANCODE_S]) thrust.z += 1;
+        if (keys[SDL_SCANCODE_A]) thrust.x -= 1;
+        if (keys[SDL_SCANCODE_D]) thrust.x += 1;
+        if (keys[SDL_SCANCODE_R]) thrust.y += 1;
+        if (keys[SDL_SCANCODE_F]) thrust.y -= 1;
+        if (keys[SDL_SCANCODE_Q]) roll += 1;
+        if (keys[SDL_SCANCODE_E]) roll -= 1;
+    }
+    if (roll != 0) cam_.orient = glm::normalize(cam_.orient * glm::angleAxis(roll * dt * 1.2, dvec3(0, 0, 1)));
+    double boost = keys[SDL_SCANCODE_LSHIFT] ? 10.0 : (keys[SDL_SCANCODE_LCTRL] ? 0.1 : 1.0);
+    dvec3 aThrust = glm::length2(thrust) > 0 ? cam_.orient * glm::normalize(thrust) * (thrustG_ * boost * 9.80665) : dvec3(0);
+    // Thrust is applied in real time even when the simulation is paused or warped.
+    double thrustDt = world_->paused ? dt : simDt;
+
+    if (landed_ && landedBody_ >= 0 && landedBody_ < (int)sys.bodies.size() && sys.bodies[landedBody_].alive) {
+        const Body& b = sys.bodies[landedBody_];
+        dquat q = b.orientation(world_->simTime);
+        cam_.pos = sys.bodyPos(landedBody_) + q * landedLocal_;
+        dvec3 omega = b.spinAxis * (units::TAU / b.rotPeriod);
+        cam_.vel = b.vel + glm::cross(omega, q * landedLocal_);
+        // Take off when thrusting away from the ground.
+        dvec3 up = glm::normalize(q * landedLocal_);
+        if (glm::dot(aThrust, up) > 0) landed_ = false;
+        else return;
+    }
+
+    // Sub-step so close orbits stay accurate.
+    double hmax = 1e9;
+    for (auto& b : sys.bodies) {
+        if (!b.alive) continue;
+        double r = glm::length(cam_.pos - (sys.origin + b.pos));
+        hmax = std::min(hmax, 0.003 * std::sqrt(r * r * r / b.gm()));
+    }
+    double total = std::max(simDt, thrustDt);
+    int n = (int)std::clamp(std::ceil(total / std::max(hmax, 1e-3)), 1.0, 3000.0);
+    double h = total / n;
+    for (int k = 0; k < n; k++) {
+        dvec3 a = aThrust * (thrustDt / total);
+        for (auto& b : sys.bodies) {
+            if (!b.alive) continue;
+            dvec3 d = (sys.origin + b.pos) - cam_.pos;
+            double r2 = glm::dot(d, d);
+            a += d * (b.gm() / (r2 * std::sqrt(r2)));
+        }
+        cam_.vel += a * h;
+        cam_.pos += cam_.vel * h;
+    }
+    // Ground contact: land on the surface (or stop at the cloud tops of giants).
+    for (size_t i = 0; i < sys.bodies.size(); i++) {
+        const Body& b = sys.bodies[i];
+        if (!b.alive) continue;
+        dvec3 rel = cam_.pos - sys.bodyPos((int)i);
+        double r = glm::length(rel);
+        if (r > b.radius * 1.3) continue;
+        dquat q = b.orientation(world_->simTime);
+        dvec3 dirB = glm::inverse(q) * (rel / r);
+        double ground = b.radius + (isRocky(b.type) ? std::max(systemRenderer_->surfaceHeight(*world_, (int)i, dirB), 0.0) : 0.0) + 2.0;
+        if (r < ground) {
+            landed_ = true;
+            landedBody_ = (int)i;
+            landedLocal_ = dirB * ground;
+            cam_.pos = sys.bodyPos((int)i) + q * landedLocal_;
+            LOGI("touchdown on %s", b.name.c_str());
+        }
+    }
+    computeScaleDistance();
+}
+
+void App::drawUi() {
+    if (!showUi_) return;
+    FrameView v = makeView();
+    drawLabels(v);
+
+    // Status overlay
+    ImGui::SetNextWindowPos(ImVec2(10, 10), ImGuiCond_Always);
+    ImGui::SetNextWindowBgAlpha(0.45f);
+    ImGui::Begin("##status", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove |
+                                          ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav);
+    ImGui::Text("Seed: %s", opt_.seed.c_str());
+    if (world_->host) ImGui::Text("%s (%s)", world_->host->name.c_str(), galaxyTypeName(world_->host->type));
+    else ImGui::TextUnformatted("Intergalactic space");
+    if (world_->system) {
+        StarSystem& sys = *world_->system;
+        ImGui::Text("System: %s (%d bodies)", sys.star.name().c_str(), (int)sys.bodies.size());
+        if (camFrameId_) {
+            int bi = sys.findById(camFrameId_);
+            if (bi >= 0) {
+                const Body& b = sys.bodies[bi];
+                double alt = glm::length(cam_.pos - sys.bodyPos(bi)) - b.radius;
+                if (isRocky(b.type) && alt < b.radius * 0.5) {
+                    dvec3 dirBody = glm::inverse(b.orientation(world_->simTime)) * glm::normalize(cam_.pos - sys.bodyPos(bi));
+                    alt -= systemRenderer_->surfaceHeight(*world_, bi, dirBody);
+                }
+                ImGui::Text("Near %s, altitude %s%s", b.name.c_str(), formatDistance(alt).c_str(), camCorot_ ? " (surface frame)" : "");
+            }
+        }
+    }
+    if (shipMode_ && world_->system) {
+        StarSystem& sys = *world_->system;
+        int bi = sys.dominantBody(cam_.pos - sys.origin);
+        const Body& b = sys.bodies[bi];
+        dvec3 r = cam_.pos - sys.bodyPos(bi), vrel = cam_.vel - b.vel;
+        double mu = b.gm();
+        double rl = glm::length(r), vl = glm::length(vrel);
+        double energy = vl * vl * 0.5 - mu / rl;
+        ImGui::TextColored(ImVec4(0.5f, 1.0f, 0.6f, 1.0f), "SHIP MODE (N)  thrust %.3g g (wheel), K = circular orbit%s", thrustG_, landed_ ? "  [LANDED]" : "");
+        ImGui::Text("Relative to %s: speed %s/s, altitude %s", b.name.c_str(), formatDistance(vl).c_str(), formatDistance(rl - b.radius).c_str());
+        if (energy < 0) {
+            dvec3 hv = glm::cross(r, vrel);
+            double a = -mu / (2.0 * energy);
+            double e = std::sqrt(std::max(0.0, 1.0 + 2.0 * energy * glm::dot(hv, hv) / (mu * mu)));
+            ImGui::Text("Orbit: periapsis %s, apoapsis %s", formatDistance(a * (1 - e) - b.radius).c_str(), formatDistance(a * (1 + e) - b.radius).c_str());
+        } else ImGui::TextUnformatted("Escape trajectory");
+    } else
+        ImGui::Text("Speed: %s/s  (x%.3g, wheel to change)", formatDistance(currentSpeed_).c_str(), speedMul_);
+    ImGui::Text("%s   warp %s%s", formatTime(world_->simTime).c_str(), formatWarp(world_->timeWarp).c_str(), world_->paused ? "  [PAUSED]" : "");
+    if (world_->system && world_->system->lastSteps >= 4000) ImGui::TextColored(ImVec4(1, 0.6f, 0.3f, 1), "N-body integrator at capacity: time runs slower than requested");
+    ImGui::Text("%.0f fps (%.1f ms)  stars %zu  F1 help, F2 settings", fps_, frameMs_, world_->stars.starCount());
+    if (auto* pr = systemRenderer_->planets())
+        if (world_->system && (pr->lastDrawn > 0 || pr->pendingMacros() > 0))
+            ImGui::TextDisabled("terrain: %d chunks drawn, %d generated, pool %d/1024%s", pr->lastDrawn, pr->lastGenerated, pr->poolUsed(),
+                                pr->pendingMacros() ? ", generating planet..." : "");
+    ImGui::End();
+
+    // Selection panel
+    if (sel_.kind != Selection::None) {
+        ImGui::SetNextWindowPos(ImVec2((float)width_ - 10, 10), ImGuiCond_Always, ImVec2(1, 0));
+        ImGui::SetNextWindowBgAlpha(0.6f);
+        ImGui::Begin("##selection", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings |
+                                                  ImGuiWindowFlags_NoFocusOnAppearing);
+        double dist = glm::length(selectionPos() - cam_.pos);
+        if (sel_.kind == Selection::GalaxyK) {
+            const Galaxy& g = sel_.galaxy;
+            ImGui::TextColored(ImVec4(1, 0.86f, 0.4f, 1), "%s", g.name.c_str());
+            ImGui::Text("%s", galaxyTypeName(g.type));
+            ImGui::Text("Radius: %.0f ly", g.radius);
+            if (g.type == GalaxyType::Spiral || g.type == GalaxyType::Barred) ImGui::Text("Spiral arms: %d", g.arms);
+            ImGui::Text("Luminosity: %.2e L_sun", g.luminosity);
+        } else if (sel_.kind == Selection::StarK) {
+            const StarDesc& s = sel_.star;
+            ImGui::TextColored(ImVec4(1, 0.86f, 0.4f, 1), "%s", s.name().c_str());
+            ImGui::Text("%s, class %s", starKindName(s.kind), s.spectralClass().c_str());
+            ImGui::Text("Mass %.3g M_sun, radius %.3g R_sun", s.mass, s.radius);
+            ImGui::Text("Luminosity %.3g L_sun, %.0f K", s.lum, s.temp);
+            ImGui::Text("Absolute magnitude %.2f", s.absMag());
+        } else if (sel_.kind == Selection::BodyK && world_->system) {
+            int i = world_->system->findById(sel_.id);
+            if (i >= 0) {
+                StarSystem& sys = *world_->system;
+                const Body& b = sys.bodies[i];
+                ImGui::TextColored(ImVec4(1, 0.86f, 0.4f, 1), "%s", b.name.c_str());
+                ImGui::Text("%s", b.type == BodyType::Star ? starKindName(b.star.kind) : bodyTypeName(b.type));
+                ImGui::TextWrapped("%s", bodyTypeDescription(b));
+                ImGui::Separator();
+                if (b.type == BodyType::Star) {
+                    ImGui::Text("Class %s, %.0f K", b.star.spectralClass().c_str(), b.temperature);
+                    ImGui::Text("Mass %.3g M_sun, radius %.3g R_sun", b.mass / M_SUN, b.radius / R_SUN);
+                    ImGui::Text("Luminosity %.3g L_sun", b.luminosity / L_SUN);
+                } else {
+                    if (b.mass > 0.1 * M_JUPITER) ImGui::Text("Mass %.3g M_jup, radius %.3g R_jup", b.mass / M_JUPITER, b.radius / R_JUPITER);
+                    else ImGui::Text("Mass %.3g M_earth, radius %.0f km", b.mass / M_EARTH, b.radius / 1e3);
+                    ImGui::Text("Surface gravity %.2f g", b.gm() / (b.radius * b.radius) / 9.80665);
+                    ImGui::Text("Mean temperature %.0f K (%.0f C)", b.temperature, b.temperature - 273.15);
+                    if (b.atm.present) ImGui::Text("Atmosphere %.3g bar", b.atm.pressure);
+                    else ImGui::TextUnformatted("No atmosphere");
+                    if (isRocky(b.type) && b.surf.liquid && b.surf.waterFraction > 0)
+                        ImGui::Text("%s cover %.0f%%", b.surf.liquid == 1 ? "Ocean" : b.surf.liquid == 2 ? "Hydrocarbon seas" : "Lava seas",
+                                    b.surf.waterFraction * 100.0);
+                    if (b.surf.life) ImGui::TextColored(ImVec4(0.5f, 1, 0.5f, 1), "Life: vegetation");
+                    ImGui::Text("Day length %.2f h%s", std::abs(b.rotPeriod) / 3600.0, b.tidallyLocked ? " (tidally locked)" : "");
+                    if (b.rings) ImGui::TextUnformatted("Has a ring system");
+                }
+                double a, e;
+                dvec3 peri, nrm;
+                if (b.level > 0 || i > 0) {
+                    if (sys.osculating(i, a, e, peri, nrm)) {
+                        double M = (b.parent >= 0 ? sys.bodies[b.parent].mass : sys.bodies[0].mass) + b.mass;
+                        double P = TAU * std::sqrt(a * a * a / (G * M));
+                        ImGui::Text("Orbit: a = %s, e = %.4f", formatDistance(a).c_str(), e);
+                        if (P > 2 * DAY) ImGui::Text("Period %.2f days", P / DAY);
+                        else ImGui::Text("Period %.2f hours", P / 3600);
+                    } else ImGui::TextColored(ImVec4(1, 0.5f, 0.4f, 1), "Unbound trajectory");
+                }
+                if (ImGui::CollapsingHeader("Gravity sandbox")) {
+                    Body& mb = sys.bodies[i];
+                    if (ImGui::Button("Mass x2")) mb.mass *= 2.0;
+                    ImGui::SameLine();
+                    if (ImGui::Button("Mass /2")) mb.mass *= 0.5;
+                    ImGui::SameLine();
+                    if (ImGui::Button("Mass x10")) mb.mass *= 10.0;
+                    if (ImGui::Button("Speed +10%")) {
+                        dvec3 pv = mb.parent >= 0 ? sys.bodies[mb.parent].vel : dvec3(0);
+                        mb.vel = pv + (mb.vel - pv) * 1.1;
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Speed -10%")) {
+                        dvec3 pv = mb.parent >= 0 ? sys.bodies[mb.parent].vel : dvec3(0);
+                        mb.vel = pv + (mb.vel - pv) * 0.9;
+                    }
+                    if (ImGui::Button("Throw a rogue planet through the system")) {
+                        Body rogue;
+                        rogue.name = "Rogue " + std::to_string(sys.bodies.size());
+                        rogue.id = hashCombine(sys.star.id, 0xBADull + sys.bodies.size());
+                        rogue.type = BodyType::Barren;
+                        rogue.level = 1;
+                        rogue.mass = 5.0 * M_JUPITER;
+                        rogue.radius = R_JUPITER;
+                        rogue.type = BodyType::GasGiant;
+                        Rng rr(rogue.id);
+                        rogue.surf.bandColors[0] = vec3(0.5f, 0.4f, 0.45f);
+                        rogue.surf.bandColors[1] = vec3(0.35f, 0.3f, 0.35f);
+                        rogue.surf.bandColors[2] = vec3(0.6f, 0.5f, 0.5f);
+                        rogue.surf.bandColors[3] = vec3(0.8f, 0.7f, 0.7f);
+                        rogue.surf.bandCount = 10;
+                        dvec3 tgt = mb.pos;
+                        dvec3 from = glm::normalize(dvec3(rr.normal(), rr.normal(), rr.normal()));
+                        double D = std::max(glm::length(mb.pos - sys.bodies[0].pos) * 3.0, 5.0 * AU);
+                        rogue.pos = sys.bodies[0].pos + from * D;
+                        double vEsc = std::sqrt(2.0 * sys.bodies[0].gm() / D);
+                        rogue.vel = glm::normalize(tgt - rogue.pos) * vEsc * 1.3;
+                        rogue.parent = -1;
+                        rogue.albedo = 0.3;
+                        rogue.axisFrame = dquat(1, 0, 0, 0);
+                        rogue.rotPeriod = 36000;
+                        sys.addBody(rogue);
+                    }
+                    ImGui::TextDisabled("Bodies evolve under mutual gravity; collisions merge.");
+                }
+            }
+        }
+        ImGui::Separator();
+        ImGui::Text("Distance: %s", formatDistance(dist).c_str());
+        if (ImGui::Button("Go to (G)")) startGoto();
+        ImGui::SameLine();
+        if (ImGui::Button("Center (C)")) lookAt(selectionPos() - cam_.pos);
+        ImGui::End();
+    }
+
+    // System browser
+    if (world_->system) {
+        ImGui::SetNextWindowPos(ImVec2(10, (float)height_ - 10), ImGuiCond_Once, ImVec2(0, 1));
+        ImGui::SetNextWindowSize(ImVec2(300, 260), ImGuiCond_Once);
+        ImGui::SetNextWindowBgAlpha(0.55f);
+        if (ImGui::Begin("System")) {
+            StarSystem& sys = *world_->system;
+            for (size_t i = 0; i < sys.bodies.size(); i++) {
+                const Body& b = sys.bodies[i];
+                if (!b.alive) continue;
+                ImGui::Indent(b.level * 12.0f);
+                bool selected = sel_.kind == Selection::BodyK && sel_.id == b.id;
+                char buf[160];
+                snprintf(buf, sizeof buf, "%s  (%s)##%zu", b.name.c_str(), b.type == BodyType::Star ? b.star.spectralClass().c_str() : bodyTypeName(b.type), i);
+                if (ImGui::Selectable(buf, selected)) {
+                    Selection s;
+                    s.kind = Selection::BodyK;
+                    s.id = b.id;
+                    s.body = (int)i;
+                    select(s);
+                }
+                if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0)) startGoto();
+                ImGui::Unindent(b.level * 12.0f);
+            }
+        }
+        ImGui::End();
+    }
+
+    // Time controls
+    ImGui::SetNextWindowPos(ImVec2((float)width_ * 0.5f, (float)height_ - 10), ImGuiCond_Always, ImVec2(0.5f, 1));
+    ImGui::SetNextWindowBgAlpha(0.5f);
+    ImGui::Begin("##time", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings);
+    if (ImGui::Button("<<")) world_->timeWarp = std::max(world_->timeWarp / 10.0, 1e-3);
+    ImGui::SameLine();
+    if (ImGui::Button(world_->paused ? " Play " : "Pause")) world_->paused = !world_->paused;
+    ImGui::SameLine();
+    if (ImGui::Button(">>")) world_->timeWarp = std::min(world_->timeWarp * 10.0, 1e10);
+    ImGui::SameLine();
+    if (ImGui::Button("1x")) world_->timeWarp = 1;
+    ImGui::SameLine();
+    if (ImGui::Button("Reverse")) world_->timeWarp = -world_->timeWarp;
+    ImGui::SameLine();
+    ImGui::Text("%s", formatWarp(world_->timeWarp).c_str());
+    ImGui::End();
+
+    if (showSettings_) {
+        ImGui::SetNextWindowSize(ImVec2(380, 0), ImGuiCond_Once);
+        ImGui::Begin("Settings", &showSettings_);
+        ImGui::InputText("Seed", seedBuf_, sizeof seedBuf_);
+        ImGui::SameLine();
+        if (ImGui::Button("Generate")) setSeed(seedBuf_);
+        ImGui::TextDisabled("Any text or number; the whole universe derives from it.");
+        ImGui::Separator();
+        ImGui::Checkbox("Auto exposure", &renderer_.autoExposure);
+        ImGui::SliderFloat("Exposure bias (EV)", &renderer_.evBias, -6, 6);
+        ImGui::SliderFloat("Star brightness", &starBrightness_, 0.0f, 3.0f);
+        ImGui::SliderFloat("Galaxy brightness", &galaxyRenderer_.gain, 0.0f, 5.0f);
+        ImGui::SliderFloat("Bloom", &renderer_.bloomStrength, 0.0f, 0.3f);
+        ImGui::Checkbox("Orbits (O)", &systemRenderer_->showOrbits);
+        float fov = (float)(cam_.fovY * 180.0 / PI);
+        if (ImGui::SliderFloat("Field of view", &fov, 5, 120)) cam_.fovY = fov * PI / 180.0;
+        ImGui::End();
+    }
+    if (showHelp_) {
+        ImGui::Begin("Controls", &showHelp_, ImGuiWindowFlags_AlwaysAutoResize);
+        ImGui::TextUnformatted(
+            "Mouse drag            look around\n"
+            "Left click            select object (double click: go to)\n"
+            "W A S D / R F         move forward/left/back/right, up/down\n"
+            "Q / E                 roll\n"
+            "Mouse wheel           speed multiplier (speed scales with distance)\n"
+            "Shift / Ctrl          faster / slower\n"
+            "G                     go to selection\n"
+            "C                     center view on selection\n"
+            "H                     return home\n"
+            "Space                 pause time\n"
+            ", / . / '/'           slower / faster / real time\n"
+            "Backspace             reverse time\n"
+            "Z / X                 zoom in / out\n"
+            "O                     toggle orbits\n"
+            "N                     Newtonian ship mode (gravity, thrust, landing)\n"
+            "K                     enter a circular orbit around the nearest body\n"
+            "Tab                   hide UI, F12 screenshot, F5 reload shaders");
+        ImGui::End();
+    }
+}
+
+void App::saveScreenshot(const std::string& path) {
+    std::vector<uint8_t> px((size_t)width_ * height_ * 4);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadBuffer(GL_BACK);
+    glReadPixels(0, 0, width_, height_, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+    std::vector<uint8_t> flipped(px.size());
+    for (int y = 0; y < height_; y++)
+        memcpy(&flipped[(size_t)y * width_ * 4], &px[(size_t)(height_ - 1 - y) * width_ * 4], (size_t)width_ * 4);
+    for (size_t i = 3; i < flipped.size(); i += 4) flipped[i] = 255;
+    if (stbi_write_png(path.c_str(), width_, height_, 4, flipped.data(), width_ * 4)) LOGI("saved %s", path.c_str());
+    else LOGE("failed to save %s", path.c_str());
+}
+
+void App::runScript() {
+    if (scriptWait_ > 0) {
+        scriptWait_--;
+        return;
+    }
+    while (!script_.empty() && scriptWait_ == 0) {
+        std::string line = script_.front();
+        script_.pop_front();
+        std::istringstream ss(line);
+        std::string cmd;
+        ss >> cmd;
+        if (cmd.empty() || cmd[0] == '#') continue;
+        LOGI("script: %s", line.c_str());
+        if (cmd == "wait") ss >> scriptWait_;
+        else if (cmd == "seed") {
+            std::string s;
+            ss >> s;
+            setSeed(s);
+        } else if (cmd == "home") gotoHome();
+        else if (cmd == "shot") {
+            ss >> pendingShot_;
+            break;
+        } else if (cmd == "quit") running_ = false;
+        else if (cmd == "ui") {
+            int u;
+            ss >> u;
+            showUi_ = u != 0;
+        } else if (cmd == "warp") ss >> world_->timeWarp;
+        else if (cmd == "pause") world_->paused = true;
+        else if (cmd == "advance") {
+            double t;
+            ss >> t;
+            world_->simTime += t;
+        } else if (cmd == "fov") {
+            double f;
+            ss >> f;
+            cam_.fovY = f * PI / 180.0;
+        } else if (cmd == "galaxyview") {
+            // galaxyview <distance in radii> <elevation deg>
+            double dist, elev;
+            ss >> dist >> elev;
+            const Galaxy& g = world_->universe.home();
+            dvec3 local(std::cos(elev * PI / 180.0), 0, std::sin(elev * PI / 180.0));
+            cam_.pos = g.fromLocalLy(local * dist * g.radius);
+            camFrameId_ = 0;
+            lookAt(g.pos - cam_.pos);
+        } else if (cmd == "galpos") {
+            // galpos x y z (galaxy-local light years in the home galaxy) then look at the centre
+            dvec3 p;
+            ss >> p.x >> p.y >> p.z;
+            const Galaxy& g = world_->universe.home();
+            cam_.pos = g.fromLocalLy(p);
+            camFrameId_ = 0;
+            lookAt(g.pos - cam_.pos);
+        } else if (cmd == "look") {
+            // look yaw pitch (degrees, relative)
+            double yaw, pitch;
+            ss >> yaw >> pitch;
+            cam_.orient = glm::normalize(cam_.orient * glm::angleAxis(yaw * PI / 180.0, dvec3(0, 1, 0)) *
+                                         glm::angleAxis(pitch * PI / 180.0, dvec3(1, 0, 0)));
+            if (camFrameId_ && world_->system) {
+                int bi = world_->system->findById(camFrameId_);
+                if (bi >= 0) {
+                    dquat q = camCorot_ ? world_->system->bodies[bi].orientation(world_->simTime) : dquat(1, 0, 0, 0);
+                    camLocalRot_ = glm::normalize(glm::inverse(q) * cam_.orient);
+                }
+            }
+        } else if (cmd == "body") {
+            // body <index> <distance in radii> <lat> <lon>: camera above a body looking at its centre
+            int i;
+            double dist, lat, lon;
+            ss >> i >> dist >> lat >> lon;
+            if (world_->system && i >= 0 && i < (int)world_->system->bodies.size()) {
+                StarSystem& sys = *world_->system;
+                const Body& b = sys.bodies[i];
+                dquat q = b.orientation(world_->simTime);
+                double la = lat * PI / 180.0, lo = lon * PI / 180.0;
+                dvec3 dirB(std::cos(la) * std::cos(lo), std::cos(la) * std::sin(lo), std::sin(la));
+                dvec3 dirW = q * dirB;
+                cam_.pos = sys.bodyPos(i) + dirW * (b.radius * dist);
+                lookAt(-dirW);
+                attachToBody(i);
+                Selection s;
+                s.kind = Selection::BodyK;
+                s.id = b.id;
+                s.body = i;
+                select(s);
+            }
+        } else if (cmd == "surface") {
+            // surface <index> <altitude m> <lat> <lon> <pitch deg>: stand above terrain looking at the horizon
+            int i;
+            double alt, lat, lon, pitch;
+            ss >> i >> alt >> lat >> lon >> pitch;
+            if (world_->system && i >= 0 && i < (int)world_->system->bodies.size()) {
+                StarSystem& sys = *world_->system;
+                const Body& b = sys.bodies[i];
+                dquat q = b.orientation(world_->simTime);
+                double la = lat * PI / 180.0, lo = lon * PI / 180.0;
+                dvec3 dirB(std::cos(la) * std::cos(lo), std::cos(la) * std::sin(lo), std::sin(la));
+                double h = systemRenderer_->surfaceHeight(*world_, i, dirB);
+                dvec3 dirW = q * dirB;
+                cam_.pos = sys.bodyPos(i) + dirW * (b.radius + std::max(h, 0.0) + alt);
+                dvec3 north = q * dvec3(0, 0, 1);
+                dvec3 east = glm::normalize(glm::cross(north, dirW));
+                dvec3 northT = glm::cross(dirW, east);
+                double p = pitch * PI / 180.0;
+                lookAt(northT * std::cos(p) + dirW * std::sin(p), &dirW);
+                attachToBody(i);
+            }
+        } else if (cmd == "landview" || cmd == "peakview") {
+            // landview|peakview <body> <altitude m> <pitch>: find land (or the highest ground) on the day side
+            int i;
+            double alt, pitch;
+            ss >> i >> alt >> pitch;
+            const PlanetMacro* m = world_->system ? systemRenderer_->planets()->macro(world_->system->bodies[i].id) : nullptr;
+            if (m) {
+                StarSystem& sys = *world_->system;
+                const Body& b = sys.bodies[i];
+                dvec3 sunDir;
+                sys.irradiance(b.pos, &sunDir);
+                dvec3 sb = glm::normalize(glm::inverse(b.orientation(world_->simTime)) * sunDir);
+                double slat = std::asin(sb.z) * 180.0 / PI, slon = std::atan2(sb.y, sb.x) * 180.0 / PI;
+                double bestScore = -1e9, bl = slat, bo = slon;
+                Rng r(frame_);
+                for (int k = 0; k < 3000; k++) {
+                    double la = std::clamp(slat + r.range(-45, 45), -80.0, 80.0), lo = slon + r.range(-60, 60);
+                    double lr = la * PI / 180.0, orr = lo * PI / 180.0;
+                    dvec3 d(std::cos(lr) * std::cos(orr), std::cos(lr) * std::sin(orr), std::sin(lr));
+                    vec4 a0, a1;
+                    m->sample(d, a0, a1);
+                    double score = cmd == "peakview" ? a0.x : (a0.x > 50 && a0.x < 800 ? 1000 - std::abs(la - slat) - std::abs(lo - slon) : -1e9);
+                    if (score > bestScore) { bestScore = score; bl = la; bo = lo; }
+                }
+                std::ostringstream o;
+                o << "surface " << i << " " << alt << " " << bl << " " << bo << " " << pitch;
+                script_.push_front(o.str());
+            }
+        } else if (cmd == "dayview") {
+            // dayview <body> <distance in radii>: look at the lit side of a body
+            int i;
+            double dist;
+            ss >> i >> dist;
+            if (world_->system && i >= 0 && i < (int)world_->system->bodies.size()) {
+                StarSystem& sys = *world_->system;
+                const Body& b = sys.bodies[i];
+                dvec3 sunDir;
+                sys.irradiance(b.pos, &sunDir);
+                dvec3 side = glm::normalize(glm::cross(sunDir, b.spinAxis));
+                dvec3 dirW = glm::normalize(sunDir * 0.5 + side * 0.8 + b.spinAxis * 0.25);
+                cam_.pos = sys.bodyPos(i) + dirW * (b.radius * dist);
+                lookAt(-dirW);
+                attachToBody(i);
+                Selection sl;
+                sl.kind = Selection::BodyK;
+                sl.id = b.id;
+                sl.body = i;
+                select(sl);
+            }
+        } else if (cmd == "daysurface") {
+            // daysurface <body> <altitude m> <dlat> <dlon> <pitch>: like surface, relative to the subsolar point
+            int i;
+            double alt, dlat, dlon, pitch;
+            ss >> i >> alt >> dlat >> dlon >> pitch;
+            if (world_->system && i >= 0 && i < (int)world_->system->bodies.size()) {
+                StarSystem& sys = *world_->system;
+                const Body& b = sys.bodies[i];
+                dvec3 sunDir;
+                sys.irradiance(b.pos, &sunDir);
+                dvec3 sb = glm::inverse(b.orientation(world_->simTime)) * sunDir;
+                double lat = std::asin(std::clamp(sb.z, -1.0, 1.0)) * 180.0 / PI + dlat;
+                double lon = std::atan2(sb.y, sb.x) * 180.0 / PI + dlon;
+                std::ostringstream o;
+                o << "surface " << i << " " << alt << " " << std::clamp(lat, -89.0, 89.0) << " " << lon << " " << pitch;
+                script_.push_front(o.str());
+            }
+        } else if (cmd == "riverview") {
+            // riverview <body> <rank> <altitude m> <pitch>: hover over a large river looking downstream
+            int i, rank;
+            double alt, pitch;
+            ss >> i >> rank >> alt >> pitch;
+            const PlanetMacro* m = world_->system ? systemRenderer_->planets()->macro(world_->system->bodies[i].id) : nullptr;
+            if (m && !m->rivers.empty()) {
+                std::vector<int> order(m->rivers.size());
+                for (size_t k = 0; k < order.size(); k++) order[k] = (int)k;
+                std::sort(order.begin(), order.end(), [&](int a, int b) { return m->rivers[a].w0 > m->rivers[b].w0; });
+                const RiverSeg& r = m->rivers[order[std::min(rank, (int)order.size() - 1)]];
+                StarSystem& sys = *world_->system;
+                const Body& b = sys.bodies[i];
+                dquat q = b.orientation(world_->simTime);
+                double h = systemRenderer_->surfaceHeight(*world_, i, r.p0);
+                dvec3 dirW = q * r.p0;
+                cam_.pos = sys.bodyPos(i) + dirW * (b.radius + std::max(h, 0.0) + alt);
+                dvec3 along = q * glm::normalize(r.p1 - r.p0);
+                double p = pitch * PI / 180.0;
+                lookAt(along * std::cos(p) + dirW * std::sin(p), &dirW);
+                attachToBody(i);
+                LOGI("river width %.0f m level %.1f m, terrain %.1f m", r.w0, r.l0, h);
+            }
+        } else if (cmd == "lodcheck") {
+            // lodcheck <body> <lat> <lon>: detail height at several chunk texel sizes
+            int i;
+            double lat, lon;
+            ss >> i >> lat >> lon;
+            const PlanetMacro* m = world_->system ? systemRenderer_->planets()->macro(world_->system->bodies[i].id) : nullptr;
+            if (m) {
+                for (int k = 0; k < 6; k++) {
+                    double la = (lat + k * 0.01) * PI / 180.0, lo = lon * PI / 180.0;
+                    dvec3 d(std::cos(la) * std::cos(lo), std::cos(la) * std::sin(lo), std::sin(la));
+                    vec4 a, b;
+                    m->sample(d, a, b);
+                    sh::OctaveSet o;
+                    sh::computeOctaves(d, o);
+                    std::string line;
+                    for (float texel : {0.0f, 5.0f, 22.0f, 43.0f, 87.0f, 174.0f, 700.0f}) {
+                        int kEnd = texel > 0 ? std::min(planetMaxOctave(m->shape.radius) + 1, (int)std::floor(std::log2(m->shape.radius / (2.0 * texel))) + 1)
+                                             : planetMaxOctave(m->shape.radius) + 1;
+                        float hd = sh::detailHeight(o, m->shape, b.z, std::clamp(b.z * 1.2f - 0.1f, 0.0f, 1.0f), kEnd, texel);
+                        char buf[64];
+                        snprintf(buf, sizeof buf, "t%.0f:%.1f ", texel, hd);
+                        line += buf;
+                    }
+                    LOGI("lodcheck macro %.0f rough %.2f: %s", a.x, b.z, line.c_str());
+                }
+            }
+        } else if (cmd == "validate") {
+            int i;
+            ss >> i;
+            if (world_->system) systemRenderer_->planets()->validate(world_->system->bodies[i]);
+        } else if (cmd == "profile") {
+            // profile <body> <lat> <lon> <length km>: log terrain heights along a line
+            int i;
+            double lat, lon, len;
+            ss >> i >> lat >> lon >> len;
+            const PlanetMacro* m = world_->system ? systemRenderer_->planets()->macro(world_->system->bodies[i].id) : nullptr;
+            if (m) {
+                double R = world_->system->bodies[i].radius;
+                std::string line;
+                for (int k = 0; k <= 40; k++) {
+                    double la = lat * PI / 180.0, lo = lon * PI / 180.0 + (len * 1000.0 / R) * k / 40.0 / std::cos(la);
+                    dvec3 d(std::cos(la) * std::cos(lo), std::cos(la) * std::sin(lo), std::sin(la));
+                    vec4 a, b;
+                    m->sample(d, a, b);
+                    char buf[64];
+                    snprintf(buf, sizeof buf, "%.0f(%.0f,r%.2f) ", m->height(d), a.x, b.z);
+                    line += buf;
+                }
+                LOGI("profile: %s", line.c_str());
+            }
+        } else if (cmd == "select") {
+            int i;
+            ss >> i;
+            if (world_->system && i >= 0 && i < (int)world_->system->bodies.size()) {
+                Selection s;
+                s.kind = Selection::BodyK;
+                s.id = world_->system->bodies[i].id;
+                s.body = i;
+                select(s);
+            }
+        } else if (cmd == "goto") startGoto();
+        else if (cmd == "ship") toggleShip();
+        else if (cmd == "circularize") circularize();
+        else if (cmd == "nearstar") {
+            // nearstar <k>: select the k-th nearest reasonably bright star (not the current system)
+            int k;
+            ss >> k;
+            if (world_->host) {
+                dvec3 camLy = world_->host->toLocalLy(cam_.pos);
+                std::vector<std::pair<double, const StarDesc*>> list;
+                for (auto& sec : world_->stars.sectors())
+                    for (auto& st : sec->stars) {
+                        if (st.lum < 0.2f) continue;
+                        if (world_->system && world_->system->star.id == st.id) continue;
+                        list.push_back({glm::length(st.posLy - camLy), &st});
+                    }
+                std::sort(list.begin(), list.end(), [](auto& a, auto& b) { return a.first < b.first; });
+                if (k < (int)list.size()) {
+                    Selection sl;
+                    sl.kind = Selection::StarK;
+                    sl.id = list[k].second->id;
+                    sl.star = *list[k].second;
+                    select(sl);
+                    LOGI("selected star %s (%s) at %.2f ly", sl.star.name().c_str(), sl.star.spectralClass().c_str(), list[k].first);
+                }
+            }
+        } else if (cmd == "wait_travel") {
+            if (travel_.active) {
+                script_.push_front("wait_travel");
+                scriptWait_ = 5;
+            }
+        }
+        else if (cmd == "debug") {
+            int d;
+            ss >> d;
+            if (systemRenderer_->planets()) systemRenderer_->planets()->debugMode = d;
+        }
+        else if (cmd == "settings") {
+            int u;
+            ss >> u;
+            showSettings_ = u != 0;
+        } else if (cmd == "orbits") {
+            int u;
+            ss >> u;
+            systemRenderer_->showOrbits = u != 0;
+        } else if (cmd == "info") {
+            if (world_->system) {
+                StarSystem& sys = *world_->system;
+                for (size_t i = 0; i < sys.bodies.size(); i++) {
+                    const Body& b = sys.bodies[i];
+                    double oa = 0, oe = -1;
+                    dvec3 pp, nn;
+                    if (i > 0 && b.alive && !sys.osculating((int)i, oa, oe, pp, nn)) oe = 9;
+                    LOGI("  [%zu] %-22s %-18s r=%.0f km m=%.3g ME a0=%.3g AU now a=%.4g AU e=%.3f%s", i, b.name.c_str(), bodyTypeName(b.type),
+                         b.radius / 1e3, b.mass / M_EARTH, b.sma / AU, oa / AU, oe, b.alive ? "" : " (merged)");
+                }
+            }
+        } else LOGW("unknown script command: %s", cmd.c_str());
+    }
+}
+
+int App::run() {
+    if (!initWindow()) return 1;
+    if (!renderer_.init()) LOGE("renderer init had shader errors");
+    if (!galaxyRenderer_.init(renderer_)) LOGE("galaxy renderer init had shader errors");
+    if (!starRenderer_.init()) LOGE("star renderer init had shader errors");
+    systemRenderer_ = std::make_unique<SystemRenderer>();
+    if (!systemRenderer_->init(renderer_)) LOGE("system renderer init had shader errors");
+
+    if (!opt_.script.empty()) {
+        std::ifstream f(opt_.script);
+        std::string line;
+        while (std::getline(f, line)) script_.push_back(line);
+    }
+    setSeed(opt_.seed);
+
+    uint64_t last = SDL_GetTicksNS();
+    double fpsAcc = 0;
+    int fpsFrames = 0;
+    while (running_) {
+        SDL_Event e;
+        while (SDL_PollEvent(&e)) handleEvent(e);
+        uint64_t now = SDL_GetTicksNS();
+        double dt = std::min((now - last) * 1e-9, 0.1);
+        last = now;
+        wallTime_ += dt;
+        fpsAcc += dt;
+        fpsFrames++;
+        if (fpsAcc > 0.5) {
+            fps_ = fpsFrames / fpsAcc;
+            frameMs_ = fpsAcc / fpsFrames * 1000.0;
+            fpsAcc = 0;
+            fpsFrames = 0;
+        }
+        runScript();
+
+        SDL_GetWindowSizeInPixels(window_, &width_, &height_);
+        if (width_ <= 0 || height_ <= 0) {
+            SDL_Delay(16);
+            continue;
+        }
+        world_->update(cam_.pos, dt);
+        // A selected star whose system is now active becomes the star body.
+        if (sel_.kind == Selection::StarK && world_->system && world_->system->star.id == sel_.id && !travel_.active) {
+            Selection s;
+            s.kind = Selection::BodyK;
+            s.id = world_->system->bodies[0].id;
+            s.body = 0;
+            sel_ = s;
+        }
+        updateCamera(dt);
+
+        ImGui_ImplOpenGL3_NewFrame();
+        ImGui_ImplSDL3_NewFrame();
+        ImGui::NewFrame();
+
+        FrameView v = makeView();
+        renderer_.starGain = starBrightness_;
+        {
+            // Incident metering only inside a system's sunlit neighbourhood.
+            double E = world_->system ? world_->system->irradiance(cam_.pos - world_->system->origin) : 0.0;
+            renderer_.incidentIrradiance = E > 0.05 ? E * W_TO_SCENE : 0.0;
+        }
+        renderer_.beginScene(v);
+        galaxyRenderer_.render(renderer_, v, world_->universe, world_->host ? &*world_->host : nullptr);
+        // Stars fade when the eye adapts to bright surroundings, but some stay visible.
+        float adapt = (float)std::clamp(std::pow(renderer_.exposure() / 1e-3, 0.25), 0.03, 1.0);
+        starRenderer_.render(renderer_, v, world_->stars, starBrightness_ * adapt, world_->system ? 0.02 : 0.0);
+        systemRenderer_->render(renderer_, v, *world_, sel_.kind == Selection::BodyK && world_->system ? world_->system->findById(sel_.id) : -1);
+        systemRenderer_->renderPost(renderer_, v, *world_);
+        renderer_.endScene();
+
+        drawUi();
+        ImGui::Render();
+        ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+        if (!pendingShot_.empty()) {
+            saveScreenshot(pendingShot_);
+            pendingShot_.clear();
+        }
+        SDL_GL_SwapWindow(window_);
+        glCheck("frame");
+        frame_++;
+    }
+    return 0;
+}

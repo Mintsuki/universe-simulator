@@ -1,0 +1,51 @@
+// Draws the active star system: bodies as points when tiny, as spheres or
+// LOD terrain when resolved, plus orbits, rings and atmospheres.
+#pragma once
+
+#include "render/renderer.h"
+#include "world/world.h"
+#include <memory>
+
+class PlanetRenderer;
+
+struct BodyScreenInfo {
+    int index;
+    vec2 ndc;
+    float pixelRadius;
+    double distance;
+    bool visible;
+};
+
+class SystemRenderer {
+public:
+    SystemRenderer();
+    ~SystemRenderer();
+    bool init(Renderer& r);
+    void reload();
+    // Opaque bodies, points, orbit lines. Call after the background.
+    void render(Renderer& r, const FrameView& v, World& w, int selectedBody);
+    // Atmospheres and other screen-space passes that need the depth buffer.
+    void renderPost(Renderer& r, const FrameView& v, World& w);
+
+    bool showOrbits = true;
+    float orbitAlpha = 0.5f;
+    const std::vector<BodyScreenInfo>& screenInfo() const { return screen_; }
+    PlanetRenderer* planets() { return planets_.get(); }
+    // Surface height (m above datum) under a planet-frame direction; 0 if unknown.
+    double surfaceHeight(World& w, int body, const dvec3& dirBody);
+
+private:
+    Shader point_, orbit_, star_, giant_, rocky_, glare_, ring_;
+    GLuint ringVao_ = 0, ringVbo_ = 0;
+    int ringVerts_ = 0;
+    GLuint pointVao_ = 0, pointVbo_ = 0;
+    GLuint orbitVao_ = 0, orbitVbo_ = 0;
+    GLuint sphereVao_ = 0, sphereVbo_ = 0, sphereIbo_ = 0;
+    int sphereIndexCount_ = 0;
+    std::vector<BodyScreenInfo> screen_;
+    std::unique_ptr<PlanetRenderer> planets_;
+    void buildSphere();
+};
+
+// Unit conversion: irradiance in W/m^2 to scene radiance units (L_sun / ly^2).
+constexpr double W_TO_SCENE = units::LY * units::LY / units::L_SUN;

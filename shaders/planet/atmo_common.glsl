@@ -1,0 +1,42 @@
+// Atmosphere parameters and the precomputed transmittance lookup.
+#ifndef ATMO_COMMON_GLSL
+#define ATMO_COMMON_GLSL
+
+uniform sampler2D uTransLUT;
+uniform float uAtmR;        // ground (datum) radius, m
+uniform float uAtmTop;      // top of atmosphere radius, m
+uniform vec3 uBetaR;        // Rayleigh scattering at datum (1/m)
+uniform vec3 uBetaM;        // Mie scattering at datum
+uniform vec3 uBetaMA;       // Mie absorption at datum
+uniform vec3 uBetaO;        // ozone-like absorption (peaked layer)
+uniform float uHR;
+uniform float uHM;
+uniform float uMieG;
+uniform int uHasAtm;
+
+vec3 transmittanceToTop(float r, float mu) {
+    float h = clamp((r - uAtmR) / (uAtmTop - uAtmR), 0.0, 1.0);
+    vec2 uv = vec2(clamp(mu * 0.5 + 0.5, 0.0, 1.0), sqrt(h));
+    return texture(uTransLUT, uv).rgb;
+}
+
+float ozoneProfile(float h) { return max(0.0, 1.0 - abs(h - 25000.0) / 15000.0); }
+
+float phaseRayleigh(float c) { return 3.0 / (16.0 * PI) * (1.0 + c * c); }
+float phaseMie(float c, float g) {
+    float g2 = g * g;
+    return 3.0 / (8.0 * PI) * ((1.0 - g2) * (1.0 + c * c)) / ((2.0 + g2) * pow(max(1.0 + g2 - 2.0 * g * c, 1e-4), 1.5));
+}
+
+// Approximate sky irradiance on a horizontal surface (normalised to sun irradiance 1).
+vec3 skyAmbient(float r, float muSun) {
+    if (uHasAtm == 0) return vec3(0.0);
+    vec3 tint = uBetaR / max(max(uBetaR.r, max(uBetaR.g, uBetaR.b)), 1e-12);
+    vec3 mieTint = uBetaM / max(max(uBetaM.r, max(uBetaM.g, uBetaM.b)), 1e-12);
+    float thick = clamp((uBetaR.b * uHR + uBetaM.g * uHM) * 4.0, 0.0, 1.0);
+    vec3 t = transmittanceToTop(r, max(muSun, 0.02));
+    float day = smoothstep(-0.12, 0.25, muSun);
+    return mix(tint, mieTint, clamp(uBetaM.g * uHM * 8.0, 0.0, 0.8)) * t * day * 0.12 * thick + vec3(0.002) * day;
+}
+
+#endif

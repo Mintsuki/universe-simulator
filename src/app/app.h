@@ -1,0 +1,127 @@
+#pragma once
+
+#include "core/math.h"
+#include "render/renderer.h"
+#include "render/galaxy_renderer.h"
+#include "render/starfield_renderer.h"
+#include "universe/universe.h"
+#include "universe/stars.h"
+#include <SDL3/SDL.h>
+#include <memory>
+#include <string>
+#include <vector>
+#include <deque>
+
+class World;
+class SystemRenderer;
+
+struct AppOptions {
+    std::string seed = "1";
+    int width = 1600, height = 900;
+    std::string script;
+    bool fullscreen = false;
+};
+
+struct Selection {
+    enum Kind { None, GalaxyK, StarK, BodyK } kind = None;
+    uint64_t id = 0;   // galaxy id / star id / body id
+    int body = -1;     // body index in the active system
+    Galaxy galaxy;
+    StarDesc star;
+};
+
+class App {
+public:
+    explicit App(const AppOptions& o);
+    ~App();
+    int run();
+
+    // Navigation helpers (also used by scripts).
+    void setSeed(const std::string& s);
+    void gotoHome();
+    void select(const Selection& s);
+    void startGoto();
+    void lookAt(const dvec3& worldDir, const dvec3* up = nullptr);
+    void attachToBody(int index);
+
+private:
+    AppOptions opt_;
+    SDL_Window* window_ = nullptr;
+    SDL_GLContext gl_ = nullptr;
+    bool running_ = true;
+    int width_ = 0, height_ = 0;
+
+    Renderer renderer_;
+    GalaxyRenderer galaxyRenderer_;
+    StarfieldRenderer starRenderer_;
+    std::unique_ptr<SystemRenderer> systemRenderer_;
+    std::unique_ptr<World> world_;
+
+    // Camera
+    struct Camera {
+        BigPos pos;
+        dquat orient{1, 0, 0, 0};
+        double fovY = 60.0 * units::PI / 180.0;
+        dvec3 vel{0};
+    } cam_;
+    double speedMul_ = 1.0;
+    double currentSpeed_ = 0.0;
+    double nearestStarLy_ = -1.0;
+    float starBrightness_ = 1.0f;
+    // Reference frame the camera moves with (a body of the active system).
+    uint64_t camFrameId_ = 0;
+    bool camCorot_ = false;
+    dvec3 camLocalPos_{0};
+    dquat camLocalRot_{1, 0, 0, 0};
+    double scaleDist_ = 1.0;  // metres, drives automatic speed
+    // Newtonian ship mode: the camera is a spacecraft in the N-body field.
+    bool shipMode_ = false;
+    bool landed_ = false;
+    double thrustG_ = 1.0;     // thrust in g
+    int landedBody_ = -1;
+    dvec3 landedLocal_{0};     // landed position in the body frame
+    void updateShip(double dt);
+    void toggleShip();
+    void circularize();
+    bool mouseLook_ = false;
+    float mouseDownX_ = 0, mouseDownY_ = 0;
+    bool mouseDragged_ = false;
+
+    // Travel animation
+    struct Travel {
+        bool active = false;
+        double t = 0, duration = 1;
+        dvec3 startOffset{0}; // camera relative to target at start
+        double endDist = 1;
+        dquat startRot, endRot;
+    } travel_;
+
+    Selection sel_;
+    bool showUi_ = true;
+    bool showSettings_ = false;
+    bool showHelp_ = false;
+    char seedBuf_[128] = {0};
+    double fps_ = 0, frameMs_ = 0;
+    double wallTime_ = 0;
+    uint32_t frame_ = 0;
+
+    // Script
+    std::deque<std::string> script_;
+    int scriptWait_ = 0;
+    std::string pendingShot_;
+
+    bool initWindow();
+    void handleEvent(const SDL_Event& e);
+    void updateCamera(double dt);
+    void updateTravel(double dt);
+    void computeScaleDistance();
+    void pick(float x, float y);
+    void drawUi();
+    void drawLabels(const FrameView& v);
+    void runScript();
+    void saveScreenshot(const std::string& path);
+    BigPos selectionPos() const;
+    BigPos selectionPosFor(int bodyIndex) const;
+    double selectionRadius() const;
+    FrameView makeView();
+};
