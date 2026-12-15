@@ -86,6 +86,7 @@ private:
     bool mouseLook_ = false;
     float mouseDownX_ = 0, mouseDownY_ = 0;
     bool mouseDragged_ = false;
+    double pendingYaw_ = 0, pendingPitch_ = 0;  // mouse look, applied in updateCamera
 
     // Travel animation
     struct Travel {
@@ -113,6 +114,8 @@ private:
     bool initWindow();
     void handleEvent(const SDL_Event& e);
     void updateCamera(double dt);
+    void applyMouseLook();
+    void updateCamFrame();
     void updateTravel(double dt);
     void computeScaleDistance();
     void pick(float x, float y);

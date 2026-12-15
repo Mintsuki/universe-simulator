@@ -139,6 +139,16 @@ void App::lookAt(const dvec3& worldDir, const dvec3* upVec) {
     dvec3 right = glm::normalize(glm::cross(upHint, back));
     dvec3 up = glm::cross(back, right);
     cam_.orient = glm::normalize(glm::quat_cast(dmat3(right, up, back)));
+    // Keep the orientation relative to the attached body in step, or the next
+    // frame's re-attachment would undo it.
+    if (world_->system && camFrameId_) {
+        int bi = world_->system->findById(camFrameId_);
+        if (bi >= 0) {
+            const Body& b = world_->system->bodies[bi];
+            dquat q = camCorot_ ? b.orientation(world_->simTime) : dquat(1, 0, 0, 0);
+            camLocalRot_ = glm::normalize(glm::inverse(q) * cam_.orient);
+        }
+    }
 }
 
 void App::select(const Selection& s) { sel_ = s; }
@@ -256,9 +266,20 @@ void App::computeScaleDistance() {
     scaleDist_ = std::min(best, 5e6 * LY);
 }
 
+void App::applyMouseLook() {
+    if (pendingYaw_ == 0 && pendingPitch_ == 0) return;
+    if (!travel_.active)
+        cam_.orient = glm::normalize(cam_.orient * glm::angleAxis(pendingYaw_, dvec3(0, 1, 0)) *
+                                     glm::angleAxis(pendingPitch_, dvec3(1, 0, 0)));
+    pendingYaw_ = pendingPitch_ = 0;
+}
+
 void App::updateCamera(double dt) {
     if (shipMode_ && world_->system) {
+        applyMouseLook();
         updateShip(dt);
+        // Keep the frame current so leaving ship mode does not snap back.
+        updateCamFrame();
         return;
     }
     StarSystem* sys = world_->system.get();
@@ -272,6 +293,7 @@ void App::updateCamera(double dt) {
             cam_.orient = glm::normalize(q * camLocalRot_);
         } else camFrameId_ = 0;
     }
+    applyMouseLook();
 
     updateTravel(dt);
     computeScaleDistance();
@@ -325,6 +347,11 @@ void App::updateCamera(double dt) {
         }
     }
 
+    updateCamFrame();
+}
+
+void App::updateCamFrame() {
+    StarSystem* sys = world_->system.get();
     // Choose the reference frame: the dominant body, co-rotating when close.
     camFrameId_ = 0;
     if (sys) {
@@ -366,9 +393,11 @@ void App::handleEvent(const SDL_Event& e) {
         if (mouseLook_ && (e.motion.state & (SDL_BUTTON_LMASK | SDL_BUTTON_RMASK))) {
             if (std::abs(e.motion.x - mouseDownX_) + std::abs(e.motion.y - mouseDownY_) > 3) mouseDragged_ = true;
             if (mouseDragged_ && !travel_.active) {
-                double s = cam_.fovY / height_ * 1.0;
-                cam_.orient = glm::normalize(cam_.orient * glm::angleAxis(-e.motion.xrel * s, dvec3(0, 1, 0)) *
-                                             glm::angleAxis(-e.motion.yrel * s, dvec3(1, 0, 0)));
+                // Accumulated here and applied after the camera is re-attached to its
+                // reference frame, which would otherwise overwrite the rotation.
+                double s = cam_.fovY / std::max(height_, 1);
+                pendingYaw_ -= e.motion.xrel * s;
+                pendingPitch_ -= e.motion.yrel * s;
             }
         }
         break;
@@ -1018,15 +1047,9 @@ void App::runScript() {
             // look yaw pitch (degrees, relative)
             double yaw, pitch;
             ss >> yaw >> pitch;
-            cam_.orient = glm::normalize(cam_.orient * glm::angleAxis(yaw * PI / 180.0, dvec3(0, 1, 0)) *
-                                         glm::angleAxis(pitch * PI / 180.0, dvec3(1, 0, 0)));
-            if (camFrameId_ && world_->system) {
-                int bi = world_->system->findById(camFrameId_);
-                if (bi >= 0) {
-                    dquat q = camCorot_ ? world_->system->bodies[bi].orientation(world_->simTime) : dquat(1, 0, 0, 0);
-                    camLocalRot_ = glm::normalize(glm::inverse(q) * cam_.orient);
-                }
-            }
+            // Same path as mouse dragging.
+            pendingYaw_ += yaw * PI / 180.0;
+            pendingPitch_ += pitch * PI / 180.0;
         } else if (cmd == "body") {
             // body <index> <distance in radii> <lat> <lon>: camera above a body looking at its centre
             int i;
