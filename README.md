@@ -151,6 +151,7 @@ select I                  nearstar K                goto / wait_travel
 ship                      circularize               info
 debug N                   ui 0|1                    quit
 lod PIXELS                bodyframe I X Y Z QW QX QY QZ
+fly X Y Z FRAMES          (hold movement keys: x right, y up, z back)
 ```
 
 `shot` writes PNG, or uncompressed PPM when the name ends in `.ppm` (handy for

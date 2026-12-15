@@ -324,6 +324,11 @@ void App::updateCamera(double dt) {
         if (keys[SDL_SCANCODE_Q]) roll += 1;
         if (keys[SDL_SCANCODE_E]) roll -= 1;
     }
+    if (scriptMoveFrames_ > 0 && !travel_.active) {
+        // Scripted movement keys (script command "fly"), for testing without input injection.
+        move += scriptMove_;
+        scriptMoveFrames_--;
+    }
     double boost = 1.0;
     if (keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT]) boost = 10.0;
     if (keys[SDL_SCANCODE_LCTRL] || keys[SDL_SCANCODE_RCTRL]) boost = 0.1;
@@ -1335,7 +1340,10 @@ void App::runScript() {
             ss >> d;
             if (systemRenderer_->planets()) systemRenderer_->planets()->debugMode = d;
         }
-        else if (cmd == "lod") {
+        else if (cmd == "fly") {
+            // fly <x> <y> <z> <frames>: hold movement keys (x right, y up, z back) for a number of frames
+            ss >> scriptMove_.x >> scriptMove_.y >> scriptMove_.z >> scriptMoveFrames_;
+        } else if (cmd == "lod") {
             // lod <pixels>: terrain chunk split threshold
             float px;
             ss >> px;
