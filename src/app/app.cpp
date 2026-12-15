@@ -1343,6 +1343,22 @@ void App::runScript() {
                 o << "surface " << i << " " << alt << " " << bl << " " << bo << " " << pitch;
                 script_.push_front(o.str());
             }
+        } else if (cmd == "nightview") {
+            // nightview <body> <distance in radii>: look at the dark side of a body
+            int i;
+            double dist;
+            ss >> i >> dist;
+            if (world_->system && i >= 0 && i < (int)world_->system->bodies.size()) {
+                StarSystem& sys = *world_->system;
+                const Body& b = sys.bodies[i];
+                dvec3 sunDir;
+                sys.irradiance(b.pos, &sunDir);
+                dvec3 side = glm::normalize(glm::cross(sunDir, b.spinAxis));
+                dvec3 dirW = glm::normalize(-sunDir * 0.6 + side * 0.6 + b.spinAxis * 0.45);
+                cam_.pos = sys.bodyPos(i) + dirW * (b.radius * dist);
+                lookAt(-dirW);
+                attachToBody(i);
+            }
         } else if (cmd == "dayview") {
             // dayview <body> <distance in radii>: look at the lit side of a body
             int i;

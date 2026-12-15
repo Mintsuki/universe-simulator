@@ -1,4 +1,5 @@
 #include "render/system_renderer.h"
+#include "core/rng.h"
 #include "render/planet_renderer.h"
 #include "system/system.h"
 #include "core/log.h"
@@ -216,7 +217,36 @@ void SystemRenderer::render(Renderer& r, const FrameView& v, World& w, int selec
             giant_.set("uTurb", b.surf.turbulence);
             giant_.set("uSeed", (float)(b.surf.seed % 1000) * 0.0137f);
             giant_.set("uTime", (float)std::fmod(simT, 3.0e7));
-            giant_.set("uStorms", b.surf.storms);
+            {
+                // Band weather: a two-phase flow map (bounded shear, re-forming each
+                // epoch), with the phases computed here in double precision.
+                const double P = 5.0e5;
+                double x = simT / P;
+                giant_.set("uPhase0", (float)((x - std::floor(x)) * P));
+                giant_.set("uPhase1", (float)((x + 0.5 - std::floor(x + 0.5)) * P));
+                giant_.set("uEpoch0", (float)std::fmod(std::floor(x), 97.0));
+                giant_.set("uEpoch1", (float)std::fmod(std::floor(x + 0.5) + 0.5, 97.0));
+                giant_.set("uPhaseW", (float)(1.0 - std::abs((x - std::floor(x)) * 2.0 - 1.0)));
+                // Storms drift with their jet and spin (computed in double, wrapped).
+                vec4 storms[4];
+                float spin[4];
+                int ns = std::min(b.surf.storms, 4);
+                for (int k = 0; k < ns; k++) {
+                    Rng sr(hashCombine(b.surf.seed, 0x570ull, (uint64_t)k));
+                    double sl = sr.range(-0.6, 0.6), lon0 = sr.range(0.0, 2.0 * PI);
+                    double jet = std::sin(sl * b.surf.bandCount * 0.5) * 0.6 + 0.4 * std::sin(sl * 3.1);
+                    double lon = lon0 + std::fmod(simT * 4e-6 * jet, 2.0 * PI);
+                    storms[k] = vec4((float)(std::cos(sl) * std::cos(lon)), (float)(std::cos(sl) * std::sin(lon)), (float)std::sin(sl),
+                                     (float)(0.06 + 0.035 * k + 0.03 * sr.uniform()));
+                    spin[k] = (float)std::fmod(simT * 1.2e-5 * (sl > 0 ? -1.0 : 1.0), 2.0 * PI); // anticyclones
+                }
+                giant_.set("uStorms", ns);
+                if (ns) {
+                    glUniform4fv(giant_.loc("uStormPos"), ns, &storms[0].x);
+                    glUniform1fv(giant_.loc("uStormSpin"), ns, spin);
+                }
+                giant_.set("uWallTime", (float)std::fmod(v.time, 3600.0));
+            }
             giant_.set("uNoise3D", 5);
             giant_.set("uHasRings", b.rings ? 1 : 0);
             giant_.set("uRingRadii", vec2((float)b.ringInner, (float)b.ringOuter));

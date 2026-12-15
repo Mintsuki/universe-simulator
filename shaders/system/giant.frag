@@ -16,7 +16,13 @@ uniform float uBandCount;
 uniform float uTurb;
 uniform float uSeed;
 uniform float uTime;         // simulation time (s), wrapped
+uniform float uPhase0, uPhase1;  // flow-map phases (s) of the two blended band patterns
+uniform float uEpoch0, uEpoch1;  // their epochs (fresh eddies each epoch)
+uniform float uPhaseW;           // weight of the first
 uniform int uStorms;
+uniform vec4 uStormPos[4];       // current centre (body frame) and radius
+uniform float uStormSpin[4];     // rotation angle of each vortex
+uniform float uWallTime;         // seconds, for lightning
 uniform sampler3D uNoise3D;
 // Ring shadow
 uniform int uHasRings;
@@ -37,14 +43,16 @@ vec3 bandColor(float x) {
     return mix(a, b, f);
 }
 
-vec3 giantAlbedo(vec3 d) {
+float jetAt(float lat) { return sin(lat * uBandCount * 0.5) * 0.6 + 0.4 * sin(lat * 3.1); }
+
+// The banded pattern after phaseT seconds of zonal shear from a fresh state.
+vec3 bandAlbedo(vec3 d, float phaseT, float epoch) {
     float lat = asin(clamp(d.z, -1.0, 1.0));
     // Alternating zonal jets: rotate longitude by a latitude-dependent angle.
-    float jet = sin(lat * uBandCount * 0.5) * 0.6 + 0.4 * sin(lat * 3.1);
-    float ang = uTime * 2e-5 * jet;
+    float ang = phaseT * 4e-6 * jetAt(lat);
     float c = cos(ang), s = sin(ang);
     vec3 q = vec3(c * d.x - s * d.y, s * d.x + c * d.y, d.z);
-    vec3 p = q * 3.0 + uSeed;
+    vec3 p = q * 3.0 + uSeed + vec3(epoch * 1.71, 0.0, 0.0);
     vec2 w = vec2(tfbm(p * vec3(1.0, 1.0, 3.0)), tfbm(p * vec3(1.0, 1.0, 3.0) + 7.3));
     float latw = lat + uTurb * 0.03 * w.x + uTurb * 0.012 * tfbm(p * 6.0);
     float b = sin(latw) * uBandCount * 0.25 + 0.25 * tfbm(vec3(latw * 8.0, uSeed, 1.0));
@@ -54,21 +62,28 @@ vec3 giantAlbedo(vec3 d) {
     col *= mix(0.72, 1.12, smoothstep(0.25, 0.75, zone + 0.25 * tfbm(p * vec3(2.0, 2.0, 8.0))));
     // Fine eddies
     col *= 0.85 + 0.35 * tfbm(p * vec3(4.0, 4.0, 10.0) + w.y);
-    // Storms: a few large ovals and many small white ones.
+    float smallStorms = smoothstep(0.82, 0.9, texture(uNoise3D, q * 6.0 * 0.0625 + uSeed + epoch * 0.37).g);
+    return mix(col, vec3(0.95), smallStorms * 0.5);
+}
+
+vec3 giantAlbedo(vec3 d) {
+    vec3 col = mix(bandAlbedo(d, uPhase1, uEpoch1), bandAlbedo(d, uPhase0, uEpoch0), uPhaseW);
+    // Large vortices: oval storms drifting with their jet and turning slowly,
+    // with spiral structure inside.
     for (int i = 0; i < uStorms; i++) {
-        float sl = (fract(sin(uSeed * 12.9 + float(i) * 7.1) * 4375.5) - 0.5) * 1.2;
-        float slon = fract(sin(uSeed * 3.3 + float(i) * 1.7) * 9375.5) * 6.2831;
-        vec3 sc = vec3(cos(sl) * cos(slon), cos(sl) * sin(slon), sin(sl));
-        float jetS = sin(sl * uBandCount * 0.5) * 0.6 + 0.4 * sin(sl * 3.1);
-        float a2 = uTime * 2e-5 * jetS;
-        sc = vec3(cos(a2) * sc.x - sin(a2) * sc.y, sin(a2) * sc.x + cos(a2) * sc.y, sc.z);
+        vec3 sc = uStormPos[i].xyz;
+        float R = uStormPos[i].w;
+        vec3 e1 = normalize(cross(vec3(0.0, 0.0, 1.0), sc)), e2 = cross(sc, e1);
         vec3 dd = d - sc;
-        float r = length(dd * vec3(1.0, 1.0, 1.8)) / (0.06 + 0.03 * float(i));
-        float sw = tn(vec3(r * 3.0 - uTime * 1e-4, uSeed, float(i)));
-        col = mix(col, uBand[3] * vec3(1.05, 0.8, 0.7) * (0.85 + 0.15 * sw), smoothstep(1.0, 0.6, r) * 0.85);
+        vec2 l = vec2(dot(dd, e1), dot(dd, e2) * 1.8) / R; // ovals stretched east-west
+        float r = length(l);
+        if (r > 1.3) continue;
+        float a = atan(l.y, l.x) + uStormSpin[i] + (1.0 - r) * 2.5;
+        float sw = tn(vec3(r * 4.0, cos(a) * 1.5, sin(a) * 1.5) + uSeed + float(i));
+        vec3 sCol = uBand[3] * vec3(1.05, 0.78, 0.68) * (0.8 + 0.25 * sw);
+        col = mix(col, sCol, smoothstep(1.0, 0.55, r) * 0.85);
+        col *= 1.0 - 0.15 * smoothstep(1.25, 1.0, r) * smoothstep(0.85, 1.0, r); // dark collar
     }
-    float smallStorms = smoothstep(0.82, 0.9, texture(uNoise3D, q * 6.0 * 0.0625 + uSeed).g);
-    col = mix(col, vec3(0.95), smallStorms * 0.5);
     return col;
 }
 
@@ -93,6 +108,24 @@ void main() {
             diff *= 1.0 - 0.6 * inr;
         }
     }
-    vec3 c = alb * diff * uLightColor * uIrradiance / PI * exposure();
+    vec3 c = alb * diff * uLightColor * uIrradiance / PI;
+    // Night side: lightning flickering in the dark belts, and auroral ovals.
+    float night = smoothstep(0.05, -0.15, ndl);
+    if (night > 0.0) {
+        float lat = asin(clamp(d.z, -1.0, 1.0)), lon = atan(d.y, d.x);
+        vec2 g = vec2(lon * 30.0, lat * 30.0);
+        vec2 id = floor(g), f = fract(g) - 0.5;
+        float hc = hash12(id + uSeed);
+        float tt = uWallTime * 2.5 + hc * 17.0;
+        float slot = floor(tt);
+        float fire = step(0.993, hash12(id * 1.37 + slot * 0.731 + uSeed));
+        float belt = 1.0 - smoothstep(0.3, 0.6, 0.5 + 0.5 * sin(lat * uBandCount * 1.7 + uSeed * 3.0));
+        float flash = fire * belt * exp(-fract(tt) * 9.0) * exp(-dot(f, f) * 18.0);
+        c += vec3(0.8, 0.85, 1.0) * flash * uIrradiance * 2e-3 * night;
+        float colat = acos(abs(d.z));
+        float oval = exp(-pow((colat - 0.28) / 0.035, 2.0)) * (0.5 + 0.5 * tn(vec3(lon * 3.0, uWallTime * 0.05, uSeed)));
+        c += vec3(0.55, 0.35, 1.0) * oval * uIrradiance * 1.5e-4 * night;
+    }
+    c *= exposure();
     fragColor = vec4(min(c, vec3(2e4)), 1.0);
 }
