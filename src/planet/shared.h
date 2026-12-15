@@ -37,9 +37,13 @@ vec4 surfaceRelief(const OctaveSet& o, const Shape& s, float elev, float rough, 
                    float texelM = 0.0f, float valley = 0.0f);
 vec2 craterHeight(const OctaveSet& o, const Shape& s, int kStart, int kEnd, float texelM = 0.0f);
 // River helpers shared with the chunk generator (see terrain_shared.glsl).
-vec4 riverNearest(vec4 best, vec3 q, vec4 a, vec4 b, vec4 lv, float radius);
-float riverValley(vec4 best);
-vec3 riverCarve(float h, float water, float macroElev, vec4 best, float plateauFrac, bool liquid);
+struct RiverHit { // as in terrain_shared.glsl
+    vec4 a{1e30f, 1e30f, 0.0f, 0.0f};
+    vec4 b{0.0f};
+};
+RiverHit riverNearest(const RiverHit& best, vec3 q, vec3 up, vec4 a, vec4 b, vec4 lv, float radius);
+float riverValley(const RiverHit& best);
+vec3 riverCarve(float h, float water, float macroElev, const RiverHit& best, float plateauFrac, bool liquid);
 float duneHeight(const OctaveSet& o, const Shape& s, int kStart, int kEnd, float sandiness);
 // Raw noise for CPU generators: octave k noise at the point.
 float noiseAt(const OctaveSet& o, int k, uint32_t seed);

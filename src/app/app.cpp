@@ -1425,7 +1425,22 @@ void App::runScript() {
                 double p = pitch * PI / 180.0;
                 lookAt(along * std::cos(p) + dirW * std::sin(p), &dirW);
                 attachToBody(i);
-                LOGI("river width %.0f m level %.1f m, terrain %.1f m", r.w0, r.l0, h);
+                LOGI("river width %.0f m level %.1f m, terrain %.1f m, s %.0f..%.0f m, meander %.0f m x %d half waves", r.w0, r.l0, h, r.s0, r.s1, r.meander, r.halfWaves);
+                if (getenv("RIVER_MAP")) {
+                    // ASCII map around the river: rows along it, columns across ('~' water, '#' island/land).
+                    dvec3 along = glm::normalize(r.p1 - r.p0), acrossB = glm::normalize(glm::cross(r.p0, along));
+                    double step = r.w0 / 16.0;
+                    for (int y = 0; y < 40; y++) {
+                        std::string line;
+                        for (int x = -24; x <= 24; x++) {
+                            dvec3 d = glm::normalize(r.p0 + (along * (y * step * 2.0) + acrossB * (x * step)) / b.radius);
+                            double wl;
+                            double hh = m->height(d, &wl);
+                            line += hh < wl ? '~' : '#';
+                        }
+                        LOGI("map %s", line.c_str());
+                    }
+                }
             }
         } else if (cmd == "lodcheck") {
             // lodcheck <body> <lat> <lon>: detail height at several chunk texel sizes

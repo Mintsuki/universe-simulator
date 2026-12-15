@@ -16,14 +16,20 @@ struct RiverSeg {
     dvec3 p0, p1;        // endpoint directions (unit vectors, body frame)
     dvec3 prev, next;    // neighbours along the river for smooth curves
     float w0, w1;        // width (m)
-    float l0, l1;        // water surface level (m)
+    float l0, l1;        // water surface level (m), never rising downstream
+    float s0 = 0, s1 = 0;// distance along the river from its source (m)
+    float u0 = 0, u1 = 0;// the same in channel widths (integral of ds / width): smooth
+                         // coordinates for features scaled to the river's size
+    float meander = 0;   // meander amplitude (m)
+    int halfWaves = 1;   // meander half-waves along the segment (offset 0 at both ends)
+    float side = 1;      // which way the first bend goes (carries on downstream)
     uint32_t seed;
 };
 
 struct GpuRiverSeg {     // std430 layout used by the chunk generator
     vec4 a;              // xyz: start offset from chunk centre direction, w: width (m)
     vec4 b;              // xyz: end offset, w: width
-    vec4 lv;             // x: start level, y: end level, z,w unused
+    vec4 lv;             // x, y: water level at the ends; z, w: distance along the river in widths
 };
 
 class PlanetMacro {

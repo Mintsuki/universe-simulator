@@ -297,21 +297,42 @@ vec4 surfaceRelief(PlanetShape P, float elev, float rough, float moist, float sa
 // ---- Rivers (segments from PlanetMacro::chunkRivers, offsets from a reference
 // direction; q is the sample's offset from that same reference).
 
-// Nearest channel so far: (distance to the channel edge, distance to the centre
-// line in metres, width, water level). Start from vec4(1e30, 1e30, 0, 0).
-vec4 riverNearest(vec4 best, vec3 q, vec4 A, vec4 B, vec4 L, float radius) {
+// The nearest channel so far. a: distance to the channel edge, distance to the
+// centre line (m), width, water level; b: distance along the river in channel
+// widths, signed offset from the centre line (m).
+struct RiverHit {
+    vec4 a;
+    vec4 b;
+};
+
+RiverHit riverStart() {
+    RiverHit r;
+    r.a = vec4(1e30f, 1e30f, 0.0f, 0.0f);
+    r.b = vec4(0.0f);
+    return r;
+}
+
+// q: the sample's offset from the segments' reference direction; up: the
+// sample's own direction.
+RiverHit riverNearest(RiverHit best, vec3 q, vec3 up, vec4 A, vec4 B, vec4 L, float radius) {
     vec3 a = vec3(A);
     vec3 sg = vec3(B) - a;
     float t = clamp(dot(q - a, sg) / max(dot(sg, sg), 1e-30f), 0.0f, 1.0f);
-    float d = length(q - (a + sg * t)) * radius;
+    vec3 dv = q - (a + sg * t);
+    float d = length(dv) * radius;
     float w = mix(A.w, B.w, t);
     float n = d - w * 0.5f;
-    if (n < best.x) return vec4(n, d, w, mix(L.x, L.y, t));
+    if (n < best.a.x) {
+        float side = dot(cross(sg, dv), up) >= 0.0f ? 1.0f : -1.0f;
+        best.a = vec4(n, d, w, mix(L.x, L.y, t));
+        best.b = vec4(mix(L.z, L.w, t), side * d, 0.0f, 0.0f);
+    }
     return best;
 }
 
 // How much a river valley suppresses the relief around it (0..1).
-float riverValley(vec4 best) {
+float riverValley(RiverHit hit) {
+    vec4 best = hit.a;
     if (best.z <= 0.0f) return 0.0f;
     float halfW = best.z * 0.5f;
     return 1.0f - smoothstep(halfW, halfW + max(best.z * 4.0f, 400.0f), best.y);
@@ -319,7 +340,8 @@ float riverValley(vec4 best) {
 
 // Carve the channel: banks only ever lower the ground towards the water, and
 // cut steeper canyon walls through tablelands. Returns (height, water level, wetness).
-vec3 riverCarve(float h, float water, float macroElev, vec4 best, float plateauFrac, bool liquid) {
+vec3 riverCarve(float h, float water, float macroElev, RiverHit hit, float plateauFrac, bool liquid) {
+    vec4 best = hit.a;
     float wet = 0.0f;
     if (best.z > 0.0f) {
         float halfW = best.z * 0.5f;
@@ -335,6 +357,27 @@ vec3 riverCarve(float h, float water, float macroElev, vec4 best, float plateauF
                 float r = best.y / halfW;
                 h = min(h, level - depth * max(1.0f - r * r, 0.0f) - 0.3f);
                 if (flowing && liquid) water = max(water, level);
+                // Islands and sand bars in wide channels, laid out in channel
+                // coordinates (along, across), clear of the banks.
+                // Islands: lens-shaped, a few channel widths long, near mid-channel,
+                // coming and going along the river (wide rivers have more).
+                float w = best.z;
+                if (w > 50.0f) {
+                    // hit.b.x counts channel widths along the river (see RiverSeg::u0).
+                    vec3 ia = mod(vec3(hit.b.x / 3.5f, 1.3f, 3.7f), 289.0f);
+                    vec3 fa = floor(ia);
+                    float bump = smoothstep(mix(0.12f, 0.0f, smoothstep(80.0f, 600.0f, w)), 0.3f, gnoise(fa, ia - fa, 211.0f));
+                    if (bump > 0.0f) {
+                        vec3 ic = mod(vec3(hit.b.x / 6.0f, 5.9f, 1.1f), 289.0f);
+                        vec3 fc = floor(ic);
+                        float centre = halfW * 0.4f * gnoise(fc, ic - fc, 97.0f);
+                        // Lens shape: tapered ends, and no slivers too thin to read as land.
+                        float halfIsl = halfW * 0.6f * smoothstep(0.15f, 0.7f, bump);
+                        float e = abs(hit.b.y - centre) / max(halfIsl, 1e-3f); // 0 at the island's spine
+                        float isl = (1.0f - smoothstep(0.55f, 1.0f, e)) * smoothstep(6.0f, 14.0f, halfIsl);
+                        if (isl > 0.0f) h = mix(h, level + 0.6f + 2.2f * bump, isl);
+                    }
+                }
             } else if (h > level + 0.4f) {
                 h = mix(level + 0.4f, h, tt);
             }

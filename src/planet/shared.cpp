@@ -1,6 +1,7 @@
 // Compiles the GLSL shared noise/terrain code as C++ (see shaders/common).
 #include "planet/shared.h"
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 
 namespace sh {
@@ -74,10 +75,22 @@ vec4 surfaceRelief(const OctaveSet& o, const Shape& s, float elev, float rough, 
     return glsl::surfaceRelief(conv(s), elev, rough, moist, sand, kEnd, texelM, valley);
 }
 
-vec4 riverNearest(vec4 best, vec3 q, vec4 a, vec4 b, vec4 lv, float radius) { return glsl::riverNearest(best, q, a, b, lv, radius); }
-float riverValley(vec4 best) { return glsl::riverValley(best); }
-vec3 riverCarve(float h, float water, float macroElev, vec4 best, float plateauFrac, bool liquid) {
-    return glsl::riverCarve(h, water, macroElev, best, plateauFrac, liquid);
+static glsl::RiverHit toG(const RiverHit& h) {
+    glsl::RiverHit g;
+    g.a = h.a;
+    g.b = h.b;
+    return g;
+}
+RiverHit riverNearest(const RiverHit& best, vec3 q, vec3 up, vec4 a, vec4 b, vec4 lv, float radius) {
+    glsl::RiverHit g = glsl::riverNearest(toG(best), q, up, a, b, lv, radius);
+    RiverHit r;
+    r.a = g.a;
+    r.b = g.b;
+    return r;
+}
+float riverValley(const RiverHit& best) { return glsl::riverValley(toG(best)); }
+vec3 riverCarve(float h, float water, float macroElev, const RiverHit& best, float plateauFrac, bool liquid) {
+    return glsl::riverCarve(h, water, macroElev, toG(best), plateauFrac, liquid);
 }
 
 vec2 craterHeight(const OctaveSet& o, const Shape& s, int kStart, int kEnd, float texelM) {

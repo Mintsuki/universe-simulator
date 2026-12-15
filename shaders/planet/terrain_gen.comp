@@ -119,8 +119,9 @@ void main() {
 
     // Nearest river first: its valley suppresses the detail noise so the
     // channel follows the drainage rather than cutting through every bump.
-    vec4 river = vec4(1e30, 1e30, 0.0, 0.0);
-    for (int i = 0; i < uRiverCount; i++) river = riverNearest(river, gOff, rv[i * 3], rv[i * 3 + 1], rv[i * 3 + 2], uRadius);
+    RiverHit river = riverStart();
+    vec3 upDir = normalize(uDir0 + gOff);
+    for (int i = 0; i < uRiverCount; i++) river = riverNearest(river, gOff, upDir, rv[i * 3], rv[i * 3 + 1], rv[i * 3 + 2], uRadius);
     float valley = riverValley(river);
 
     float rough = m1.z;

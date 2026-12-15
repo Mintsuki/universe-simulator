@@ -229,7 +229,8 @@ void main() {
             if (slope > 2e-5) {
                 // Ripples carried downstream (two staggered phases, so the pattern
                 // never stretches), faster on steeper reaches.
-                float speed = clamp(sqrt(slope) * 45.0, 0.3, 6.0);
+                // Manning: v = depth^(2/3) sqrt(slope) / n, n ~ 0.035 for natural channels.
+                float speed = clamp(pow(clamp(depth, 0.3, 40.0), 0.667) * sqrt(slope) / 0.035, 0.1, 8.0);
                 const float T = 2.5;
                 float ph0 = fract(uTime / T), ph1 = fract(uTime / T + 0.5);
                 float bw = 1.0 - abs(ph0 * 2.0 - 1.0);

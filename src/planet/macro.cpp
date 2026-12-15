@@ -306,7 +306,7 @@ double PlanetMacro::height(const dvec3& dir, double* water, float texelM, int kL
     kEnd = std::min(kEnd, kLimit);
 
     // The nearest river channel, from the same segments the GPU chunks get.
-    vec4 river(1e30f, 1e30f, 0.0f, 0.0f);
+    sh::RiverHit river;
     if (withRivers && hydrology && !rivers.empty()) {
         std::lock_guard<std::mutex> lock(riverCacheMutex);
         int face;
@@ -327,7 +327,7 @@ double PlanetMacro::height(const dvec3& dir, double* water, float texelM, int kL
             chunkRivers(face, a - span, a + span, b - span, b + span, texelM, riverCacheRef, shape.radius, riverCache, chunkM);
         }
         vec3 q = vec3(dir - riverCacheRef);
-        for (const GpuRiverSeg& s : riverCache) river = sh::riverNearest(river, q, s.a, s.b, s.lv, shape.radius);
+        for (const GpuRiverSeg& s : riverCache) river = sh::riverNearest(river, q, vec3(dir), s.a, s.b, s.lv, shape.radius);
     }
     float valley = sh::riverValley(river);
 
@@ -378,19 +378,37 @@ void PlanetMacro::chunkRivers(int face, double a0, double a1, double b0, double 
         double dm = std::acos(std::clamp(glm::dot(mid, c), -1.0, 1.0));
         if (dm > capR + segLen / radius * 0.75 + reach) continue;
         double chunkSize = subdivChunk > 0.0 ? subdivChunk : capR * 2.0 * radius;
-        int nsub = (int)std::clamp(segLen / std::max(chunkSize * 0.2, texelM * 3.0), 1.0, 48.0);
+        // Meanders: whole half-waves per segment (zero offset at both ends, so
+        // tributaries meet the main river), across the local direction of the
+        // path; faded out where this chunk cannot resolve them.
+        double lambda = 2.0 * segLen / std::max(r.halfWaves, 1);
+        double fade = texelM > 0.0 ? std::clamp((lambda / texelM - 4.0) / 6.0, 0.0, 1.0) : 1.0;
+        int nsub = (int)std::clamp(std::max(segLen / std::max(chunkSize * 0.2, texelM * 3.0), fade > 0.0 ? r.halfWaves * 6.0 : 0.0), 1.0, 600.0);
         Rng rr(r.seed);
-        double m1 = rr.range(-1, 1), m2 = rr.range(-1, 1);
-        double amp = std::min(segLen * 0.22, (double)std::max(r.w0, r.w1) * 3.0 + 30.0) / radius;
-        dvec3 tangentAxis = glm::normalize(glm::cross(r.p0, r.p1));
+        double modPh = rr.range(0.0, 6.2831853);
+        double amp = r.meander * fade / radius;
         auto curve = [&](double t) {
-            // Catmull-Rom through prev, p0, p1, next, plus a meander offset that vanishes at the ends.
+            // Catmull-Rom through prev, p0, p1, next.
             double t2 = t * t, t3 = t2 * t;
             dvec3 p = 0.5 * ((2.0 * r.p0) + (-r.prev + r.p1) * t + (2.0 * r.prev - 5.0 * r.p0 + 4.0 * r.p1 - r.next) * t2 +
                              (-r.prev + 3.0 * r.p0 - 3.0 * r.p1 + r.next) * t3);
-            double s = std::sin(units::PI * t);
-            p += tangentAxis * (amp * (m1 * s * s + 0.5 * m2 * std::sin(2.0 * units::PI * t) * s));
+            if (amp > 0.0) {
+                dvec3 tan = 0.5 * ((-r.prev + r.p1) + 2.0 * (2.0 * r.prev - 5.0 * r.p0 + 4.0 * r.p1 - r.next) * t +
+                                   3.0 * (-r.prev + 3.0 * r.p0 - 3.0 * r.p1 + r.next) * t2);
+                dvec3 across = glm::normalize(glm::cross(p, tan) + dvec3(1e-12));
+                double n = r.halfWaves;
+                double wave = std::sin(units::PI * n * t) + 0.22 * std::sin(2.0 * units::PI * n * t);
+                double envelope = 0.75 + 0.35 * std::sin(units::PI * t * n * 0.37 + modPh);
+                p += across * (amp * r.side * wave * envelope);
+            }
             return glm::normalize(p);
+        };
+        // Width varies along the river (continuous across segments: keyed on the
+        // distance in channel widths).
+        auto widthAt = [&](double t) {
+            double w = lerpd(r.w0, r.w1, t);
+            double u = lerpd(r.u0, r.u1, t);
+            return (float)(w * (1.0 + 0.18 * std::sin(u / 7.0) + 0.08 * std::sin(u / 2.3 + 1.7)));
         };
         dvec3 prevP = curve(0.0);
         for (int k = 1; k <= nsub; k++) {
@@ -402,12 +420,13 @@ void PlanetMacro::chunkRivers(int face, double a0, double a1, double b0, double 
             double half = std::acos(std::clamp(glm::dot(prevP, p), -1.0, 1.0)) * 0.5;
             if (ds < capR + half + reach) {
                 GpuRiverSeg g;
-                float wa = (float)lerpd(r.w0, r.w1, t0), wb = (float)lerpd(r.w0, r.w1, t);
+                float wa = widthAt(t0), wb = widthAt(t);
                 g.a = vec4(vec3(prevP - c), wa);
                 g.b = vec4(vec3(p - c), wb);
-                g.lv = vec4((float)lerpd(r.l0, r.l1, t0), (float)lerpd(r.l0, r.l1, t), 0, 0);
+                g.lv = vec4((float)lerpd(r.l0, r.l1, t0), (float)lerpd(r.l0, r.l1, t), (float)lerpd(r.u0, r.u1, t0),
+                            (float)lerpd(r.u0, r.u1, t));
                 out.push_back(g);
-                if (out.size() >= 1024) return;
+                if (out.size() >= 6000) return;
             }
             prevP = p;
         }
@@ -684,8 +703,11 @@ std::shared_ptr<PlanetMacro> generatePlanetMacro(const Body& b, const std::atomi
             std::fill(flow.begin(), flow.end(), 0.0f);
             for (int k = (int)order.size() - 1; k >= 0; k--) {
                 int c = order[k];
-                flow[c] += 0.15f + moist[c];
-                if (recv[c] >= 0) flow[recv[c]] += flow[c];
+                // Runoff only where it is wet enough; on the way some water is lost
+                // to evaporation and seepage, more in dry country, so rivers from
+                // wet uplands dwindle across deserts unless they are large.
+                flow[c] += 0.02f + 1.4f * std::pow(std::max(moist[c] - 0.18f, 0.0f), 1.3f);
+                if (recv[c] >= 0) flow[recv[c]] += flow[c] * (1.0f - 0.015f * (1.0f - moist[c]));
             }
         };
         std::vector<float> h0 = h;
@@ -732,7 +754,8 @@ std::shared_ptr<PlanetMacro> generatePlanetMacro(const Body& b, const std::atomi
                 water[i] = 0.0f;
                 continue;
             }
-            if (liquid && depth > 2.0f && moist[i] > 0.25f && temp[i] > -15.0f) {
+            // A lake needs a wet climate or a big inflow; dry basins stay dry.
+            if (liquid && depth > 2.0f && (moist[i] > 0.3f || flow[i] > 80.0f) && temp[i] > -15.0f) {
                 lake[i] = 1.0f;
                 water[i] = fill[i];
             } else {
@@ -763,20 +786,63 @@ std::shared_ptr<PlanetMacro> generatePlanetMacro(const Body& b, const std::atomi
             float wScale = sp.liquid == 2 ? 4.0f : 5.0f;
             s.w0 = wScale * std::sqrt(flow[c]);
             s.w1 = wScale * std::sqrt(std::max(flow[r], flow[c]));
-            s.l0 = std::max(h[c], 0.0f) + 0.0f;
+            // Levels from the depression-filled surface, which strictly decreases
+            // downstream (the terrain itself can dip in a hollow on the way).
             bool intoSea = hasOcean && h[r] <= 0;
-            s.l1 = intoSea ? 0.0f : (lake[r] > 0 ? water[r] : std::max(h[r], 0.0f));
+            s.l1 = intoSea ? 0.0f : (lake[r] > 0 ? water[r] : std::max(fill[r], 0.0f));
+            s.l0 = std::max(std::max(fill[c], 0.0f), s.l1 + 0.02f);
             if (!liquid) s.l0 = s.l1 = -1e6f; // dry channels
             s.seed = (uint32_t)hashCombine(gen.seed, (uint64_t)c);
             riverIdx[c] = (int)m->rivers.size();
             m->rivers.push_back(s);
             for (int k = 0; k < 8; k++) (void)k;
         }
-        // River levels: keep them at or below the bank, decreasing downstream.
-        if (liquid)
-            for (auto& s : m->rivers) {
-                s.l0 = std::max(s.l0, s.l1);
+        // Along each river: distance from the source, meanders, and the estuary.
+        {
+            double R = b.radius;
+            auto segLen = [&](const RiverSeg& s) { return std::acos(std::clamp(glm::dot(s.p0, s.p1), -1.0, 1.0)) * R; };
+            // Distance to the sea, outlets first (flood order), for estuaries.
+            std::vector<float> toMouth(m->rivers.size(), -1.0f);
+            for (int c : order) {
+                int si = riverIdx[c];
+                if (si < 0) continue;
+                int r = recv[c];
+                float down = (r >= 0 && riverIdx[r] >= 0) ? toMouth[riverIdx[r]] : ((hasOcean && r >= 0 && h[r] <= 0) ? 0.0f : -1.0f);
+                toMouth[si] = down < 0.0f ? -1.0f : down + (float)segLen(m->rivers[si]);
             }
+            // Sources first: distance along the main stem, and meander continuity.
+            for (int k = (int)order.size() - 1; k >= 0; k--) {
+                int c = order[k];
+                int si = riverIdx[c];
+                if (si < 0) continue;
+                RiverSeg& s = m->rivers[si];
+                int up = mainUp[c];
+                const RiverSeg* u = (up >= 0 && riverIdx[up] >= 0) ? &m->rivers[riverIdx[up]] : nullptr;
+                double L = segLen(s);
+                s.s0 = u ? u->s1 : 0.0f;
+                s.s1 = s.s0 + (float)L;
+                s.u0 = u ? u->u1 : 0.0f;
+                // Meander wavelength ~12 channel widths; bends are larger on gentle
+                // lowland slopes than on steep upland ones.
+                double w = 0.5 * (s.w0 + s.w1);
+                double lambda = std::max(12.0 * w, 120.0);
+                s.halfWaves = std::max(1, (int)std::lround(2.0 * L / lambda));
+                double slope = liquid ? std::max(s.l0 - s.l1, 0.0f) / std::max(L, 1.0) : 1e-3;
+                Rng mr(s.seed ^ 0x3ea7ull);
+                double sinuosity = std::clamp(1.0 - std::log10(std::max(slope, 1e-6) * 1e4) * 0.35, 0.15, 1.2);
+                s.meander = (float)(w * (1.2 + 1.6 * mr.uniform()) * sinuosity);
+                // Keep the bend direction going across segment ends.
+                s.side = u ? u->side * ((u->halfWaves & 1) ? -1.0f : 1.0f) : (mr.uniform() < 0.5 ? -1.0f : 1.0f);
+                // Estuary: the channel widens into a funnel over its last ~25 widths.
+                float tm = toMouth[si];
+                if (tm >= 0.0f && liquid) {
+                    float L0 = tm, L1 = std::max(tm - (float)L, 0.0f);
+                    s.w0 *= 1.0f + 2.5f * std::exp(-L0 / (25.0f * s.w0));
+                    s.w1 *= 1.0f + 2.5f * std::exp(-L1 / (25.0f * s.w1));
+                }
+                s.u1 = s.u0 + (float)(L / std::max(0.5 * (s.w0 + s.w1), 1.0));
+            }
+        }
     } else {
         for (int i = 0; i < C; i++) water[i] = (sp.liquid != 0 && h[i] <= 0) ? 0.0f : -1e6f;
     }
