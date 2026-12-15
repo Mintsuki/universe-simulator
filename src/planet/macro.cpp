@@ -414,6 +414,20 @@ void PlanetMacro::chunkRivers(int face, double a0, double a1, double b0, double 
     }
 }
 
+float PlanetMacro::weatherGround(const dvec3& d) const {
+    if (elevCube.empty()) return 0.0f;
+    // GL cube map face selection, matching how the shaders sample it.
+    dvec3 a = glm::abs(d);
+    int face;
+    double s, t, ma;
+    if (a.x >= a.y && a.x >= a.z) { face = d.x > 0 ? 0 : 1; ma = a.x; s = d.x > 0 ? -d.z : d.z; t = -d.y; }
+    else if (a.y >= a.z) { face = d.y > 0 ? 2 : 3; ma = a.y; s = d.x; t = d.y > 0 ? d.z : -d.z; }
+    else { face = d.z > 0 ? 4 : 5; ma = a.z; s = d.z > 0 ? d.x : -d.x; t = -d.y; }
+    const int E = ELEV_N;
+    int x = std::clamp((int)((s / ma * 0.5 + 0.5) * E), 0, E - 1), y = std::clamp((int)((t / ma * 0.5 + 0.5) * E), 0, E - 1);
+    return elevCube[((size_t)face * E + y) * E + x];
+}
+
 std::shared_ptr<PlanetMacro> generatePlanetMacro(const Body& b, const std::atomic<bool>* cancel) {
     auto t0 = std::chrono::steady_clock::now();
     auto m = std::make_shared<PlanetMacro>();
@@ -827,6 +841,61 @@ std::shared_ptr<PlanetMacro> generatePlanetMacro(const Body& b, const std::atomi
             for (int y = y0; y <= y1; y++)
                 for (int x = x0; x <= x1; x++) m->bins[(size_t)f * PlanetMacro::NB * PlanetMacro::NB + y * PlanetMacro::NB + x].push_back(si);
         }
+    }
+
+    // Smoothed highland map for the weather (cloud bases over high ground).
+    {
+        const int E = PlanetMacro::ELEV_N;
+        std::vector<float> raw((size_t)6 * E * E);
+        auto cubeDirGL = [](int face, double s, double t) {
+            switch (face) {
+            case 0: return dvec3(1, -t, -s);
+            case 1: return dvec3(-1, -t, s);
+            case 2: return dvec3(s, 1, t);
+            case 3: return dvec3(s, -1, -t);
+            case 4: return dvec3(s, -t, 1);
+            default: return dvec3(-s, -t, -1);
+            }
+        };
+        int kCoarse = std::min(m->kMacro + 3, sh::NOCT);
+        JobSystem::get().parallelFor(6 * E, [&](int row) {
+            int f = row / E, y = row % E;
+            for (int x = 0; x < E; x++) {
+                // Highest of 4x4 samples, so peaks narrower than a texel count.
+                double hmax = 0.0;
+                for (int sy = 0; sy < 4; sy++)
+                    for (int sx = 0; sx < 4; sx++) {
+                        dvec3 d = glm::normalize(cubeDirGL(f, (x + (sx + 0.5) / 4.0) / E * 2.0 - 1.0, (y + (sy + 0.5) / 4.0) / E * 2.0 - 1.0));
+                        double w;
+                        double h = m->height(d, &w, 0.0f, kCoarse, false);
+                        hmax = std::max({hmax, h, w});
+                    }
+                raw[((size_t)f * E + y) * E + x] = (float)hmax;
+            }
+        });
+        // Max over 3x3 then a 3x3 box blur (within each face).
+        auto at = [&](std::vector<float>& v, int f, int x, int y) -> float& {
+            return v[((size_t)f * E + std::clamp(y, 0, E - 1)) * E + std::clamp(x, 0, E - 1)];
+        };
+        std::vector<float> mx(raw.size()), out(raw.size());
+        for (int f = 0; f < 6; f++)
+            for (int y = 0; y < E; y++)
+                for (int x = 0; x < E; x++) {
+                    float v = 0;
+                    for (int dy = -1; dy <= 1; dy++)
+                        for (int dx = -1; dx <= 1; dx++) v = std::max(v, at(raw, f, x + dx, y + dy));
+                    at(mx, f, x, y) = v;
+                }
+        for (int f = 0; f < 6; f++)
+            for (int y = 0; y < E; y++)
+                for (int x = 0; x < E; x++) {
+                    float s = 0;
+                    for (int dy = -1; dy <= 1; dy++)
+                        for (int dx = -1; dx <= 1; dx++) s += at(mx, f, x + dx, y + dy);
+                    at(out, f, x, y) = s / 9.0f;
+                }
+        m->elevCube = std::move(out);
+        m->elevMax = *std::max_element(m->elevCube.begin(), m->elevCube.end());
     }
 
     if (const char* dir = getenv("MACRO_DUMP")) {

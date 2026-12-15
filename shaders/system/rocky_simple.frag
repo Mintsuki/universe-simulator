@@ -27,5 +27,5 @@ void main() {
     if (uWater > 0.0 && h < mix(-0.6, 0.6, uWater)) alb = uLiquid;
     float ndl = max(dot(N, uLightDir), 0.0);
     vec3 c = alb * ndl * uLightColor * uIrradiance / PI * exposure();
-    fragColor = vec4(min(c, vec3(6e4)), 1.0);
+    fragColor = vec4(min(c, vec3(2e4)), 1.0);
 }

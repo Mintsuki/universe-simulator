@@ -19,8 +19,10 @@ uniform vec3 uSunDir;         // world
 uniform mat3 uBodyRot;
 uniform samplerCube uWeather;
 uniform sampler3D uCloudNoise;
-uniform float uCloudR;
+uniform float uCloudR;        // cloud base radius over low ground
 uniform float uCloudThick;
+uniform samplerCube uElevCube; // ground level for the weather (m)
+uniform float uCloudLift;     // the most the base rises over high ground (m)
 uniform vec3 uCloudColor;
 uniform float uTime;
 uniform int uSteps;
@@ -40,8 +42,8 @@ uniform int uPrecip;          // march rain or snow shafts below the base
 uniform int uSnowShafts;
 uniform vec3 uRainWindB;      // wind below the clouds (body frame, m/s)
 uniform float uRainFall;      // fall speed (m/s)
-uniform float uFlash;         // lightning: current flash strength (0 = none)
-uniform vec3 uFlashPos;       // flash position, body frame (m)
+uniform int uFlashCount;      // lightning flashes lighting the clouds from inside
+uniform vec4 uFlashes[8];     // xyz body-frame position (m), w strength
 
 vec2 sphereHit(vec3 ro, vec3 rd, float R) {
     float tc = -dot(ro, rd);
@@ -61,9 +63,14 @@ vec3 gWind = vec3(0.0);
 float gFoot = 1.0; // pixel footprint (m) at the current sample
 float gRain = 0.0; // precipitation at the last density sample
 
+// Cloud base above a direction: the set height, or ~700 m above high ground.
+float cloudBase(vec3 dirB) {
+    return uCloudR + max(textureLod(uElevCube, dirB, 0.0).r + 700.0 - (uCloudR - uAtmR), 0.0);
+}
+
 // Cloud density 0..1 at a body-frame point; detail 0..1 erodes the edges.
 float cloudDensity(vec3 pb, float r, float detail) {
-    float hf = (r - uCloudR) / uCloudThick;
+    float hf = (r - cloudBase(pb / r)) / uCloudThick;
     if (hf <= 0.0 || hf >= 1.0) return 0.0;
     vec4 W = textureLod(uWeather, pb / r, max(log2(gFoot / uWeatherTexelM), 0.0));
     float cov = W.r;
@@ -108,7 +115,8 @@ float hg(float c, float g) {
 // so it streaks along the fall lines.
 float gPrecipCover = 0.0;
 float precipDensity(vec3 pb, float r) {
-    float below = uCloudR - r;
+    float base = cloudBase(pb / r);
+    float below = base - r;
     if (below <= 0.0) return 0.0;
     vec3 up = pb / r;
     vec3 src = pb + up * below - uRainWindB * (below / uRainFall);
@@ -124,7 +132,7 @@ float precipDensity(vec3 pb, float r) {
     float curtain = smoothstep(0.2, 0.8, n.g * 0.6 + n.b * 0.4);
     float d = pow(p, 1.3) * mix(0.2, 1.8, curtain) * smoothstep(0.03, 0.45, cd) * 1.4;
     // Starting just under the base; a little thinner near the ground (evaporation).
-    d *= smoothstep(0.0, 250.0, below) * mix(0.7, 1.0, clamp((r - uAtmR) / max(uCloudR - uAtmR, 1.0), 0.0, 1.0));
+    d *= smoothstep(0.0, 250.0, below) * mix(0.7, 1.0, clamp((r - uAtmR) / max(base - uAtmR, 1.0), 0.0, 1.0));
     return d;
 }
 
@@ -140,7 +148,8 @@ void main() {
     float tScene = dmin > 0.0 ? viewZFromDepth(dmin) / max(dot(rd, fwd), 1e-4) : 1e30;
 
     vec3 ro = -uCenterRel;
-    float Rb = uCloudR, Rt = uCloudR + uCloudThick;
+    // Shell bounds: the lowest base and the highest top anywhere.
+    float Rb = uCloudR, Rt = uCloudR + uCloudThick + uCloudLift;
     outCloud = vec4(0.0, 0.0, 0.0, 1.0);
     outDist = 1e30;
     vec2 tTop = sphereHit(ro, rd, Rt);
@@ -163,9 +172,10 @@ void main() {
         t1 = tTop.y;
     }
     t1 = min(min(t1, tStop), 300000.0);
-    // The segment below the cloud base, for rain and snow.
-    float p0 = max(tBase.x, 0.0), p1 = min(min(tBase.y, tStop), 120000.0);
-    bool precip = uPrecip == 1 && tBase.y > 0.0 && tBase.x < 1e29 && p1 > p0;
+    // The segment below the (highest) cloud base, for rain and snow.
+    vec2 tPb = sphereHit(ro, rd, Rb + uCloudLift);
+    float p0 = max(tPb.x, 0.0), p1 = min(min(tPb.y, tStop), 120000.0);
+    bool precip = uPrecip == 1 && tPb.y > 0.0 && tPb.x < 1e29 && p1 > p0;
 
     gWind = uCloudOffset;
     mat3 toBody = transpose(uBodyRot);
@@ -222,13 +232,13 @@ void main() {
             float direct = ph0 * exp(-od) + 0.5 * ph1 * exp(-od * 0.35) + 0.25 * ph2 * exp(-od * 0.12);
             // Powder: dark edges facing the sun where little light has scattered in yet.
             float powder = 1.0 - exp(-sigma * 400.0);
-            float hf = (r - Rb) / uCloudThick;
+            float hf = (r - cloudBase(pb / r)) / uCloudThick;
             vec3 amb = (skyAmbient(r, mu) * mix(0.5, 1.0, hf) + vec3(0.002) * smoothstep(-0.1, 0.1, mu)) * (1.0 - 0.5 * rain);
             vec3 S = uCloudColor * (Tsun * direct * mix(0.6, 1.0, powder) * 2.4 + amb);
             // Lightning: storm cells light up from inside.
-            if (uFlash > 0.0) {
-                float fd = length(pb - uFlashPos);
-                S += vec3(0.75, 0.8, 1.0) * uFlash * exp(-fd / 2500.0);
+            for (int f = 0; f < uFlashCount; f++) {
+                float fd = length(pb - uFlashes[f].xyz);
+                S += vec3(0.75, 0.8, 1.0) * uFlashes[f].w * exp(-fd / 3000.0);
             }
             float stepT = exp(-sigma * dt);
             L += T * S * (1.0 - stepT);
@@ -279,7 +289,7 @@ void main() {
     }
     // Combine in viewing order: below the base the shafts are in front of the
     // clouds, from above they are behind them.
-    if (r0 < Rb) {
+    if (r0 < cloudBase(toBody * (ro / r0))) {
         L = Lp + Tp * L;
         wsum = wp + Tp * wsum;
         tsum = tp + Tp * tsum;

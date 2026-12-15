@@ -14,5 +14,5 @@ void main() {
     else a = (1.0 - abs(vUV.x * 2.0 - 1.0)) * smoothstep(0.0, 0.3, vUV.y);
     a *= vFade * uAlpha;
     if (a < 0.003) discard;
-    fragColor = vec4(min(uLight * exposure(), vec3(6e4)), a);
+    fragColor = vec4(min(uLight * exposure(), vec3(2e4)), a);
 }

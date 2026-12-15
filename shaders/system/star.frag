@@ -28,5 +28,5 @@ void main() {
     float gran = mix(0.82, 1.12, g);
     float spots = smoothstep(0.66, 0.74, n3(vDirBody * 3.0 + uSeed + 3.0)) * smoothstep(0.7, 0.2, abs(vDirBody.z));
     vec3 c = uColor * limb * gran * (1.0 - 0.7 * spots) * uRadiance * exposure();
-    fragColor = vec4(min(c, vec3(6e4)), 1.0);
+    fragColor = vec4(min(c, vec3(2e4)), 1.0);
 }

@@ -43,6 +43,18 @@ public:
     std::vector<float> d1; // temperature C, moisture, roughness, extra
     std::vector<RiverSeg> rivers;
     std::vector<std::vector<uint32_t>> bins; // [face * NB * NB]
+    // Ground (or sea) level for weather: 6 GL cube faces of ELEV_N^2, metres, the
+    // coarse relief max-filtered and smoothed, so cloud bases can follow highlands.
+    static constexpr int ELEV_N = 128;
+    std::vector<float> elevCube;
+    float elevMax = 0;
+    // That map at a direction (nearest texel).
+    float weatherGround(const dvec3& dir) const;
+    // Radius of the cloud base above a direction: the set height, or ~700 m above
+    // high ground.
+    double cloudBaseR(const dvec3& dir, double radius, double cloudHeight) const {
+        return radius + std::max(cloudHeight, (double)weatherGround(dir) + 700.0);
+    }
     // River segments around the last point height() looked up (camera queries
     // repeat from frame to frame).
     mutable std::mutex riverCacheMutex;

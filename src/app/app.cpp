@@ -1191,6 +1191,11 @@ void App::runScript() {
                 sys.irradiance(b.pos, &sunDir);
                 dvec3 sb = glm::normalize(glm::inverse(b.orientation(world_->simTime)) * sunDir);
                 double slat = std::asin(sb.z) * 180.0 / PI, slon = std::atan2(sb.y, sb.x) * 180.0 / PI;
+                if (kind.rfind("night", 0) == 0) { // e.g. "nightstorm": search the night side
+                    kind = kind.substr(5);
+                    slat = -slat;
+                    slon += 180.0;
+                }
                 std::vector<vec3> dirs;
                 std::vector<dvec2> ll;
                 for (int y = 0; y < 64; y++)

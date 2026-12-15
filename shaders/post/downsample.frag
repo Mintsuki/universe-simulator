@@ -5,7 +5,12 @@ uniform sampler2D uSrc;
 uniform vec2 uSrcTexel;
 uniform int uFirst;
 
-vec3 tap(vec2 o) { return texture(uSrc, vUV + o * uSrcTexel).rgb; }
+// Overflowed (inf) or broken (NaN) HDR values count as the brightest white,
+// never as black.
+vec3 sane(vec3 c) {
+    return vec3(isnan(c.r) || isinf(c.r) ? 6e4 : c.r, isnan(c.g) || isinf(c.g) ? 6e4 : c.g, isnan(c.b) || isinf(c.b) ? 6e4 : c.b);
+}
+vec3 tap(vec2 o) { return sane(texture(uSrc, vUV + o * uSrcTexel).rgb); }
 
 float karis(vec3 c) { return 1.0 / (1.0 + dot(c, vec3(0.2126, 0.7152, 0.0722))); }
 

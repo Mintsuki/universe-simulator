@@ -51,5 +51,5 @@ void main() {
     float scatter = sameSide ? (0.15 + 0.85 * lit) : (0.35 * (1.0 - alpha) + 0.25 * pow(max(dot(-V, uSunDir), 0.0), 6.0));
     vec3 col = uRingColor * (0.75 + 0.5 * n1(x * 40.0, uSeed + 19.0));
     vec3 L = col * uIrr * uSunColor * scatter * shadow / PI;
-    fragColor = vec4(min(L * exposure(), vec3(6e4)) * alpha, alpha);
+    fragColor = vec4(min(L * exposure(), vec3(2e4)) * alpha, alpha);
 }

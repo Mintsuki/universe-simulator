@@ -16,6 +16,8 @@ uniform float uSunIrr;
 uniform mat3 uBodyRot;
 uniform int uHasClouds;
 uniform float uCloudR;
+uniform samplerCube uElevCube;   // ground level for the weather: cloud bases rise over highlands
+uniform int uHasElev;
 uniform float uCloudThick;
 uniform vec3 uCloudColor;
 uniform int uOpaqueDeck;
@@ -24,6 +26,8 @@ uniform sampler3D uNoise3D;
 uniform float uTime;
 uniform int uSteps;
 uniform int uAtmoDebug;
+uniform int uFlashCount;         // lightning lighting the cloud layer from inside
+uniform vec4 uFlashes[8];        // xyz body-frame position (m), w strength
 uniform int uVolClouds;          // 1: volumetric clouds from the half-resolution pass
 uniform sampler2D uCloudVol;     // rgb light (unit sun), a transmittance
 uniform sampler2D uCloudDist;    // metres to the cloud
@@ -108,6 +112,18 @@ void main() {
     float tc0 = 1e30, tc1 = 1e30;
     if (uHasClouds == 1) {
         vec2 tcs = sphereHit(ro, rd, uCloudR);
+        // From above, the layer is the cloud tops (tall storm clouds reach far up);
+        // from below, the bases. Both rise over high ground. One refinement.
+        bool fromAbove = length(ro) > uCloudR + uCloudThick * 0.5;
+        for (int c = 0; c < 2; c++) {
+            float tc = c == 0 ? tcs.x : tcs.y;
+            if (tc > 1e29 || tc < -1e29) continue;
+            vec3 db = transpose(uBodyRot) * normalize(ro + rd * tc);
+            float lift = uHasElev == 1 ? max(textureLod(uElevCube, db, 0.0).r + 700.0 - (uCloudR - uAtmR), 0.0) : 0.0;
+            float top = fromAbove ? uCloudThick * mix(0.2, 1.0, textureLod(uClouds, db, 2.0).g) : 0.0;
+            vec2 t2 = sphereHit(ro, rd, uCloudR + lift + top);
+            if (c == 0) tcs.x = t2.x; else tcs.y = t2.y;
+        }
         if (tcs.x > t0 && tcs.x < tEnd) tc0 = tcs.x;
         if (tcs.y > t0 && tcs.y < tEnd) tc1 = tcs.y;
         if (tc0 > 1e29 && tc1 < 1e29) { tc0 = tc1; tc1 = 1e30; }
@@ -177,6 +193,10 @@ void main() {
             if (uVolClouds == 1) alpha *= smoothstep(80000.0, 300000.0, tc);
             if (alpha > 0.002) {
                 vec3 cl = cloudLight(pc, rd, dens);
+                vec3 pcb = transpose(uBodyRot) * pc;
+                // Lightning shows the cloud's own structure, lit from inside.
+                for (int f = 0; f < uFlashCount; f++)
+                    cl += vec3(0.75, 0.8, 1.0) * uFlashes[f].w * exp(-length(pcb - uFlashes[f].xyz) / 9000.0) * (0.25 + 0.75 * dens * dens);
                 L += Tv * cl * alpha;
                 Tv *= 1.0 - alpha;
             }
@@ -188,6 +208,6 @@ void main() {
     }
     // Rough multiple scattering boost.
     L *= 1.12;
-    outColor = vec4(min(L * uSunIrr * uSunColor * exposure(), vec3(6e4)), 1.0);
+    outColor = vec4(min(L * uSunIrr * uSunColor * exposure(), vec3(2e4)), 1.0);
     outTrans = vec4(uAtmoDebug == 1 ? vec3(0.0) : Tv, 1.0);
 }

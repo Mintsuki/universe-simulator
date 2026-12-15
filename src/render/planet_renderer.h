@@ -36,6 +36,7 @@ struct PlanetGpu {
     Texture macro0, macro1;
     std::unique_ptr<TerrainNode> roots[6];
     Texture lut;
+    Texture elevCube;         // ground level for the weather (PlanetMacro::elevCube)
     bool lutReady = false;
     Texture clouds[2];        // front is displayed while the back one is built face by face
     dvec3 cloudOffset{0.0};   // accumulated wind drift of the cloud detail (body frame, wrapped)
@@ -69,10 +70,15 @@ public:
         float groundTempC = 15.0f;
         bool belowBase = false;
         bool snow = false;
-        dvec3 windB{0.0};   // wind near the ground (body frame, m/s)
+        dvec3 windB{0.0};     // wind near the ground with gusts (body frame, m/s)
+        dvec3 windMeanB{0.0}; // the same without gusts
         double windSpeed = 0, windFromDeg = 0; // speed, and compass direction it blows from
     };
     void updateLocalWeather(const FrameView& v, const StarSystem& sys, double simTime);
+    // Lightning: flashes in thunderstorm cells (lighting the clouds) and bolts
+    // to the ground near the camera.
+    void updateLightning(const FrameView& v, const StarSystem& sys, double simTime);
+    void renderLightning(Renderer& r, const FrameView& v, const StarSystem& sys, double simTime);
     const LocalWeather& localWeather() const { return localWx_; }
     double surfaceHeight(const Body& b, const dvec3& dirBody);
     const PlanetMacro* macro(uint64_t id) const {
@@ -107,6 +113,32 @@ private:
     Shader precip_;
     GLuint emptyVao_ = 0;
     LocalWeather localWx_;
+    dvec3 precipDrift_{0.0}, windSmooth_{0.0};
+    double lastPrecipTime_ = -1.0;
+    struct Flash {
+        uint64_t body = 0;
+        dvec3 posB{0.0};          // in the cloud, body frame (m from the centre)
+        double start = 0, dur = 0; // wall clock
+        float strokes[4] = {0, 0, 0, 0};
+        int nStrokes = 1;
+        float strength = 1;
+        std::vector<dvec3> bolt;  // segment end points (pairs), body frame
+        std::vector<float> boltW; // per segment: width (px)
+        std::vector<float> boltB; // per segment: brightness
+    };
+    std::vector<Flash> flashes_;
+    struct StormCell {
+        dvec3 dirB;
+        float intensity;
+    };
+    std::vector<StormCell> stormCells_;
+    uint64_t stormBody_ = 0;
+    double stormScanTime_ = -1e9, lastLightningTime_ = -1.0, forceFlashTime_ = -1e9;
+    uint64_t lightningRng_ = 0x9e3779b97f4a7c15ull;
+    Shader bolt_;
+    GLuint boltSsbo_ = 0;
+    float flashIntensity(const Flash& f, double now) const;
+    double rnd(); // 0..1, for lightning
     size_t probeCap_ = 0;
     // Volumetric clouds: tileable noise, and half-resolution targets (light and
     // transmittance, distance) that the atmosphere pass composites.

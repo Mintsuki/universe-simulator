@@ -94,5 +94,5 @@ void main() {
         }
     }
     vec3 c = alb * diff * uLightColor * uIrradiance / PI * exposure();
-    fragColor = vec4(min(c, vec3(6e4)), 1.0);
+    fragColor = vec4(min(c, vec3(2e4)), 1.0);
 }

@@ -15,9 +15,15 @@ vec3 linearToSrgb(vec3 c) {
     return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
 }
 
+// Overflowed (inf) or broken (NaN) HDR values count as the brightest white,
+// never as black.
+vec3 sane(vec3 c) {
+    return vec3(isnan(c.r) || isinf(c.r) ? 6e4 : c.r, isnan(c.g) || isinf(c.g) ? 6e4 : c.g, isnan(c.b) || isinf(c.b) ? 6e4 : c.b);
+}
+
 void main() {
-    vec3 c = texture(uScene, vUV).rgb;
-    vec3 bl = texture(uBloom, vUV).rgb;
+    vec3 c = sane(texture(uScene, vUV).rgb);
+    vec3 bl = sane(texture(uBloom, vUV).rgb);
     c += bl * uBloomStrength;
     c = max(c, vec3(0.0));
     float l = dot(c, vec3(0.2126, 0.7152, 0.0722));

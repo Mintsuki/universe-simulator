@@ -40,8 +40,11 @@ uniform vec3 uVeg;
 uniform vec3 uIce;
 uniform int uHasClouds;
 uniform float uCloudR;
+uniform samplerCube uElevCube; // ground level for the weather (cloud bases rise over highlands)
 uniform float uLavaRadiance;
 uniform int uDebug;
+uniform int uFlashCount;  // lightning lighting up the landscape
+uniform vec4 uFlashes[8]; // xyz body-frame position (m), w irradiance right below (scene units)
 
 float tn(vec3 p) { return texture(uNoise3D, p).r; }
 
@@ -178,7 +181,8 @@ void main() {
     float shadow = 1.0;
     float rainWet = 0.0;
     if (uHasClouds == 1 && muSun > -0.1) {
-        float tc = (uCloudR - r) / max(muSun, 0.08);
+        float cloudR = uCloudR + max(textureLod(uElevCube, up, 0.0).r + 700.0 - (uCloudR - uAtmR), 0.0);
+        float tc = (cloudR - r) / max(muSun, 0.08);
         vec3 cp = posAbs + L * max(tc, 0.0);
         // Explicit level: derivatives are unreliable in this branch. Pixel
         // footprint over the weather map's texel (pi/2 R / 1024).
@@ -232,7 +236,15 @@ void main() {
         // Wet soil near rivers, and anything rained on, is darker.
         alb *= (1.0 - 0.25 * wet * float(uLiquid == 1)) * (1.0 - 0.35 * rainWet);
         float ndl = max(dot(N, L), 0.0) * smoothstep(-0.05, 0.05, muSun);
-        color = alb / PI * E * ndl + alb * amb;
+        vec3 flash = vec3(0.0);
+        for (int f = 0; f < uFlashCount; f++) {
+            // Inverse square near the flash, cut off where starlight and airglow
+            // would outshine it anyway.
+            float d = length(posAbs - uFlashes[f].xyz);
+            float fd = d / 5000.0;
+            flash += vec3(0.75, 0.8, 1.0) * uFlashes[f].w / (1.0 + fd * fd) * exp(-d / 8000.0);
+        }
+        color = alb / PI * (E * ndl + flash) + alb * amb;
         if (uType == 8 || uType == 9) {
             // Glowing volcanic vents and lava flows.
             float vent = uType == 8 ? smoothstep(0.55, 0.9, extra) * smoothstep(0.55, 0.75, tn(posAbs / 15000.0)) : 0.0;
@@ -265,5 +277,5 @@ void main() {
         fragColor.rgb = dc * 0.6;
         return;
     }
-    fragColor = vec4(min(color * exposure(), vec3(6e4)), 1.0);
+    fragColor = vec4(min(color * exposure(), vec3(2e4)), 1.0);
 }
