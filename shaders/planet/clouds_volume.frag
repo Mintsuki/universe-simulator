@@ -93,15 +93,17 @@ float cloudDensity(vec3 pb, float r, float detail) {
     shape = clamp(shape * 0.6 + shape2 * 0.55 - 0.08, 0.0, 1.0);
     float anvil = type * smoothstep(0.75, 0.95, hf) * 0.4;
     float base = shape * prof + anvil;
-    float d = clamp(remap(base, 1.0 - cov, 1.0, 0.0, 1.0), 0.0, 1.0) * cov;
+    float d = clamp(remap(base, 1.0 - cov, 1.0, 0.0, 1.0), 0.0, 1.0);
     if (d > 0.0 && detail > 0.0) {
+        // Erode the normalised shape (only its edges), before the density scale,
+        // so thin fair-weather clouds keep their cores up close.
         // (Scales divide the 688 km drift wrap, so the wrap is seamless.)
         vec4 dn = textureLod(uCloudNoise, (pb + gWind) / 2000.0, max(log2(gFoot / 16.0), 0.0));
         float e = dn.g * 0.625 + dn.b * 0.25 + dn.a * 0.125;
         e = mix(1.0 - e, e, clamp(hf * 3.0, 0.0, 1.0)); // wispy bases, billowy tops
-        d = clamp(remap(d, e * 0.4 * detail, 1.0, 0.0, 1.0), 0.0, 1.0);
+        d = clamp(remap(d, e * 0.3 * detail, 1.0, 0.0, 1.0), 0.0, 1.0);
     }
-    return d;
+    return d * (0.5 + 0.5 * cov);
 }
 
 float hg(float c, float g) {
@@ -319,11 +321,14 @@ void main() {
                 vec4 hc = texture(uPrevCol, puv);
                 float hd = texture(uPrevDist, puv).r;
                 float expect = length(prevRel);
+                // Reject only when both frames saw a cloud at clearly different
+                // distances (disocclusion). Faint distant clouds are hit in some
+                // frames and missed in others; rejecting those made them flicker.
                 bool both = hd < 1e29 && outDist < 1e29;
-                bool none = hd > 1e29 && outDist > 1e29;
-                if (none || (both && abs(hd - expect) < expect * 0.1 + 200.0)) {
+                if (!both || abs(hd - expect) < expect * 0.15 + 300.0) {
                     outCloud = mix(outCloud, hc, 0.85);
                     if (both) outDist = mix(outDist, hd, 0.5);
+                    else outDist = min(outDist, hd);
                 }
             }
         }
