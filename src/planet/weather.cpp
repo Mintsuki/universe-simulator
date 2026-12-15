@@ -1,0 +1,80 @@
+#include "planet/weather.h"
+#include "system/body.h"
+#include "core/rng.h"
+#include <algorithm>
+#include <cmath>
+
+namespace weather {
+
+static double h01(uint32_t seed, double epoch, int i, int k) {
+    uint64_t e = (uint64_t)(int64_t)std::llround(epoch * 2.0);
+    uint64_t h = hashCombine(seed, e, (uint64_t)i, (uint64_t)k + 0x5eedull);
+    return (double)(h >> 11) * (1.0 / 9007199254740992.0);
+}
+
+void cyclones(const Body& b, double epoch, Cyclone out[CYCLONES]) {
+    float storm = b.atm.stormFrequency;
+    for (int i = 0; i < CYCLONES; i++) {
+        bool tropical = i >= 5;
+        double slat = tropical ? h01(b.surf.seed, epoch, i, 0) * 0.25 + 0.12 : h01(b.surf.seed, epoch, i, 0) * 0.5 + 0.55;
+        if (h01(b.surf.seed, epoch, i, 1) > 0.5) slat = -slat;
+        double slon = h01(b.surf.seed, epoch, i, 2) * 2.0 * units::PI;
+        double s = h01(b.surf.seed, epoch, i, 3);
+        Cyclone& c = out[i];
+        c.center = vec3(std::cos(slat) * std::cos(slon), std::cos(slat) * std::sin(slon), std::sin(slat));
+        c.radius = tropical ? 0.06f : 0.16f;
+        // Northern storms turn counterclockwise seen from above, southern ones clockwise.
+        c.twist = (float)(storm * (tropical ? 9.0 : 5.0) * s * (slat > 0 ? 1.0 : -1.0));
+        c.vmax = (float)(storm * (tropical ? 55.0 : 28.0) * s);
+    }
+}
+
+double zonalOmega(const Body& b, double lat) {
+    return (0.25 - 0.55 * std::cos(4.0 * lat)) * b.atm.windSpeed * 4e-6;
+}
+
+void epochs(double t, double& ea, double& eb, double& wa, double& fa, double& fb) {
+    double x = t / PERIOD;
+    ea = std::floor(x);
+    eb = std::floor(x + 0.5) + 0.5;
+    fa = x - ea;
+    fb = x + 0.5 - std::floor(x + 0.5);
+    wa = 1.0 - std::abs(fa * 2.0 - 1.0);
+}
+
+static dvec3 rotZ(const dvec3& p, double a) {
+    double c = std::cos(a), s = std::sin(a);
+    return dvec3(c * p.x - s * p.y, s * p.x + c * p.y, p.z);
+}
+
+dvec3 wind(const Body& b, const dvec3& dirB, double t, double heightFrac) {
+    if (!b.atm.present) return dvec3(0.0);
+    double lat = std::asin(std::clamp(dirB.z, -1.0, 1.0));
+    double om = zonalOmega(b, lat);
+    dvec3 w = dvec3(-dirB.y, dirB.x, 0.0) * (om * b.radius); // d/dt of rotZ: eastward, cos(lat) built in
+    double ea, eb, wa, fa, fb;
+    epochs(t, ea, eb, wa, fa, fb);
+    for (int set = 0; set < 2; set++) {
+        double f = set == 0 ? fa : fb, weight = set == 0 ? wa : 1.0 - wa;
+        if (weight <= 0.0) continue;
+        Cyclone cs[CYCLONES];
+        cyclones(b, set == 0 ? ea : eb, cs);
+        // Storms sit still in the epoch's advected frame.
+        double back = -om * f * PERIOD;
+        dvec3 d = rotZ(dirB, back);
+        dvec3 wc(0.0);
+        for (const Cyclone& c : cs) {
+            dvec3 cc(c.center);
+            double dist = std::acos(std::clamp(glm::dot(d, cc), -1.0, 1.0));
+            if (dist > c.radius * 5.0 || dist < 1e-9) continue;
+            double v = c.vmax * (dist / c.radius) * std::exp(1.0 - dist / c.radius);
+            dvec3 tang = glm::normalize(glm::cross(cc, d)) * (c.twist >= 0.0f ? 1.0 : -1.0);
+            wc += tang * v;
+        }
+        w += rotZ(wc, -back) * weight;
+    }
+    // Friction slows the wind near the ground.
+    return w * (0.45 + 0.55 * std::clamp(heightFrac, 0.0, 1.0));
+}
+
+} // namespace weather

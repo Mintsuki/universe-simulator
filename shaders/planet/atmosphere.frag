@@ -141,7 +141,7 @@ void main() {
         vec3 scat = (uBetaR * dR * pR + uBetaM * dM * pM) * Ts;
         // Rain shafts below the cloud base: grey curtains, lit mostly by the sky
         // since the cloud above shades them.
-        if (uHasClouds == 1 && uOpaqueDeck == 0 && r < uCloudR) {
+        if (uHasClouds == 1 && uOpaqueDeck == 0 && uVolClouds == 0 && r < uCloudR) {
             vec3 pb = transpose(uBodyRot) * p;
             vec4 Wr = textureLod(uClouds, pb / r, max(log2(t * 0.0013 / (uAtmR * 0.00153)), 0.0));
             // Heavy rain: ~3e-4 /m, about 10 km visibility.

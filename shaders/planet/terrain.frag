@@ -176,6 +176,7 @@ void main() {
     float muSun = dot(up, L);
     vec3 sunT = uHasAtm == 1 ? transmittanceToTop(max(r, uAtmR), muSun) : vec3(smoothstep(-0.02, 0.02, muSun));
     float shadow = 1.0;
+    float rainWet = 0.0;
     if (uHasClouds == 1 && muSun > -0.1) {
         float tc = (uCloudR - r) / max(muSun, 0.08);
         vec3 cp = posAbs + L * max(tc, 0.0);
@@ -183,6 +184,8 @@ void main() {
         // footprint over the weather map's texel (pi/2 R / 1024).
         float cd = textureLod(uClouds, normalize(cp), max(log2(dist * 0.0013 / (uAtmR * 0.00153)), 0.0)).r;
         shadow = 1.0 - 0.75 * smoothstep(0.1, 0.8, cd);
+        // Ground wet from the rain falling on it now.
+        rainWet = smoothstep(0.05, 0.4, textureLod(uClouds, up, max(log2(dist * 0.0013 / (uAtmR * 0.00153)), 0.0)).b);
     }
     vec3 E = uSunIrr * uSunColor * sunT * shadow;
     vec3 amb = uSunIrr * uSunColor * skyAmbient(r, muSun);
@@ -226,8 +229,8 @@ void main() {
         }
     } else {
         vec3 alb = landAlbedo(temp, moist, extra, crater, wet, sand, slope, h, rough, np, dist, up, posAbs, steep, volc);
-        // Wet soil near rivers is darker.
-        alb *= 1.0 - 0.25 * wet * float(uLiquid == 1);
+        // Wet soil near rivers, and anything rained on, is darker.
+        alb *= (1.0 - 0.25 * wet * float(uLiquid == 1)) * (1.0 - 0.35 * rainWet);
         float ndl = max(dot(N, L), 0.0) * smoothstep(-0.05, 0.05, muSun);
         color = alb / PI * E * ndl + alb * amb;
         if (uType == 8 || uType == 9) {

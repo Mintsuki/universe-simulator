@@ -38,6 +38,8 @@ struct PlanetGpu {
     Texture lut;
     bool lutReady = false;
     Texture clouds[2];        // front is displayed while the back one is built face by face
+    dvec3 cloudOffset{0.0};   // accumulated wind drift of the cloud detail (body frame, wrapped)
+    double offsetTime = -1.0;
     int cloudFront = 0;
     bool cloudsReady = false;
     double cloudTime = -1e30;  // time of the displayed map
@@ -66,7 +68,11 @@ public:
         vec4 w{0.0f};       // cover, type, precipitation, storm
         float groundTempC = 15.0f;
         bool belowBase = false;
+        bool snow = false;
+        dvec3 windB{0.0};   // wind near the ground (body frame, m/s)
+        double windSpeed = 0, windFromDeg = 0; // speed, and compass direction it blows from
     };
+    void updateLocalWeather(const FrameView& v, const StarSystem& sys, double simTime);
     const LocalWeather& localWeather() const { return localWx_; }
     double surfaceHeight(const Body& b, const dvec3& dirBody);
     const PlanetMacro* macro(uint64_t id) const {

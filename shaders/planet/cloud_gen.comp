@@ -15,6 +15,13 @@ uniform float uWind;
 uniform float uSeed;
 uniform int uOpaque;
 uniform sampler3D uNoise3D;
+// Storm systems of the two blended epochs (from src/planet/weather.cpp, which
+// also derives the wind from them): xyz centre in the epoch's advected frame,
+// w angular radius; and the signed twist of the cloud pattern.
+uniform vec4 uCyc[14];
+uniform float uCycTwist[14];
+uniform float uEpochA, uEpochB; // epoch ids (wrapped) for the pattern noise
+uniform float uFa, uFb, uWa;    // advection phases and the first epoch's weight
 
 const float PI = 3.14159265358979;
 const float PERIOD = 3.0 * 86400.0;
@@ -48,7 +55,6 @@ vec3 rotAxis(vec3 p, vec3 k, float a) {
     return p * cos(a) + cross(k, p) * sin(a) + k * dot(k, p) * (1.0 - cos(a));
 }
 
-float hash1(float x) { return fract(sin(x * 127.1 + uSeed * 31.7) * 43758.5453); }
 
 float zonalSpeed(float lat) {
     // Smooth profile: easterly trades at the equator, westerlies near 45
@@ -57,24 +63,18 @@ float zonalSpeed(float lat) {
     return s * uWind * 4e-6;
 }
 
-vec4 weather(vec3 d, float epoch) {
+vec4 weather(vec3 d, float epoch, int set) {
     float lat = asin(clamp(d.z, -1.0, 1.0));
     vec3 p = d;
     float storminess = 0.0;
     // Cyclones: rotate the domain around storm centres.
     for (int i = 0; i < 7; i++) {
-        float fi = float(i) + epoch * 13.0;
-        float tropical = step(5.0, float(i));
-        float slat = tropical > 0.5 ? (hash1(fi) * 0.25 + 0.12) : (hash1(fi) * 0.5 + 0.55);
-        slat *= hash1(fi + 1.0) > 0.5 ? 1.0 : -1.0;
-        float slon = hash1(fi + 2.0) * 2.0 * PI;
-        vec3 c = vec3(cos(slat) * cos(slon), cos(slat) * sin(slon), sin(slat));
-        float dist = acos(clamp(dot(p, c), -1.0, 1.0));
-        float r0 = tropical > 0.5 ? 0.06 : 0.16;
-        float strength = uStorm * (tropical > 0.5 ? 9.0 : 5.0) * hash1(fi + 3.0);
-        float ang = strength * exp(-dist / r0) * sign(slat);
-        storminess += abs(ang) * (tropical > 0.5 ? 0.6 : 0.35);
-        p = rotAxis(p, c, ang);
+        vec4 cy = uCyc[set * 7 + i];
+        float twist = uCycTwist[set * 7 + i];
+        float dist = acos(clamp(dot(p, cy.xyz), -1.0, 1.0));
+        float ang = twist * exp(-dist / cy.w);
+        storminess += abs(ang) * (i >= 5 ? 0.6 : 0.35);
+        p = rotAxis(p, cy.xyz, ang);
     }
     vec3 q = p * 3.0 + vec3(uSeed, epoch * 7.31, 0.0);
     vec3 w = vec3(fbm(q + 11.0), fbm(q + 23.0), fbm(q + 37.0));
@@ -91,7 +91,11 @@ vec4 weather(vec3 d, float epoch) {
     float conv = fbm(q * 0.7 + vec3(5.1, 2.3, 9.7)) - 0.5;
     float type = clamp(0.3 + conv * 1.6 + tropics * 0.25 + storminess * 0.8, 0.0, 1.0);
     type *= smoothstep(0.35, 0.8, cov);
-    float precip = smoothstep(0.55, 0.92, cov) * mix(0.35, 1.0, type) * smoothstep(0.15, 0.4, type + storminess);
+    // Widespread rain under thick overcast; showers from tall cumulus even in
+    // broken cloud (the cloud shader puts them under the cloud towers).
+    float stratiform = smoothstep(0.7, 0.95, cov) * mix(0.35, 1.0, type) * smoothstep(0.15, 0.4, type + storminess);
+    float showers = smoothstep(0.3, 0.7, cov) * smoothstep(0.4, 0.85, type);
+    float precip = max(stratiform, showers);
     float lightning = smoothstep(0.65, 0.95, type) * smoothstep(0.6, 0.9, cov);
     return vec4(cov, type, precip, lightning);
 }
@@ -109,14 +113,10 @@ void main() {
         v = vec4(0.75 + 0.25 * fbm(vec3(dr.xy * 1.5, dr.z * 9.0) + vec3(uSeed, 0.0, 0.0)), 0.0, 0.0, 0.0);
     } else {
         float lat = asin(clamp(d.z, -1.0, 1.0));
-        float x = uTime / PERIOD;
-        float ea = floor(x), eb = floor(x + 0.5);
-        float fa = fract(x), fb = fract(x + 0.5);
-        float wa = 1.0 - abs(fa * 2.0 - 1.0);
         float sp = zonalSpeed(lat);
-        vec4 va = weather(normalize(rotZ(d, -sp * fa * PERIOD)), ea);
-        vec4 vb = weather(normalize(rotZ(d, -sp * fb * PERIOD)), eb + 0.5);
-        v = va * wa + vb * (1.0 - wa);
+        vec4 va = weather(normalize(rotZ(d, -sp * uFa * PERIOD)), uEpochA, 0);
+        vec4 vb = weather(normalize(rotZ(d, -sp * uFb * PERIOD)), uEpochB, 1);
+        v = va * uWa + vb * (1.0 - uWa);
     }
     imageStore(oClouds, ivec3(id, uFace), v);
 }

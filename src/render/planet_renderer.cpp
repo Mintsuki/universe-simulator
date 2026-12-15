@@ -2,6 +2,7 @@
 #include "render/system_renderer.h"
 #include "core/jobs.h"
 #include "core/log.h"
+#include "planet/weather.h"
 #include <algorithm>
 #include <cstdlib>
 #include <functional>
@@ -407,6 +408,26 @@ void PlanetRenderer::updateClouds(Renderer& r, PlanetGpu& pg, const Body& b, dou
         cloudGen_.set("uOpaque", b.atm.opaqueDeck ? 1 : 0);
         cloudGen_.set("uNoise3D", 5);
         cloudGen_.set("uFace", face);
+        // Storms and epoch blend from the shared wind model.
+        double ea, eb, wa, fa, fb;
+        weather::epochs(t, ea, eb, wa, fa, fb);
+        weather::Cyclone cs[2][weather::CYCLONES];
+        weather::cyclones(b, ea, cs[0]);
+        weather::cyclones(b, eb, cs[1]);
+        vec4 cyc[14];
+        float twist[14];
+        for (int s = 0; s < 2; s++)
+            for (int k = 0; k < weather::CYCLONES; k++) {
+                cyc[s * 7 + k] = vec4(cs[s][k].center, cs[s][k].radius);
+                twist[s * 7 + k] = cs[s][k].twist;
+            }
+        glUniform4fv(cloudGen_.loc("uCyc"), 14, &cyc[0].x);
+        glUniform1fv(cloudGen_.loc("uCycTwist"), 14, twist);
+        cloudGen_.set("uEpochA", (float)std::fmod(ea, 64.0));
+        cloudGen_.set("uEpochB", (float)std::fmod(eb, 64.0));
+        cloudGen_.set("uFa", (float)fa);
+        cloudGen_.set("uFb", (float)fb);
+        cloudGen_.set("uWa", (float)wa);
         r.noise3D().bind(5);
         glBindImageTexture(0, tex.id, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_RGBA8);
         glDispatchCompute(SIZE / 8, SIZE / 8, 1);
@@ -708,7 +729,7 @@ bool PlanetRenderer::probeWeather(const Body& b, const std::vector<vec3>& dirs, 
     return true;
 }
 
-void PlanetRenderer::renderPrecipitation(Renderer& r, const FrameView& v, const StarSystem& sys, double simTime) {
+void PlanetRenderer::updateLocalWeather(const FrameView& v, const StarSystem& sys, double simTime) {
     // The body whose cloud layer the camera is under or in.
     int bi = -1;
     for (size_t i = 0; i < sys.bodies.size(); i++) {
@@ -738,13 +759,31 @@ void PlanetRenderer::renderPrecipitation(Renderer& r, const FrameView& v, const 
         double ground = pg.macro->height(dirB);
         localWx_.groundTempC = (float)(m1.x - 6.5e-3 * (std::max(ground, 0.0) - std::max((double)m0.x, 0.0)));
         localWx_.belowBase = camR - b.radius < b.atm.cloudHeight;
+        localWx_.snow = localWx_.groundTempC < 0.5f;
+        if (const char* f = getenv("FORCE_PRECIP")) localWx_.snow = std::string(f) == "snow"; // testing
     }
+    // The shared wind model near the ground, gustier under storms.
+    double gust = (1.0 + 0.25 * std::sin(v.time * 0.9) * std::sin(v.time * 0.37 + 1.0)) * (1.0 + 1.6 * localWx_.w.w);
+    localWx_.windB = weather::wind(b, dirB, simTime, 0.2) * gust;
+    dvec3 north = glm::normalize(dvec3(0, 0, 1) - dirB * dirB.z);
+    dvec3 east = glm::cross(north, dirB);
+    double we = glm::dot(localWx_.windB, east), wn = glm::dot(localWx_.windB, north);
+    localWx_.windSpeed = std::sqrt(we * we + wn * wn);
+    localWx_.windFromDeg = std::fmod(std::atan2(-we, -wn) * 180.0 / PI + 360.0, 360.0);
+}
+
+void PlanetRenderer::renderPrecipitation(Renderer& r, const FrameView& v, const StarSystem& sys, double simTime) {
+    int bi = -1;
+    for (size_t i = 0; i < sys.bodies.size(); i++)
+        if (localWx_.body && sys.bodies[i].id == localWx_.body) bi = (int)i;
+    if (bi < 0) return;
+    const Body& b = sys.bodies[bi];
+    dquat q = b.orientation(simTime);
+    dvec3 camB = glm::inverse(q) * (v.camPos - sys.bodyPos(bi));
+    dvec3 dirB = glm::normalize(camB);
     float precip = localWx_.w.z;
-    bool snow = localWx_.groundTempC < 0.5f;
-    if (const char* f = getenv("FORCE_PRECIP")) { // testing: "rain" or "snow"
-        precip = 0.8f;
-        snow = std::string(f) == "snow";
-    }
+    bool snow = localWx_.snow;
+    if (getenv("FORCE_PRECIP")) precip = 0.8f; // testing
     if (precip < 0.04f || !localWx_.belowBase || getenv("NO_PRECIP")) return;
 
     // Light on a flake or drop: sun (shaded by the cloud deck) and sky.
@@ -769,8 +808,8 @@ void PlanetRenderer::renderPrecipitation(Renderer& r, const FrameView& v, const 
     precip_.set("uBodyRot", mat3(glm::mat3_cast(q)));
     precip_.set("uCamMod", vec3(glm::mod(camB, dvec3(box))));
     precip_.set("uUpB", vec3(dirB));
-    dvec3 east = glm::normalize(glm::cross(dvec3(0, 0, 1), dirB));
-    precip_.set("uWindB", vec3(east * (snow ? 1.5 : 3.0)));
+    // Particles lean with the local wind (snow drifts with all of it).
+    precip_.set("uWindB", vec3(localWx_.windB * (snow ? 1.0 : 0.9)));
     precip_.set("uFall", snow ? 1.2f : 9.0f);
     precip_.set("uBox", box);
     precip_.set("uTime", (float)std::fmod(v.time, 1000.0));
@@ -810,6 +849,7 @@ void PlanetRenderer::ensureCloudTargets(int w, int h) {
 
 void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const StarSystem& sys, double simTime) {
     scheduleMacros();
+    updateLocalWeather(v, sys, simTime);
     struct Item {
         int idx;
         double dist;
@@ -936,6 +976,28 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
             cloudVol_.set("uPrevBodyRot", cloudPrev_.bodyRot);
             cloudVol_.set("uPrevCenterRel", cloudPrev_.centerRel);
             cloudVol_.set("uFrame", (int)(frame_ % 1024));
+            // Cloud detail drifts with the wind at the camera (accumulated, so a
+            // changing wind changes the speed, never the position).
+            {
+                dquat bq = b.orientation(simTime);
+                dvec3 dirB = glm::normalize(glm::inverse(bq) * (v.camPos - sys.bodyPos(it.idx)));
+                double dts = pg.offsetTime < 0.0 ? 0.0 : std::clamp(simTime - pg.offsetTime, -21600.0, 21600.0);
+                pg.offsetTime = simTime;
+                dvec3 before = pg.cloudOffset;
+                pg.cloudOffset += weather::wind(b, dirB, simTime, 1.0) * dts;
+                const double WRAP = 688000.0; // a multiple of every cloud noise tile
+                pg.cloudOffset = glm::mod(pg.cloudOffset, dvec3(WRAP));
+                dvec3 delta = pg.cloudOffset - before;
+                for (int k = 0; k < 3; k++)
+                    if (std::abs(delta[k]) > WRAP * 0.5) delta[k] -= std::copysign(WRAP, delta[k]);
+                cloudVol_.set("uCloudOffset", vec3(pg.cloudOffset));
+                cloudVol_.set("uOffsetDelta", vec3(delta));
+            }
+            bool shafts = localWx_.body == b.id && !getenv("NO_PRECIP");
+            cloudVol_.set("uPrecip", shafts ? 1 : 0);
+            cloudVol_.set("uSnowShafts", localWx_.snow ? 1 : 0);
+            cloudVol_.set("uRainWindB", vec3(localWx_.windB));
+            cloudVol_.set("uRainFall", localWx_.snow ? 1.5f : 8.0f);
             r.drawFullscreen();
             cloudPrev_.body = b.id;
             cloudPrev_.frame = frame_;

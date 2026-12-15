@@ -783,6 +783,18 @@ void App::drawUi() {
                     alt -= systemRenderer_->surfaceHeight(*world_, bi, dirBody);
                 }
                 ImGui::Text("Near %s, altitude %s%s", b.name.c_str(), formatDistance(alt).c_str(), camCorot_ ? " (surface frame)" : "");
+                const auto& wx = systemRenderer_->planets()->localWeather();
+                if (wx.body == b.id) {
+                    static const char* compass[8] = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"};
+                    const char* sky = wx.w.w > 0.5f ? "thunderstorm"
+                                      : wx.w.z > 0.35f ? (wx.snow ? "snow" : "rain")
+                                      : wx.w.z > 0.08f ? (wx.snow ? "light snow" : "showers")
+                                      : wx.w.x > 0.75f ? "overcast"
+                                      : wx.w.x > 0.3f  ? "cloudy"
+                                                       : "clear";
+                    ImGui::Text("Weather: %s, %.0f C, wind %.0f m/s from %s", sky, wx.groundTempC, wx.windSpeed,
+                                compass[(int)std::lround(wx.windFromDeg / 45.0) % 8]);
+                }
             }
         }
     }
@@ -1203,7 +1215,7 @@ void App::runScript() {
                             continue;
                         }
                         // cloud: a broken cumulus field; overcast: the thickest cover.
-                        double s = kind == "rain"       ? w[k].z
+                        double s = (kind == "rain" || kind == "shafts") ? w[k].z
                                    : kind == "storm"    ? w[k].w + w[k].y * 0.1
                                    : kind == "overcast" ? w[k].x * (0.6 + 0.4 * w[k].y)
                                                         : -std::abs(w[k].x - 0.6) - std::abs(w[k].y - 0.5) * 0.5;
@@ -1212,6 +1224,35 @@ void App::runScript() {
                     }
                     LOGI("cloudview %s at lat %.2f lon %.2f: cover %.2f type %.2f rain %.2f storm %.2f", kind.c_str(), ll[bi].x, ll[bi].y,
                          w[bi].x, w[bi].y, w[bi].z, w[bi].w);
+                    if (kind == "shafts") {
+                        // Watch the rain from the nearest clear air 30-250 km away.
+                        dvec3 target(dirs[bi]);
+                        // A fine grid of probes within 250 km of the storm.
+                        dvec3 e1 = glm::normalize(glm::cross(dvec3(0, 0, 1), target)), e2 = glm::cross(target, e1);
+                        std::vector<vec3> near;
+                        for (int y = -24; y <= 24; y++)
+                            for (int x = -24; x <= 24; x++)
+                                near.push_back(vec3(glm::normalize(target + (e1 * (double)x + e2 * (double)y) * (250000.0 / 24.0 / b.radius))));
+                        std::vector<vec4> nw;
+                        systemRenderer_->planets()->probeWeather(b, near, nw);
+                        double bestS = 1e30, bestD = 0;
+                        dvec3 posB = target;
+                        for (size_t k = 0; k < nw.size(); k++) {
+                            double dd = std::acos(std::clamp(glm::dot(dvec3(near[k]), target), -1.0, 1.0)) * b.radius;
+                            double sc = nw[k].x + nw[k].z * 3.0 + dd / 1e6; // least cloud and rain, then nearest
+                            if (dd > 30000.0 && sc < bestS) { bestS = sc; bestD = dd; posB = dvec3(near[k]); }
+                        }
+                        double ground = std::max(systemRenderer_->surfaceHeight(*world_, i, posB), 0.0);
+                        dquat q = b.orientation(world_->simTime);
+                        dvec3 posW = q * posB;
+                        cam_.pos = sys.bodyPos(i) + posW * (b.radius + ground + alt);
+                        dvec3 toT = q * target - posW * glm::dot(q * target, posW);
+                        double p = pitch * PI / 180.0;
+                        lookAt(glm::normalize(toT) * std::cos(p) + posW * std::sin(p), &posW);
+                        attachToBody(i);
+                        LOGI("cloudview shafts: watching from %.0f km", bestD / 1000.0);
+                        continue;
+                    }
                     std::ostringstream o;
                     o << "surface " << i << " " << alt << " " << (ll[bi].x - dist / b.radius * 180.0 / PI) << " " << ll[bi].y << " " << pitch;
                     script_.push_front(o.str());
