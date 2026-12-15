@@ -1388,13 +1388,20 @@ void App::runScript() {
             ss >> i >> rank >> alt >> pitch;
             const PlanetMacro* m = world_->system ? systemRenderer_->planets()->macro(world_->system->bodies[i].id) : nullptr;
             if (m && !m->rivers.empty()) {
-                std::vector<int> order(m->rivers.size());
-                for (size_t k = 0; k < order.size(); k++) order[k] = (int)k;
-                std::sort(order.begin(), order.end(), [&](int a, int b) { return m->rivers[a].w0 > m->rivers[b].w0; });
-                const RiverSeg& r = m->rivers[order[std::min(rank, (int)order.size() - 1)]];
                 StarSystem& sys = *world_->system;
                 const Body& b = sys.bodies[i];
                 dquat q = b.orientation(world_->simTime);
+                // Rivers in daylight (sun well above the horizon), widest first.
+                dvec3 sunDir;
+                sys.irradiance(b.pos, &sunDir);
+                dvec3 sb = glm::normalize(glm::inverse(q) * sunDir);
+                std::vector<int> order;
+                for (size_t k = 0; k < m->rivers.size(); k++)
+                    if (glm::dot(m->rivers[k].p0, sb) > 0.35) order.push_back((int)k);
+                if (order.empty())
+                    for (size_t k = 0; k < m->rivers.size(); k++) order.push_back((int)k);
+                std::sort(order.begin(), order.end(), [&](int a, int b) { return m->rivers[a].w0 > m->rivers[b].w0; });
+                const RiverSeg& r = m->rivers[order[std::min(rank, (int)order.size() - 1)]];
                 double h = systemRenderer_->surfaceHeight(*world_, i, r.p0);
                 dvec3 dirW = q * r.p0;
                 cam_.pos = sys.bodyPos(i) + dirW * (b.radius + std::max(h, 0.0) + alt);
@@ -1517,6 +1524,8 @@ void App::runScript() {
             int u;
             ss >> u;
             systemRenderer_->showOrbits = u != 0;
+        } else if (cmd == "fps") {
+            LOGI("fps %.1f (%.1f ms)", fps_, frameMs_);
         } else if (cmd == "info") {
             if (world_->system) {
                 StarSystem& sys = *world_->system;

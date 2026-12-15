@@ -165,6 +165,7 @@ void main() {
 
     float depth = water - h;
     bool isWater = depth > 0.0 && uLiquid != 0 && vSkirt < 0.5;
+    float riverFoam = 0.0;
 
     // Material decisions use the geometric slope; bumps only affect lighting.
     float geoSlope = 1.0 - clamp(dot(N, up), 0.0, 1.0);
@@ -199,10 +200,53 @@ void main() {
     if (isWater) {
         vec3 Nw = up;
         float wf = 1.0 - smoothstep(500.0, 20000.0, dist);
+        // Rivers flow down their water surface (lakes and the sea are level): the
+        // gradient of the water level across neighbouring texels that are also
+        // under water (the drop at the banks is not a slope of the river).
+        vec3 flow = vec3(0.0);
+        float slope = 0.0;
+        if (wf > 0.0 && uLiquid != 3) {
+            const float tx = 1.0 / 65.0;
+            vec3 dW = vec3(0.0);
+            vec3 dPu = vec3(0.0), dPv = vec3(0.0);
+            float wu = 0.0, wv = 0.0;
+            for (int s = -1; s <= 1; s += 2) {
+                vec3 tu = uvl + vec3(float(s) * tx, 0.0, 0.0), tv = uvl + vec3(0.0, float(s) * tx, 0.0);
+                vec4 Pu = texture(uPoolP, tu), Pv = texture(uPoolP, tv);
+                float Wu = texture(uPoolW, tu).r, Wv = texture(uPoolW, tv).r;
+                if (Wu > Pu.w) { wu += float(s) * (Wu - water); dPu += float(s) * (Pu.xyz - P.xyz); }
+                if (Wv > Pv.w) { wv += float(s) * (Wv - water); dPv += float(s) * (Pv.xyz - P.xyz); }
+            }
+            vec3 g = vec3(0.0);
+            if (dot(dPu, dPu) > 1e-6) g += dPu * (wu / dot(dPu, dPu));
+            if (dot(dPv, dPv) > 1e-6) g += dPv * (wv / dot(dPv, dPv));
+            g -= up * dot(g, up);
+            slope = length(g);
+            if (slope > 2e-5) flow = -g / slope;
+        }
         if (wf > 0.0) {
-            vec3 wp = np + vec3(uTime * 0.7, uTime * 0.4, 0.0);
-            vec3 w = (dnoise3(wp, 16.0) - 0.5) * 0.6 + (dnoise3(np - vec3(0.0, uTime * 0.9, uTime * 0.3), 4.0) - 0.5) * 0.4;
-            Nw = normalize(up + (w - up * dot(w, up)) * 0.25 * wf);
+            vec3 w;
+            if (slope > 2e-5) {
+                // Ripples carried downstream (two staggered phases, so the pattern
+                // never stretches), faster on steeper reaches.
+                float speed = clamp(sqrt(slope) * 45.0, 0.3, 6.0);
+                const float T = 2.5;
+                float ph0 = fract(uTime / T), ph1 = fract(uTime / T + 0.5);
+                float bw = 1.0 - abs(ph0 * 2.0 - 1.0);
+                vec3 o0 = flow * speed * T * ph0, o1 = flow * speed * T * ph1;
+                vec3 w0 = (dnoise3(np - o0, 4.0) - 0.5) * 0.7 + (dnoise3(np - o0 * 1.3, 1.5) - 0.5) * 0.3;
+                vec3 w1 = (dnoise3(np - o1 + 7.3, 4.0) - 0.5) * 0.7 + (dnoise3(np - o1 * 1.3 + 7.3, 1.5) - 0.5) * 0.3;
+                w = mix(w1, w0, bw);
+                // Foam streaks along the current, white water on rapids.
+                float f0 = dnoise(np - o0 * 1.1, 2.5), f1 = dnoise(np - o1 * 1.1 + 3.1, 2.5);
+                float streak = mix(f1, f0, bw);
+                float rapids = smoothstep(0.004, 0.03, slope);
+                riverFoam = smoothstep(0.62 - 0.25 * rapids, 0.9, streak) * (0.25 + 0.75 * rapids) * wf;
+            } else {
+                vec3 wp = np + vec3(uTime * 0.7, uTime * 0.4, 0.0);
+                w = (dnoise3(wp, 16.0) - 0.5) * 0.6 + (dnoise3(np - vec3(0.0, uTime * 0.9, uTime * 0.3), 4.0) - 0.5) * 0.4;
+            }
+            Nw = normalize(up + (w - up * dot(w, up)) * 0.25 * wf * (1.0 + 2.0 * riverFoam));
         }
         float cosV = max(dot(Nw, V), 0.0);
         float fres = 0.02 + 0.98 * pow(1.0 - cosV, 5.0);
@@ -227,6 +271,8 @@ void main() {
         float spec = pow(max(dot(Rr, L), 0.0), shin) * (shin + 2.0) / (2.0 * PI) * 0.6;
         vec3 sky = amb * 3.0 + vec3(0.0);
         color = diffuse * (1.0 - fres) + (sky * fres + E * spec * fres * step(0.0, muSun));
+        if (riverFoam > 0.0) // foam scatters light like snow
+            color = mix(color, vec3(0.85) / PI * E * max(dot(up, L), 0.0) + vec3(0.85) * amb, riverFoam);
         if (ice > 0.0) {
             vec3 iceC = uIce * (0.85 + 0.15 * dnoise(np, 64.0));
             color = mix(color, iceC / PI * E * max(dot(up, L), 0.0) + iceC * amb, ice);
