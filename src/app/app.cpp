@@ -1166,7 +1166,7 @@ void App::runScript() {
                 attachToBody(i);
             }
         } else if (cmd == "cloudview") {
-            // cloudview <body> <cloud|rain|storm> <distance m> <altitude m> <pitch>: find the
+            // cloudview <body> <cloud|overcast|rain|snow|storm> <distance m> <altitude m> <pitch>: find the
             // strongest such weather on the day side and look at it from <distance> to its south
             int i;
             std::string kind;
@@ -1189,10 +1189,19 @@ void App::runScript() {
                         ll.push_back(dvec2(la, lo));
                     }
                 std::vector<vec4> w;
+                const PlanetMacro* mac = systemRenderer_->planets()->macro(b.id);
                 if (systemRenderer_->planets()->probeWeather(b, dirs, w)) {
                     double best = -1e9;
                     size_t bi = 0;
                     for (size_t k = 0; k < w.size(); k++) {
+                        if (kind == "snow") { // precipitation over freezing ground
+                            vec4 m0, m1;
+                            if (!mac) break;
+                            mac->sample(dvec3(dirs[k]), m0, m1);
+                            double s = (m1.x < -1.0f && m0.x > 0.0f) ? w[k].z : -1.0;
+                            if (s > best) { best = s; bi = k; }
+                            continue;
+                        }
                         // cloud: a broken cumulus field; overcast: the thickest cover.
                         double s = kind == "rain"       ? w[k].z
                                    : kind == "storm"    ? w[k].w + w[k].y * 0.1

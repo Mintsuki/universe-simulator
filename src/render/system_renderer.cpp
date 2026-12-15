@@ -376,4 +376,5 @@ void SystemRenderer::render(Renderer& r, const FrameView& v, World& w, int selec
 void SystemRenderer::renderPost(Renderer& r, const FrameView& v, World& w) {
     if (!w.system || !planets_) return;
     planets_->renderAtmospheres(r, v, *w.system, w.simTime);
+    planets_->renderPrecipitation(r, v, *w.system, w.simTime);
 }

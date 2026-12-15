@@ -139,6 +139,21 @@ void main() {
         float mu = dot(p / r, uSunDir);
         vec3 Ts = transmittanceToTop(r, mu);
         vec3 scat = (uBetaR * dR * pR + uBetaM * dM * pM) * Ts;
+        // Rain shafts below the cloud base: grey curtains, lit mostly by the sky
+        // since the cloud above shades them.
+        if (uHasClouds == 1 && uOpaqueDeck == 0 && r < uCloudR) {
+            vec3 pb = transpose(uBodyRot) * p;
+            vec4 Wr = textureLod(uClouds, pb / r, max(log2(t * 0.0013 / (uAtmR * 0.00153)), 0.0));
+            // Heavy rain: ~3e-4 /m, about 10 km visibility.
+            float rainExt = Wr.b * Wr.b * 3.5e-4 * smoothstep(uAtmR - 200.0, uCloudR, r + 300.0);
+            if (rainExt > 0.0) {
+                float overcast = smoothstep(0.3, 0.9, Wr.r);
+                vec3 skyL = skyAmbient(r, mu);
+                float grey = dot(skyL, vec3(0.3, 0.5, 0.2));
+                ext += vec3(rainExt);
+                scat += vec3(rainExt * 0.8) * (Ts * (1.0 - 0.9 * overcast) * 0.05 + vec3(grey) * (1.0 - 0.75 * overcast));
+            }
+        }
         vec3 stepT = exp(-ext * dt);
         // Integrate in-scattering analytically over the step.
         vec3 S = scat * (1.0 - stepT) / max(ext, vec3(1e-12));

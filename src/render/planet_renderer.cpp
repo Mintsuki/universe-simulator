@@ -20,6 +20,7 @@ bool PlanetRenderer::init(Renderer& r) {
     ok &= cloudVol_.loadGraphics("post/fullscreen.vert", "planet/clouds_volume.frag");
     ok &= cloudNoiseGen_.loadCompute("planet/cloud_noise.comp");
     ok &= probe_.loadCompute("planet/weather_probe.comp");
+    ok &= precip_.loadGraphics("planet/precip.vert", "planet/precip.frag");
 
     poolP_.create2DArray(65, 65, POOL, GL_RGBA32F);
     poolW_.create2DArray(65, 65, POOL, GL_R32F);
@@ -89,6 +90,7 @@ void PlanetRenderer::reload() {
     cloudVol_.reload();
     cloudNoiseGen_.reload();
     probe_.reload();
+    precip_.reload();
     cloudNoiseReady_ = false;
     // Regenerate all terrain with the new shaders.
     for (auto& [id, pg] : planets_) {
@@ -706,23 +708,104 @@ bool PlanetRenderer::probeWeather(const Body& b, const std::vector<vec3>& dirs, 
     return true;
 }
 
+void PlanetRenderer::renderPrecipitation(Renderer& r, const FrameView& v, const StarSystem& sys, double simTime) {
+    // The body whose cloud layer the camera is under or in.
+    int bi = -1;
+    for (size_t i = 0; i < sys.bodies.size(); i++) {
+        const Body& b = sys.bodies[i];
+        if (!b.alive || !b.atm.clouds || !isRocky(b.type) || b.atm.opaqueDeck) continue;
+        double alt = glm::length(v.camPos - sys.bodyPos((int)i)) - b.radius;
+        if (alt < b.atm.cloudHeight + b.atm.cloudThickness) bi = (int)i;
+    }
+    if (bi < 0) {
+        localWx_ = LocalWeather();
+        return;
+    }
+    const Body& b = sys.bodies[bi];
+    auto it = planets_.find(b.id);
+    if (it == planets_.end() || !it->second->cloudsReady || !it->second->macro) return;
+    PlanetGpu& pg = *it->second;
+    dquat q = b.orientation(simTime);
+    dvec3 camB = glm::inverse(q) * (v.camPos - sys.bodyPos(bi));
+    double camR = glm::length(camB);
+    dvec3 dirB = camB / camR;
+    if (localWx_.body != b.id || frame_ % 8 == 0) {
+        std::vector<vec4> w;
+        if (probeWeather(b, {vec3(dirB)}, w)) localWx_.w = w[0];
+        localWx_.body = b.id;
+        vec4 m0, m1;
+        pg.macro->sample(dirB, m0, m1);
+        double ground = pg.macro->height(dirB);
+        localWx_.groundTempC = (float)(m1.x - 6.5e-3 * (std::max(ground, 0.0) - std::max((double)m0.x, 0.0)));
+        localWx_.belowBase = camR - b.radius < b.atm.cloudHeight;
+    }
+    float precip = localWx_.w.z;
+    bool snow = localWx_.groundTempC < 0.5f;
+    if (const char* f = getenv("FORCE_PRECIP")) { // testing: "rain" or "snow"
+        precip = 0.8f;
+        snow = std::string(f) == "snow";
+    }
+    if (precip < 0.04f || !localWx_.belowBase || getenv("NO_PRECIP")) return;
+
+    // Light on a flake or drop: sun (shaded by the cloud deck) and sky.
+    dvec3 sunDir;
+    double E = sys.irradiance(b.pos, &sunDir) * W_TO_SCENE;
+    double mu = glm::dot(glm::normalize(v.camPos - sys.bodyPos(bi)), sunDir);
+    double cover = localWx_.w.x;
+    double direct = E * std::max(mu, 0.0) * (1.0 - 0.9 * cover);
+    double amb = E * 0.12 * (1.0 - 0.5 * cover) * std::clamp(mu * 4.0 + 0.5, 0.0, 1.0);
+    // Drops refract the bright sky above, so they show brighter than the background.
+    vec3 light = snow ? vec3((float)(0.8 * (direct / PI + amb))) : vec3((float)(1.6 * amb + 0.08 * direct / PI));
+
+    if (!emptyVao_) glGenVertexArrays(1, &emptyVao_);
+    r.bindSceneFbo();
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_GREATER);
+    glDepthMask(GL_FALSE);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    precip_.use();
+    const float box = 40.0f;
+    precip_.set("uBodyRot", mat3(glm::mat3_cast(q)));
+    precip_.set("uCamMod", vec3(glm::mod(camB, dvec3(box))));
+    precip_.set("uUpB", vec3(dirB));
+    dvec3 east = glm::normalize(glm::cross(dvec3(0, 0, 1), dirB));
+    precip_.set("uWindB", vec3(east * (snow ? 1.5 : 3.0)));
+    precip_.set("uFall", snow ? 1.2f : 9.0f);
+    precip_.set("uBox", box);
+    precip_.set("uTime", (float)std::fmod(v.time, 1000.0));
+    precip_.set("uStreak", 0.05f);
+    precip_.set("uSnow", snow ? 1 : 0);
+    precip_.set("uLight", light);
+    precip_.set("uAlpha", snow ? 0.9f : 0.6f);
+    int count = (int)(std::min(precip, 1.0f) * (snow ? 9000.0f : 14000.0f));
+    glBindVertexArray(emptyVao_);
+    glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, count);
+    glBindVertexArray(0);
+    glDisable(GL_BLEND);
+    glDepthMask(GL_TRUE);
+}
+
 void PlanetRenderer::ensureCloudTargets(int w, int h) {
     int cw = std::max(w / 2, 1), ch = std::max(h / 2, 1);
     if (cw == cloudW_ && ch == cloudH_) return;
     cloudW_ = cw;
     cloudH_ = ch;
-    cloudCol_.create2D(cw, ch, GL_RGBA16F);
-    cloudCol_.filter(GL_LINEAR, GL_LINEAR);
-    cloudCol_.wrap(GL_CLAMP_TO_EDGE);
-    cloudDist_.create2D(cw, ch, GL_R32F);
-    cloudDist_.filter(GL_NEAREST, GL_NEAREST);
-    cloudDist_.wrap(GL_CLAMP_TO_EDGE);
-    cloudFbo_.create();
-    cloudFbo_.attach(GL_COLOR_ATTACHMENT0, cloudCol_);
-    cloudFbo_.attach(GL_COLOR_ATTACHMENT1, cloudDist_);
-    GLenum bufs[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
-    glDrawBuffers(2, bufs);
-    cloudFbo_.complete();
+    for (int k = 0; k < 2; k++) {
+        cloudCol_[k].create2D(cw, ch, GL_RGBA16F);
+        cloudCol_[k].filter(GL_LINEAR, GL_LINEAR);
+        cloudCol_[k].wrap(GL_CLAMP_TO_EDGE);
+        cloudDist_[k].create2D(cw, ch, GL_R32F);
+        cloudDist_[k].filter(GL_NEAREST, GL_NEAREST);
+        cloudDist_[k].wrap(GL_CLAMP_TO_EDGE);
+        cloudFbo_[k].create();
+        cloudFbo_[k].attach(GL_COLOR_ATTACHMENT0, cloudCol_[k]);
+        cloudFbo_[k].attach(GL_COLOR_ATTACHMENT1, cloudDist_[k]);
+        GLenum bufs[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+        glDrawBuffers(2, bufs);
+        cloudFbo_[k].complete();
+    }
+    cloudPrev_ = CloudHistory(); // no valid history after a resize
 }
 
 void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const StarSystem& sys, double simTime) {
@@ -808,7 +891,12 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
                 }
             }
             ensureCloudTargets(v.width, v.height);
-            cloudFbo_.bind();
+            int prev = cloudCur_;
+            cloudCur_ = 1 - cloudCur_;
+            mat3 bodyRot = mat3(glm::mat3_cast(b.orientation(simTime)));
+            vec3 centerRel = vec3(sys.bodyPos(it.idx) - v.camPos);
+            bool history = cloudPrev_.body == b.id && cloudPrev_.frame + 1 == frame_ && !getenv("NO_CLOUD_TAA");
+            cloudFbo_[cloudCur_].bind();
             GLenum bufs[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
             glDrawBuffers(2, bufs);
             glViewport(0, 0, cloudW_, cloudH_);
@@ -839,7 +927,21 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
             cloudVol_.set("uWeatherTexelM", (float)(b.radius * PI * 0.5 / 1024.0));
             cloudVol_.set("uFlash", 0.0f);
             cloudVol_.set("uFlashPos", vec3(0.0f));
+            cloudVol_.set("uHistory", history ? 1 : 0);
+            cloudVol_.set("uPrevCol", 2);
+            cloudVol_.set("uPrevDist", 3);
+            cloudCol_[prev].bind(2);
+            cloudDist_[prev].bind(3);
+            cloudVol_.set("uPrevViewProj", cloudPrev_.viewProj);
+            cloudVol_.set("uPrevBodyRot", cloudPrev_.bodyRot);
+            cloudVol_.set("uPrevCenterRel", cloudPrev_.centerRel);
+            cloudVol_.set("uFrame", (int)(frame_ % 1024));
             r.drawFullscreen();
+            cloudPrev_.body = b.id;
+            cloudPrev_.frame = frame_;
+            cloudPrev_.viewProj = v.viewProj;
+            cloudPrev_.bodyRot = bodyRot;
+            cloudPrev_.centerRel = centerRel;
             r.bindColorOnlyFbo();
             glEnable(GL_BLEND);
             glBlendFunc(GL_ONE, GL_SRC1_COLOR);
@@ -849,8 +951,8 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
         atmo_.set("uCloudVol", 8);
         atmo_.set("uCloudDist", 9);
         if (vol) {
-            cloudCol_.bind(8);
-            cloudDist_.bind(9);
+            cloudCol_[cloudCur_].bind(8);
+            cloudDist_[cloudCur_].bind(9);
         }
         atmo_.set("uHasClouds", clouds ? 1 : 0);
         atmo_.set("uCloudR", (float)(b.radius + b.atm.cloudHeight));

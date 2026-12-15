@@ -27,6 +27,13 @@ uniform int uSteps;
 uniform float uDensity;       // extinction (1/m) of the densest cloud
 uniform float uPxAngle;       // radians per full-resolution pixel
 uniform float uWeatherTexelM; // weather map texel size on the ground (m)
+uniform int uHistory;         // previous frame's result is valid
+uniform sampler2D uPrevCol;
+uniform sampler2D uPrevDist;
+uniform mat4 uPrevViewProj;   // previous frame (rotation-only view, camera at origin)
+uniform mat3 uPrevBodyRot;
+uniform vec3 uPrevCenterRel;
+uniform int uFrame;
 uniform float uFlash;         // lightning: current flash strength (0 = none)
 uniform vec3 uFlashPos;       // flash position, body frame (m)
 
@@ -46,6 +53,7 @@ float remap(float v, float lo, float hi, float nlo, float nhi) {
 
 vec3 gWind = vec3(0.0);
 float gFoot = 1.0; // pixel footprint (m) at the current sample
+float gRain = 0.0; // precipitation at the last density sample
 
 // Cloud density 0..1 at a body-frame point; detail 0..1 erodes the edges.
 float cloudDensity(vec3 pb, float r, float detail) {
@@ -53,6 +61,7 @@ float cloudDensity(vec3 pb, float r, float detail) {
     if (hf <= 0.0 || hf >= 1.0) return 0.0;
     vec4 W = textureLod(uWeather, pb / r, max(log2(gFoot / uWeatherTexelM), 0.0));
     float cov = W.r;
+    gRain = W.b;
     if (cov < 0.03) return 0.0;
     float type = W.g;
     // Stratus: a low flat sheet; cumulus: mid height, rounded; cumulonimbus: the
@@ -133,7 +142,8 @@ void main() {
 
     int N = uSteps;
     float seg = t1 - t0;
-    float jitter = interleavedGradientNoise(gl_FragCoord.xy);
+    // A different jitter every frame; the temporal blend below averages them.
+    float jitter = fract(interleavedGradientNoise(gl_FragCoord.xy) + float(uFrame) * 0.61803399);
     vec3 L = vec3(0.0);
     float T = 1.0;
     float wsum = 0.0, tsum = 0.0;
@@ -154,7 +164,9 @@ void main() {
         // (a volume would only alias at that distance).
         float d = cloudDensity(pb, r, detail) * (1.0 - smoothstep(80000.0, 300000.0, t));
         if (d < 0.002) continue;
-        float sigma = d * uDensity;
+        // Raining clouds are denser and darker underneath.
+        float rain = gRain;
+        float sigma = d * uDensity * (1.0 + 1.5 * rain);
         // Optical depth towards the sun (coarse density, growing steps).
         float od = 0.0;
         float ls = uCloudThick * 0.04;
@@ -174,7 +186,7 @@ void main() {
         // Powder: dark edges facing the sun where little light has scattered in yet.
         float powder = 1.0 - exp(-sigma * 400.0);
         float hf = (r - Rb) / uCloudThick;
-        vec3 amb = skyAmbient(r, mu) * mix(0.5, 1.0, hf) + vec3(0.002) * smoothstep(-0.1, 0.1, mu);
+        vec3 amb = (skyAmbient(r, mu) * mix(0.5, 1.0, hf) + vec3(0.002) * smoothstep(-0.1, 0.1, mu)) * (1.0 - 0.5 * rain);
         vec3 S = uCloudColor * (Tsun * direct * mix(0.6, 1.0, powder) * 2.4 + amb);
         // Lightning: storm cells light up from inside.
         if (uFlash > 0.0) {
@@ -190,4 +202,28 @@ void main() {
     }
     if (wsum > 1e-4) outDist = tsum / wsum;
     outCloud = vec4(L, T);
+
+    // Temporal accumulation: find where this cloud point was last frame (through
+    // the body frame, as clouds turn with the planet) and blend with the history
+    // there when it saw a cloud at about the same distance.
+    if (uHistory == 1) {
+        float tRef = outDist < 1e29 ? outDist : t1;
+        vec3 pb = toBody * (ro + rd * tRef);
+        vec3 prevRel = uPrevBodyRot * pb + uPrevCenterRel;
+        vec4 pc = uPrevViewProj * vec4(prevRel, 1.0);
+        if (pc.w > 0.0) {
+            vec2 puv = pc.xy / pc.w * 0.5 + 0.5;
+            if (all(greaterThan(puv, vec2(0.0))) && all(lessThan(puv, vec2(1.0)))) {
+                vec4 hc = texture(uPrevCol, puv);
+                float hd = texture(uPrevDist, puv).r;
+                float expect = length(prevRel);
+                bool both = hd < 1e29 && outDist < 1e29;
+                bool none = hd > 1e29 && outDist > 1e29;
+                if (none || (both && abs(hd - expect) < expect * 0.1 + 200.0)) {
+                    outCloud = mix(outCloud, hc, 0.85);
+                    if (both) outDist = mix(outDist, hd, 0.5);
+                }
+            }
+        }
+    }
 }

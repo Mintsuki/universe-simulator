@@ -58,6 +58,16 @@ public:
     void renderBody(Renderer& r, const FrameView& v, const StarSystem& sys, int index, double simTime,
                     const vec3& lightDir, float irradiance, const vec3& lightColor);
     void renderAtmospheres(Renderer& r, const FrameView& v, const StarSystem& sys, double simTime);
+    // Rain or snow around the camera when it is below precipitating clouds.
+    void renderPrecipitation(Renderer& r, const FrameView& v, const StarSystem& sys, double simTime);
+    // Weather where the camera is (updated every few frames).
+    struct LocalWeather {
+        uint64_t body = 0;
+        vec4 w{0.0f};       // cover, type, precipitation, storm
+        float groundTempC = 15.0f;
+        bool belowBase = false;
+    };
+    const LocalWeather& localWeather() const { return localWx_; }
     double surfaceHeight(const Body& b, const dvec3& dirBody);
     const PlanetMacro* macro(uint64_t id) const {
         auto it = planets_.find(id);
@@ -88,12 +98,25 @@ private:
     std::unordered_map<uint64_t, std::unique_ptr<PlanetGpu>> planets_;
     Shader gen_, shade_, terrain_, lutGen_, atmo_, cloudGen_, cloudVol_, cloudNoiseGen_, probe_;
     GLuint probeIn_ = 0, probeOut_ = 0;
+    Shader precip_;
+    GLuint emptyVao_ = 0;
+    LocalWeather localWx_;
     size_t probeCap_ = 0;
     // Volumetric clouds: tileable noise, and half-resolution targets (light and
     // transmittance, distance) that the atmosphere pass composites.
-    Texture cloudNoise_, cloudCol_, cloudDist_;
-    Framebuffer cloudFbo_;
+    // Two sets, alternating: each frame blends with the previous one (temporal
+    // accumulation of the jittered march).
+    Texture cloudNoise_, cloudCol_[2], cloudDist_[2];
+    Framebuffer cloudFbo_[2];
+    int cloudCur_ = 0;
     int cloudW_ = 0, cloudH_ = 0;
+    struct CloudHistory {
+        uint64_t body = 0;
+        uint32_t frame = 0;
+        mat4 viewProj{1.0f};
+        mat3 bodyRot{1.0f};
+        vec3 centerRel{0.0f};
+    } cloudPrev_;
     bool cloudNoiseReady_ = false;
     void ensureCloudTargets(int w, int h);
     static constexpr int POOL = 1536;
