@@ -23,13 +23,41 @@ struct RiverSeg {
     float meander = 0;   // meander amplitude (m)
     int halfWaves = 1;   // meander half-waves along the segment (offset 0 at both ends)
     float side = 1;      // which way the first bend goes (carries on downstream)
+    float band0 = 0, band1 = 0; // half-width (m) of the land a delta distributary builds,
+                         // or of the wetland an inland delta floods, at the ends
+    int kind = 0;        // RiverKind
+    float sink = 0;      // radius (m) of a sinkhole the river vanishes into at p1
     uint32_t seed;
+};
+
+enum RiverKind : int {
+    RIVER_CHANNEL = 0,   // an ordinary river
+    RIVER_DELTA = 1,     // delta distributary: builds a low plain into the sea or a lake
+    RIVER_WETLAND = 2,   // inland delta: spreads into marsh and pools and dries up
+    RIVER_DRY = 3,       // dry wash below a river that dried up
+    RIVER_KARST = 4,     // dry valley above an underground karst river
+};
+
+// How a river ends (for the riverend script command and statistics).
+enum RiverEnd : int {
+    END_ESTUARY = 0, END_DELTA_LOBATE, END_DELTA_BIRDSFOOT, END_DELTA_CUSPATE, END_DELTA_TIDAL,
+    END_LAKE_DELTA, END_SALT_LAKE, END_SALT_PAN, END_INLAND_DELTA, END_DRIES_UP, END_SINKHOLE, END_COUNT
+};
+const char* riverEndName(int e);
+
+struct RiverMouth {
+    int end;             // RiverEnd
+    dvec3 at;            // where it happens (unit direction)
+    dvec3 axis;          // downstream direction there (unit tangent)
+    float width;         // river width arriving (m)
+    float size;          // extent of the delta, fan or wash (m)
 };
 
 struct GpuRiverSeg {     // std430 layout used by the chunk generator
     vec4 a;              // xyz: start offset from chunk centre direction, w: width (m)
     vec4 b;              // xyz: end offset, w: width
     vec4 lv;             // x, y: water level at the ends; z, w: distance along the river in widths
+    vec4 ex;             // x, y: delta / wetland band at the ends (m); z: kind; w: sinkhole radius at b (m)
 };
 
 class PlanetMacro {
@@ -47,7 +75,9 @@ public:
     // Interleaved RGBA, (6 * S * S) texels each, with PAD texels of border per face.
     std::vector<float> d0; // elevation, water level, lake mask, river flow
     std::vector<float> d1; // temperature C, moisture, roughness, extra
+    std::vector<float> d2; // salt (brine lakes, salt pans), marsh, karst, unused
     std::vector<RiverSeg> rivers;
+    std::vector<RiverMouth> mouths;
     std::vector<std::vector<uint32_t>> bins; // [face * NB * NB]
     // Ground (or sea) level for weather: 6 GL cube faces of ELEV_N^2, metres, the
     // coarse relief max-filtered and smoothed, so cloud bases can follow highlands.
@@ -71,12 +101,15 @@ public:
     mutable std::vector<GpuRiverSeg> riverCache;
 
     size_t idx(int f, int x, int y) const { return ((size_t)f * S + (y + PAD)) * S + (x + PAD); }
-    // Bicubic B-spline sample of both maps at a body-frame direction.
+    // Bicubic B-spline sample of the maps at a body-frame direction.
     void sample(const dvec3& dir, vec4& o0, vec4& o1) const;
+    void sample(const dvec3& dir, vec4& o0, vec4& o1, vec4& o2) const;
     // Terrain height (m above datum) with full detail, and the water level there.
     // Surface height (m above the datum) as the chunk generator makes it. rivers:
     // include channels and valleys (slower; off for coarse bounds).
-    double height(const dvec3& dir, double* water = nullptr, float texelM = 0.0f, int kLimit = 99, bool rivers = true) const;
+    // surfClass: + salt or pale sediment, - marsh (as the shading gets it).
+    double height(const dvec3& dir, double* water = nullptr, float texelM = 0.0f, int kLimit = 99, bool rivers = true,
+                  float* surfClass = nullptr) const;
     // River sub-segments relevant to a chunk, as offsets from centerDir.
     // subdivChunk: chunk size (m) whose meander subdivision to use; < 0: this region's.
     void chunkRivers(int face, double a0, double a1, double b0, double b1, double texelM, const dvec3& centerDir,

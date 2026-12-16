@@ -53,7 +53,7 @@ float dnoise(vec3 np, float L) { return texture(uNoise3D, np / (L * 16.0)).r; }
 vec3 dnoise3(vec3 np, float L) { return texture(uNoise3D, np / (L * 16.0)).rgb; }
 
 vec3 landAlbedo(float temp, float moist, float extra, float crater, float wet, float sand, float slope, float h,
-                float rough, vec3 np, float dist, vec3 up, vec3 pa, float steep, float volc) {
+                float rough, vec3 np, float dist, vec3 up, vec3 pa, float steep, float volc, float cls) {
     float n1 = dnoise(np, 64.0), n2 = dnoise(np, 16.0), n3 = dnoise(np, 4.0);
     float fine = mix(0.5, n3, 1.0 - smoothstep(300.0, 1500.0, dist));
     float mid = mix(0.5, n2, 1.0 - smoothstep(1500.0, 8000.0, dist));
@@ -86,7 +86,10 @@ vec3 landAlbedo(float temp, float moist, float extra, float crater, float wet, f
             c = mix(c, vc, veg);
         }
         // Beaches near sea level.
-        if (uLiquid == 1) c = mix(c, uSand * (0.95 + var * 0.3), (1.0 - smoothstep(1.0, 4.0 + var * 4.0, h)) * (1.0 - smoothstep(0.1, 0.25, slope)));
+        // (Not on the marshy plains of deltas, which lie just as low.)
+        if (uLiquid == 1)
+            c = mix(c, uSand * (0.95 + var * 0.3), (1.0 - smoothstep(1.0, 4.0 + var * 4.0, h)) * (1.0 - smoothstep(0.1, 0.25, slope)) *
+                                                   (1.0 - smoothstep(0.0, 0.3, -cls)) * (1.0 - wet));
     } else if (uType == 5) { // desert
         c = mix(rock, uSand * (0.9 + var * 0.4), clamp(sand + 0.25 - slope, 0.0, 1.0));
         c *= 0.9 + crater * 0.15;
@@ -108,6 +111,23 @@ vec3 landAlbedo(float temp, float moist, float extra, float crater, float wet, f
         c = mix(rock, uRock2, smoothstep(0.3, 0.7, extra + var));
     } else if (uType == 11) { // titan
         c = mix(rock, uSand, clamp(sand * 1.2 + var * 0.3, 0.0, 1.0));
+    }
+    // Salt crust and pale sediment (salt pans, the shores of brine lakes, dry
+    // washes), and marsh.
+    if (cls > 0.05) {
+        float k = smoothstep(0.08, 0.9, cls);
+        vec3 pale = mix(uSand, vec3(0.78, 0.74, 0.66), 0.5) * (0.92 + var * 0.3);
+        // Salt polygons: a net of low ridges, close up.
+        float ridges = (1.0 - smoothstep(0.012, 0.04, abs(dnoise(np, 12.0) - 0.5))) * (1.0 - smoothstep(200.0, 1500.0, dist));
+        vec3 crust = vec3(0.93, 0.93, 0.92) * (0.96 + var * 0.1) * (1.0 - 0.15 * ridges);
+        c = mix(c, mix(pale, crust, smoothstep(0.5, 0.9, cls)), k);
+    } else if (cls < -0.05) {
+        float k = smoothstep(0.08, 0.7, -cls);
+        // Reeds and sedge in tussocks, or bare mud on lifeless worlds.
+        vec3 reeds = mix(uVeg * vec3(1.05, 1.3, 0.75) + vec3(0.02, 0.035, 0.0), uVeg * vec3(0.7, 0.75, 0.45), 0.4 + 0.8 * (mid - 0.5));
+        reeds *= 0.85 + 0.5 * (fine - 0.5) + 0.3 * (coarse - 0.5);
+        if (uLife != 1) reeds = vec3(0.12, 0.11, 0.08) * (0.9 + var * 0.3);
+        c = mix(c, reeds, k * 0.9);
     }
     // Rock shows through on steep slopes.
     float rockAmt = smoothstep(0.3, 0.55, slope);
@@ -145,7 +165,8 @@ void main() {
     vec3 uvl = vTex;
     vec4 P = texture(uPoolP, uvl);
     float h = P.w;
-    float water = texture(uPoolW, uvl).r;
+    vec2 wc = texture(uPoolW, uvl).rg;
+    float water = wc.x, cls = wc.y;
     vec4 nr = texture(uPoolN, uvl);
     vec4 M = texture(uPoolM, uvl);
     vec4 M2 = texture(uPoolM2, uvl);
@@ -254,6 +275,13 @@ void main() {
         vec3 deep = uLiquidColor;
         vec3 shallow = uLiquid == 1 ? mix(uLiquidColor, vec3(0.1, 0.35, 0.38), 0.6) : uLiquidColor * 1.6;
         vec3 base = mix(shallow, deep, 1.0 - exp(-depth / 18.0));
+        if (uLiquid == 1 && cls > 0.3) {
+            // Brine: milky turquoise, the white salt bed showing through the shallows.
+            vec3 brine = mix(vec3(0.55, 0.72, 0.68), vec3(0.16, 0.42, 0.45), 1.0 - exp(-depth / 6.0));
+            base = mix(base, brine, smoothstep(0.3, 0.8, cls));
+        } else if (uLiquid == 1 && cls < -0.3) {
+            base = mix(base, vec3(0.05, 0.05, 0.025), smoothstep(0.3, 0.8, -cls) * 0.7); // tea-coloured marsh pools
+        }
         float ice = (uLiquid == 1 || uLiquid == 2) ? smoothstep(-1.0, -4.0, temp) : 0.0;
         if (uLiquid == 3) {
             // Molten rock: dark crust floating on glowing lava.
@@ -279,7 +307,7 @@ void main() {
             color = mix(color, iceC / PI * E * max(dot(up, L), 0.0) + iceC * amb, ice);
         }
     } else {
-        vec3 alb = landAlbedo(temp, moist, extra, crater, wet, sand, slope, h, rough, np, dist, up, posAbs, steep, volc);
+        vec3 alb = landAlbedo(temp, moist, extra, crater, wet, sand, slope, h, rough, np, dist, up, posAbs, steep, volc, cls);
         // Wet soil near rivers, and anything rained on, is darker.
         alb *= (1.0 - 0.25 * wet * float(uLiquid == 1)) * (1.0 - 0.35 * rainWet);
         float ndl = max(dot(N, L), 0.0) * smoothstep(-0.05, 0.05, muSun);
@@ -310,7 +338,7 @@ void main() {
         vec3 dc = vec3(0.0);
         if (uDebug == 1) dc = mix(vec3(0.6, 0.3, 0.1), vec3(0.1, 0.4, 1.0), moist);
         else if (uDebug == 2) dc = mix(vec3(0.1, 0.2, 1.0), vec3(1.0, 0.2, 0.05), clamp((temp + 30.0) / 70.0, 0.0, 1.0));
-        else if (uDebug == 3) dc = isWater ? vec3(0.0, 0.1, 0.4) : landAlbedo(temp, moist, extra, crater, wet, sand, slope, h, rough, np, dist, up, posAbs, steep, volc);
+        else if (uDebug == 3) dc = isWater ? vec3(0.0, 0.1, 0.4) : landAlbedo(temp, moist, extra, crater, wet, sand, slope, h, rough, np, dist, up, posAbs, steep, volc, cls);
         else if (uDebug == 4) dc = N * 0.5 + 0.5;
         else if (uDebug == 5) dc = isWater ? vec3(0.0, 0.0, 0.3) : vec3(fract(h / 500.0), clamp(h / 5000.0, 0.0, 1.0), wet);
         else if (uDebug == 6) {

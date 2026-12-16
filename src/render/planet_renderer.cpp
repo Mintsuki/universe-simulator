@@ -26,7 +26,7 @@ bool PlanetRenderer::init(Renderer& r) {
     ok &= bolt_.loadGraphics("planet/bolt.vert", "planet/bolt.frag");
 
     poolP_.create2DArray(65, 65, POOL, GL_RGBA32F);
-    poolW_.create2DArray(65, 65, POOL, GL_R32F);
+    poolW_.create2DArray(65, 65, POOL, GL_RG32F); // water level, surface class
     poolN_.create2DArray(65, 65, POOL, GL_RGBA8_SNORM);
     poolM_.create2DArray(65, 65, POOL, GL_RGBA8);
     poolM2_.create2DArray(65, 65, POOL, GL_RGBA8);
@@ -185,6 +185,10 @@ void PlanetRenderer::upload(PlanetGpu& pg) {
     pg.macro1.create2DArray(m.S, m.S, 6, GL_RGBA16F);
     pg.macro1.filter(GL_NEAREST, GL_NEAREST);
     glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, m.S, m.S, 6, GL_RGBA, GL_FLOAT, m.d1.data());
+    pg.macro2.create2DArray(m.S, m.S, 6, GL_RGBA16F);
+    pg.macro2.filter(GL_NEAREST, GL_NEAREST);
+    if (m.d2.empty()) m.d2.assign(m.d0.size(), 0.0f);
+    glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, m.S, m.S, 6, GL_RGBA, GL_FLOAT, m.d2.data());
     {
         const int E = PlanetMacro::ELEV_N;
         pg.elevCube.createCube(E, GL_R16F);
@@ -348,8 +352,10 @@ void PlanetRenderer::generate(Renderer& r, PlanetGpu& pg, const Body& b, Terrain
     gen_.set("uLiquid", b.surf.liquid != 0 && b.surf.waterFraction > 0 ? b.surf.liquid : 0);
     gen_.set("uMacro0", 0);
     gen_.set("uMacro1", 1);
+    gen_.set("uMacro2", 2);
     pg.macro0.bind(0);
     pg.macro1.bind(1);
+    pg.macro2.bind(2);
     gen_.set("uMacroN", m.N);
     gen_.set("uRiverCount", (int)rivers.size());
     gen_.set("uTexelM", (float)texelM);
@@ -368,7 +374,7 @@ void PlanetRenderer::generate(Renderer& r, PlanetGpu& pg, const Body& b, Terrain
     shade_.set("uType", m.shape.type);
     for (int i = 0; i < 3; i++) glBindImageTexture(i, scratch_[i].id, 0, GL_FALSE, sl, GL_READ_ONLY, GL_RGBA32F);
     glBindImageTexture(3, poolP_.id, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_RGBA32F);
-    glBindImageTexture(4, poolW_.id, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_R32F);
+    glBindImageTexture(4, poolW_.id, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_RG32F);
     glBindImageTexture(5, poolN_.id, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_RGBA8_SNORM);
     glBindImageTexture(6, poolM_.id, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_RGBA8);
     glBindImageTexture(7, poolM2_.id, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_RGBA8);

@@ -70,27 +70,40 @@ static glsl::PlanetShape conv(const Shape& s) {
 }
 
 vec4 surfaceRelief(const OctaveSet& o, const Shape& s, float elev, float rough, float moist, float sand, int kEnd,
-                   float texelM, float valley) {
+                   float texelM, float valley, float flat, float karst) {
     glsl::tlOct = &o;
-    return glsl::surfaceRelief(conv(s), elev, rough, moist, sand, kEnd, texelM, valley);
+    return glsl::surfaceRelief(conv(s), elev, rough, moist, sand, kEnd, texelM, valley, flat, karst);
 }
 
 static glsl::RiverHit toG(const RiverHit& h) {
     glsl::RiverHit g;
     g.a = h.a;
     g.b = h.b;
+    g.c = h.c;
+    g.d = h.d;
     return g;
 }
-RiverHit riverNearest(const RiverHit& best, vec3 q, vec3 up, vec4 a, vec4 b, vec4 lv, float radius) {
-    glsl::RiverHit g = glsl::riverNearest(toG(best), q, up, a, b, lv, radius);
+RiverHit riverNearest(const RiverHit& best, vec3 q, vec3 up, vec4 a, vec4 b, vec4 lv, vec4 ex, float radius, float bandScale) {
+    glsl::RiverHit g = glsl::riverNearest(toG(best), q, up, a, b, lv, ex, radius, bandScale);
     RiverHit r;
     r.a = g.a;
     r.b = g.b;
+    r.c = g.c;
+    r.d = g.d;
     return r;
 }
 float riverValley(const RiverHit& best) { return glsl::riverValley(toG(best)); }
-vec3 riverCarve(float h, float water, float macroElev, const RiverHit& best, float plateauFrac, bool liquid) {
-    return glsl::riverCarve(h, water, macroElev, toG(best), plateauFrac, liquid);
+vec4 riverCarve(float h, float water, float macroElev, const RiverHit& best, float plateauFrac, bool liquid, float pond,
+                float texelM) {
+    return glsl::riverCarve(h, water, macroElev, toG(best), plateauFrac, liquid, pond, texelM);
+}
+float riverBandScale(const OctaveSet& o, const Shape& s) {
+    glsl::tlOct = &o;
+    return glsl::riverBandScale(conv(s));
+}
+float pondMask(const OctaveSet& o, const Shape& s, float texelM) {
+    glsl::tlOct = &o;
+    return glsl::pondMask(conv(s), texelM);
 }
 
 vec2 craterHeight(const OctaveSet& o, const Shape& s, int kStart, int kEnd, float texelM) {

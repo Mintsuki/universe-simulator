@@ -9,7 +9,7 @@ const float PI = 3.14159265358979;
 
 layout(rgba32f, binding = 0) uniform writeonly image2D oPos;  // xyz: position rel. chunk ref (m), w: height
 layout(rgba32f, binding = 1) uniform writeonly image2D oMat;  // water level, temperature, moisture, roughness
-layout(rgba32f, binding = 2) uniform writeonly image2D oMat2; // extra, crater mask, river wetness, packed masks
+layout(rgba32f, binding = 2) uniform writeonly image2D oMat2; // extra, crater mask, packed wetness + surface class, packed masks
 
 layout(std430, binding = 3) readonly buffer Rivers { vec4 rv[]; };
 
@@ -43,6 +43,7 @@ uniform int uGeoDebug;
 
 uniform sampler2DArray uMacro0;
 uniform sampler2DArray uMacro1;
+uniform sampler2DArray uMacro2; // salt, marsh, karst
 uniform int uMacroN;
 uniform int uRiverCount;
 uniform float uTexelM;     // chunk texel size in metres
@@ -65,7 +66,7 @@ vec4 bsw(float t) {
     return vec4(1.0 - 3.0 * t + 3.0 * t2 - t3, 4.0 - 6.0 * t2 + 3.0 * t3, 1.0 + 3.0 * t + 3.0 * t2 - 3.0 * t3, t3) / 6.0;
 }
 
-void macroSample(vec2 ab, out vec4 m0, out vec4 m1) {
+void macroSample(vec2 ab, out vec4 m0, out vec4 m1, out vec4 m2) {
     vec2 x = (ab + 1.0) * 0.5 * float(uMacroN) - 0.5;
     vec2 ixf = floor(x);
     vec2 f = x - ixf;
@@ -73,6 +74,7 @@ void macroSample(vec2 ab, out vec4 m0, out vec4 m1) {
     vec4 wx = bsw(f.x), wy = bsw(f.y);
     m0 = vec4(0.0);
     m1 = vec4(0.0);
+    m2 = vec4(0.0);
     int S = uMacroN + 2 * PAD;
     for (int j = 0; j < 4; j++) {
         for (int i = 0; i < 4; i++) {
@@ -80,6 +82,7 @@ void macroSample(vec2 ab, out vec4 m0, out vec4 m1) {
             float w = wx[i] * wy[j];
             m0 += w * texelFetch(uMacro0, ivec3(tc, uFace), 0);
             m1 += w * texelFetch(uMacro1, ivec3(tc, uFace), 0);
+            m2 += w * texelFetch(uMacro2, ivec3(tc, uFace), 0);
         }
     }
 }
@@ -101,8 +104,8 @@ void main() {
         gOff = normalize(cp) - uDir0;
     }
 
-    vec4 m0, m1;
-    macroSample(ab, m0, m1);
+    vec4 m0, m1, m2;
+    macroSample(ab, m0, m1, m2);
     PlanetShape P;
     P.radius = uRadius;
     P.mountainHeight = uMountainHeight;
@@ -121,14 +124,17 @@ void main() {
     // channel follows the drainage rather than cutting through every bump.
     RiverHit river = riverStart();
     vec3 upDir = normalize(uDir0 + gOff);
-    for (int i = 0; i < uRiverCount; i++) river = riverNearest(river, gOff, upDir, rv[i * 3], rv[i * 3 + 1], rv[i * 3 + 2], uRadius);
+    float bandScale = riverBandScale(P);
+    for (int i = 0; i < uRiverCount; i++)
+        river = riverNearest(river, gOff, upDir, rv[i * 4], rv[i * 4 + 1], rv[i * 4 + 2], rv[i * 4 + 3], uRadius, bandScale);
     float valley = riverValley(river);
 
     float rough = m1.z;
     int kE = uGenDebug >= 100 ? min(uKEnd, uGenDebug - 100) : uKEnd;
     // Desert and Titan dunes; the shade pass derives the same value for shading.
     float sand = (uType == 5 || uType == 11) ? clamp(m1.w * 1.5 - 0.2, 0.0, 1.0) : 0.0;
-    vec4 rel = uGenDebug == 1 ? vec4(0.0) : surfaceRelief(P, m0.x, rough, m1.y, sand, kE, uTexelM, valley);
+    float panFlat = smoothstep(0.3, 0.7, m2.x); // salt pans
+    vec4 rel = uGenDebug == 1 ? vec4(0.0) : surfaceRelief(P, m0.x, rough, m1.y, sand, kE, uTexelM, valley, panFlat, m2.z);
     float h = m0.x + rel.x;
     vec2 cr = craterHeight(P, uKMacro, uKEnd, uTexelM);
     h += cr.x;
@@ -136,16 +142,20 @@ void main() {
     float water = uLiquid != 0 ? 0.0 : -1e6;
     if (m0.z > 0.5) water = max(water, m0.y);
 
-    vec3 carved = riverCarve(h, water, m0.x, river, rel.w, uLiquid != 0);
+    vec4 carved = riverCarve(h, water, m0.x, river, rel.w, uLiquid != 0, pondMask(P, uTexelM), uTexelM);
     h = carved.x;
     water = carved.y;
     float wet = carved.z;
+    // Surface class: + pale sediment / salt crust (or brine), - marsh.
+    float cls = clamp(m2.x - m2.y + carved.w, -1.0, 1.0);
 
     float temp = m1.x - 6.5e-3 * (max(h, 0.0) - max(m0.x, 0.0));
     vec3 dir0R = uDir0;
     vec3 pos = dir0R * h + gOff * (uRadius + h);
     imageStore(oPos, gid, vec4(pos, h));
     imageStore(oMat, gid, vec4(water, temp, m1.y, rough));
-    // w packs the steep-rock and volcanic masks (8 bits each); sand is rederived later.
-    imageStore(oMat2, gid, vec4(m1.w, cr.y, wet, floor(clamp(rel.y, 0.0, 1.0) * 255.0 + 0.5) + floor(clamp(rel.z, 0.0, 1.0) * 255.0 + 0.5) / 256.0));
+    // z packs wetness (8 bits) and the surface class; w the steep-rock and
+    // volcanic masks (8 bits each); sand is rederived later.
+    imageStore(oMat2, gid, vec4(m1.w, cr.y, floor(clamp(wet, 0.0, 1.0) * 255.0 + 0.5) + (cls * 0.5 + 0.5) * 0.99,
+                                floor(clamp(rel.y, 0.0, 1.0) * 255.0 + 0.5) + floor(clamp(rel.z, 0.0, 1.0) * 255.0 + 0.5) / 256.0));
 }

@@ -267,6 +267,11 @@ struct Grid {
 } // namespace
 
 void PlanetMacro::sample(const dvec3& dir, vec4& o0, vec4& o1) const {
+    vec4 o2;
+    sample(dir, o0, o1, o2);
+}
+
+void PlanetMacro::sample(const dvec3& dir, vec4& o0, vec4& o1, vec4& o2) const {
     int f;
     double a, b;
     sphereToCube(dir, f, a, b);
@@ -283,7 +288,8 @@ void PlanetMacro::sample(const dvec3& dir, vec4& o0, vec4& o1) const {
     double wx[4], wy[4];
     bspline(fx, wx);
     bspline(fy, wy);
-    dvec4 s0(0), s1(0);
+    dvec4 s0(0), s1(0), s2(0);
+    bool has2 = !d2.empty();
     for (int j = 0; j < 4; j++)
         for (int i = 0; i < 4; i++) {
             int xx = std::clamp(ix - 1 + i, -PAD, N + PAD - 1), yy = std::clamp(iy - 1 + j, -PAD, N + PAD - 1);
@@ -291,14 +297,16 @@ void PlanetMacro::sample(const dvec3& dir, vec4& o0, vec4& o1) const {
             double w = wx[i] * wy[j];
             s0 += w * dvec4(d0[k], d0[k + 1], d0[k + 2], d0[k + 3]);
             s1 += w * dvec4(d1[k], d1[k + 1], d1[k + 2], d1[k + 3]);
+            if (has2) s2 += w * dvec4(d2[k], d2[k + 1], d2[k + 2], d2[k + 3]);
         }
     o0 = vec4(s0);
     o1 = vec4(s1);
+    o2 = vec4(s2);
 }
 
-double PlanetMacro::height(const dvec3& dir, double* water, float texelM, int kLimit, bool withRivers) const {
-    vec4 m0, m1;
-    sample(dir, m0, m1);
+double PlanetMacro::height(const dvec3& dir, double* water, float texelM, int kLimit, bool withRivers, float* surfClass) const {
+    vec4 m0, m1, m2;
+    sample(dir, m0, m1, m2);
     sh::OctaveSet o;
     sh::computeOctaves(dir, o);
     int kEnd = planetMaxOctave(shape.radius) + 1;
@@ -327,18 +335,21 @@ double PlanetMacro::height(const dvec3& dir, double* water, float texelM, int kL
             chunkRivers(face, a - span, a + span, b - span, b + span, texelM, riverCacheRef, shape.radius, riverCache, chunkM);
         }
         vec3 q = vec3(dir - riverCacheRef);
-        for (const GpuRiverSeg& s : riverCache) river = sh::riverNearest(river, q, vec3(dir), s.a, s.b, s.lv, shape.radius);
+        float bandScale = sh::riverBandScale(o, shape);
+        for (const GpuRiverSeg& s : riverCache) river = sh::riverNearest(river, q, vec3(dir), s.a, s.b, s.lv, s.ex, shape.radius, bandScale);
     }
     float valley = sh::riverValley(river);
 
     float sand = (shape.type == 5 || shape.type == 11) ? std::clamp(m1.w * 1.5f - 0.2f, 0.0f, 1.0f) : 0.0f;
-    vec4 rel = sh::surfaceRelief(o, shape, m0.x, m1.z, m1.y, sand, kEnd, texelM, valley);
+    float flat = (float)smoothstepd(0.3, 0.7, m2.x);
+    vec4 rel = sh::surfaceRelief(o, shape, m0.x, m1.z, m1.y, sand, kEnd, texelM, valley, flat, m2.z);
     float h = m0.x + rel.x;
     if (shape.craterDensity > 0) h += sh::craterHeight(o, shape, shape.kMacro, kEnd, texelM).x;
     float w = hasSea ? 0.0f : -1e6f;
     if (m0.z > 0.5f) w = std::max(w, m0.y);
-    vec3 carved = sh::riverCarve(h, w, m0.x, river, rel.w, hasSea);
+    vec4 carved = sh::riverCarve(h, w, m0.x, river, rel.w, hasSea, sh::pondMask(o, shape, texelM), texelM);
     if (water) *water = carved.y > -1e5f ? carved.y : -1e9;
+    if (surfClass) *surfClass = std::clamp(m2.x - m2.y + carved.w, -1.0f, 1.0f);
     return carved.x;
 }
 
@@ -356,27 +367,38 @@ void PlanetMacro::chunkRivers(int face, double a0, double a1, double b0, double 
             for (uint32_t s : bins[(size_t)face * NB * NB + y * NB + x]) cand.push_back(s);
     std::sort(cand.begin(), cand.end());
     cand.erase(std::unique(cand.begin(), cand.end()), cand.end());
-    // Drop rivers too thin to be resolved by this chunk.
-    double minW = texelM * 0.35;
-    std::vector<uint32_t> keep;
-    for (uint32_t s : cand)
-        if (std::max(rivers[s].w0, rivers[s].w1) >= minW) keep.push_back(s);
-    std::sort(keep.begin(), keep.end(), [&](uint32_t a, uint32_t b) { return rivers[a].w1 > rivers[b].w1; });
-    if (keep.size() > 300) keep.resize(300);
-
     // Chunk bounds as a cap: centre c, angular radius.
     dvec3 corner = cubeToSphere(face, a0, b0);
     double capR = std::acos(std::clamp(glm::dot(corner, c), -1.0, 1.0)) * 1.05;
+    // Everything a channel influences: its valley (half width + max(4w, 400 m))
+    // and its banks (up to 1.5 km), so neighbouring chunks agree. Delta and
+    // wetland bands reach 1.5 bands (times the shoreline noise) and their
+    // submerged front ~2 km more; sinkholes their radius.
+    auto reachOf = [&](const RiverSeg& r) {
+        double bandMax = std::max(r.band0, r.band1);
+        return (std::max(r.w0, r.w1) * 5.0 + 1600.0 + (bandMax > 0.0 ? 1.8 * bandMax + 2600.0 : 0.0) + r.sink * 1.2) / radius;
+        // (1.8 bands + 2.6 km covers the plain, its front and the subdued relief, 1.5 bands + 300 m.)
+    };
+    // Drop rivers too thin to be resolved by this chunk, and those out of reach
+    // (before capping the count, so neighbouring chunks keep the same ones).
+    double minW = texelM * 0.35;
+    std::vector<uint32_t> keep;
+    for (uint32_t s : cand) {
+        const RiverSeg& r = rivers[s];
+        // Delta plains and sinkholes matter even where their channels are too thin.
+        if (!(std::max(r.w0, r.w1) >= minW || std::max(r.band0, r.band1) >= texelM * 1.5 || r.sink >= texelM * 2.0)) continue;
+        double segLen = std::acos(std::clamp(glm::dot(r.p0, r.p1), -1.0, 1.0));
+        dvec3 mid = glm::normalize(r.p0 + r.p1);
+        double dm = std::acos(std::clamp(glm::dot(mid, c), -1.0, 1.0));
+        if (dm > capR + segLen * 0.75 + reachOf(r)) continue;
+        keep.push_back(s);
+    }
+    std::sort(keep.begin(), keep.end(), [&](uint32_t a, uint32_t b) { return rivers[a].w1 > rivers[b].w1; });
+    if (keep.size() > 300) keep.resize(300);
     for (uint32_t si : keep) {
         const RiverSeg& r = rivers[si];
         double segLen = std::acos(std::clamp(glm::dot(r.p0, r.p1), -1.0, 1.0)) * radius;
-        // Everything a channel influences: its valley (half width + max(4w, 400 m))
-        // and its banks (up to 1.5 km), so neighbouring chunks agree.
-        double reach = (std::max(r.w0, r.w1) * 5.0 + 1600.0) / radius;
-        // Quick reject using the segment's bounding cap.
-        dvec3 mid = glm::normalize(r.p0 + r.p1);
-        double dm = std::acos(std::clamp(glm::dot(mid, c), -1.0, 1.0));
-        if (dm > capR + segLen / radius * 0.75 + reach) continue;
+        double reach = reachOf(r);
         double chunkSize = subdivChunk > 0.0 ? subdivChunk : capR * 2.0 * radius;
         // Meanders: whole half-waves per segment (zero offset at both ends, so
         // tributaries meet the main river), across the local direction of the
@@ -425,6 +447,8 @@ void PlanetMacro::chunkRivers(int face, double a0, double a1, double b0, double 
                 g.b = vec4(vec3(p - c), wb);
                 g.lv = vec4((float)lerpd(r.l0, r.l1, t0), (float)lerpd(r.l0, r.l1, t), (float)lerpd(r.u0, r.u1, t0),
                             (float)lerpd(r.u0, r.u1, t));
+                g.ex = vec4((float)lerpd(r.band0, r.band1, t0), (float)lerpd(r.band0, r.band1, t), (float)r.kind,
+                            k == nsub ? r.sink : 0.0f);
                 out.push_back(g);
                 if (out.size() >= 6000) return;
             }
@@ -445,6 +469,12 @@ float PlanetMacro::weatherGround(const dvec3& d) const {
     const int E = ELEV_N;
     int x = std::clamp((int)((s / ma * 0.5 + 0.5) * E), 0, E - 1), y = std::clamp((int)((t / ma * 0.5 + 0.5) * E), 0, E - 1);
     return elevCube[((size_t)face * E + y) * E + x];
+}
+
+const char* riverEndName(int e) {
+    static const char* names[END_COUNT] = {"estuary", "delta", "birdsfoot", "cuspate", "tidal", "lakedelta",
+                                           "saltlake", "saltpan", "inland", "dry", "sinkhole"};
+    return e >= 0 && e < END_COUNT ? names[e] : "?";
 }
 
 std::shared_ptr<PlanetMacro> generatePlanetMacro(const Body& b, const std::atomic<bool>* cancel) {
@@ -541,6 +571,8 @@ std::shared_ptr<PlanetMacro> generatePlanetMacro(const Body& b, const std::atomi
     };
     computeTemp();
     bool hasOcean = sp.liquid != 0 && sp.waterFraction > 0;
+    // RAINFALL_SCALE: debugging, to try a drier or wetter version of a world.
+    double rainfall = sp.rainfall * (getenv("RAINFALL_SCALE") ? atof(getenv("RAINFALL_SCALE")) : 1.0);
     if (hasOcean) {
         // Distance inland from the sea, with mountains acting as barriers.
         std::vector<float> coast(C, 1e30f);
@@ -613,7 +645,7 @@ std::shared_ptr<PlanetMacro> generatePlanetMacro(const Body& b, const std::atomi
                 band *= 1.0 - 0.35 * smoothstepd(60.0, 85.0, alat);
                 sh::computeOctaves(d, o);
                 double n = fbmO(o, 2, 5, gen.seed + 500) * 0.18;
-                double mm = std::clamp((0.18 + 0.82 * std::max(wind, nearSea)) * (0.3 + 0.7 * band) * sp.rainfall + n, 0.0, 1.0);
+                double mm = std::clamp((0.18 + 0.82 * std::max(wind, nearSea)) * (0.3 + 0.7 * band) * rainfall + n, 0.0, 1.0);
                 moist[i] = (float)mm;
             }
         });
@@ -632,6 +664,11 @@ std::shared_ptr<PlanetMacro> generatePlanetMacro(const Body& b, const std::atomi
             });
             moist.swap(tmp);
         }
+        // Mountains wring rain and snow out of the air passing over them: wetter
+        // with height. (Their rivers can run out into the deserts below and die
+        // there, or end in salt lakes.)
+        for (int i = 0; i < C; i++)
+            if (h[i] > 0.0f) moist[i] = std::min(1.0f, moist[i] + 0.45f * (float)smoothstepd(600.0, 3000.0, h[i]) * (1.0f - moist[i]));
     } else {
         js.parallelFor(6 * N, [&](int row) {
             int f = row / N, y = row % N;
@@ -647,7 +684,22 @@ std::shared_ptr<PlanetMacro> generatePlanetMacro(const Body& b, const std::atomi
 
     // ---------------- Hydrology and erosion ----------------
     std::vector<float> water(C, -1e6f), lake(C, 0.0f), flow(C, 0.0f), sediment(C, 0.0f);
+    std::vector<float> salt(C, 0.0f), marsh(C, 0.0f), karst(C, 0.0f);
     std::vector<int> recv(C, -1);
+    // River ends to build once the maps exist (they need the bicubic surface).
+    struct PendingEnd {
+        int seg, end;
+        float level;   // water level the river runs into (sea, lake) or ends at
+        double maxLen; // room for a lake delta (m)
+        float sed;     // material carried down from eroded uplands
+        int c, r;      // cell of the last segment, and the one it runs into
+        float peakW = 0.0f; // widest the river was upstream (m)
+        bool wash = false;  // a dry wash ending (nothing to build)
+    };
+    std::vector<PendingEnd> ends;
+    std::vector<int> riverAt(C, -1);   // river segment starting at each cell
+    std::vector<int> mainUpAt(C, -1);  // main tributary cell of each cell
+    std::vector<uint8_t> landAt(C, 0); // dry land that drains on
     if (m->hydrology) {
         std::vector<float> fill(C);
         std::vector<int> order;
@@ -699,17 +751,84 @@ std::shared_ptr<PlanetMacro> generatePlanetMacro(const Body& b, const std::atomi
                 }
             }
         };
+
+        // Lake basins: connected hollows below their sill. Each holds a lake that
+        // spreads until evaporation from its surface balances the inflow; whatever
+        // it cannot evaporate spills over the sill and flows on.
+        struct Basin {
+            std::vector<int> cells;
+            float evap = 0.0f, cap = 0.0f, inflow = 0.0f, level = 0.0f;
+            int kind = 0; // 0 lake that overflows, 1 salt lake without outlet, 2 salt pan, 3 dry hollow
+        };
+        std::vector<Basin> basins;
+        std::vector<int> comp(C, -1);
+        // Runoff, only where it is wet enough.
+        auto runoff = [&](int c) { return 0.02f + 1.4f * std::pow(std::max(moist[c] - 0.18f, 0.0f), 1.3f); };
+        // Water lost on the way in hot dry country: evaporation from the channel
+        // and seepage into its bed. Small rivers dry up crossing deserts, big ones
+        // dwindle (losing streams).
+        auto passOn = [&](int c, float f) {
+            if (!liquid) return f * (1.0f - 0.015f * (1.0f - moist[c]));
+            float arid = (float)smoothstepd(0.42, 0.06, moist[c]);
+            if (arid <= 0.0f) return f;
+            float heat = std::clamp((temp[c] + 10.0f) / 35.0f, 0.2f, 1.4f);
+            return std::max(f * (1.0f - 0.02f * arid * heat) - 1.6f * arid * heat, 0.0f);
+        };
+        // Net evaporation from a lake surface, in runoff units per cell.
+        auto lakeEvap = [&](int c) {
+            float pe = 1.7f * std::clamp((temp[c] + 5.0f) / 35.0f, 0.05f, 1.3f) * (1.1f - moist[c]) - 0.2f;
+            return std::max(pe, 0.05f);
+        };
         auto accumulate = [&]() {
             std::fill(flow.begin(), flow.end(), 0.0f);
+            for (Basin& B : basins) {
+                B.cap = B.evap;
+                B.inflow = 0.0f;
+            }
             for (int k = (int)order.size() - 1; k >= 0; k--) {
                 int c = order[k];
-                // Runoff only where it is wet enough; on the way some water is lost
-                // to evaporation and seepage, more in dry country, so rivers from
-                // wet uplands dwindle across deserts unless they are large.
-                flow[c] += 0.02f + 1.4f * std::pow(std::max(moist[c] - 0.18f, 0.0f), 1.3f);
-                if (recv[c] >= 0) flow[recv[c]] += flow[c] * (1.0f - 0.015f * (1.0f - moist[c]));
+                flow[c] += runoff(c);
+                int r = recv[c], bc = comp[c];
+                if (r < 0) {
+                    if (bc >= 0) basins[bc].inflow += flow[c]; // a lake or pan without outlet
+                    continue;
+                }
+                if (bc >= 0 && comp[r] == bc) {
+                    flow[r] += flow[c];
+                    continue;
+                }
+                if (bc >= 0) {
+                    // Over the sill: the lake evaporates what it can.
+                    Basin& B = basins[bc];
+                    B.inflow += flow[c];
+                    float a = std::min(flow[c], B.cap);
+                    B.cap -= a;
+                    flow[c] -= a;
+                    flow[r] += flow[c];
+                    continue;
+                }
+                flow[r] += passOn(c, flow[c]);
             }
         };
+        // Outlets first, every cell after the one it drains into.
+        auto rebuildOrder = [&]() {
+            std::vector<int> start(C + 1, 0), list(C);
+            for (int c = 0; c < C; c++)
+                if (recv[c] >= 0) start[recv[c] + 1]++;
+            for (int c = 0; c < C; c++) start[c + 1] += start[c];
+            std::vector<int> pos(start.begin(), start.end() - 1);
+            for (int c = 0; c < C; c++)
+                if (recv[c] >= 0) list[pos[recv[c]]++] = c;
+            order.clear();
+            for (int c = 0; c < C; c++)
+                if (recv[c] < 0) order.push_back(c);
+            for (size_t k = 0; k < order.size(); k++) {
+                int c = order[k];
+                for (int j = start[c]; j < start[c + 1]; j++) order.push_back(list[j]);
+            }
+            if ((int)order.size() != C) LOGW("hydrology: %d of %d cells reach an outlet", (int)order.size(), C);
+        };
+
         std::vector<float> h0 = h;
         int iters = 6;
         float K = 0.012f * sp.erosion;
@@ -740,41 +859,234 @@ std::shared_ptr<PlanetMacro> generatePlanetMacro(const Body& b, const std::atomi
             });
             h.swap(hn);
         }
-        flood();
-        accumulate();
-        for (int i = 0; i < C; i++) sediment[i] = std::clamp((h0[i] - h[i]) / 300.0f, 0.0f, 1.0f);
         computeTemp();
+        flood();
+        for (int i = 0; i < C; i++) sediment[i] = std::clamp((h0[i] - h[i]) / 300.0f, 0.0f, 1.0f);
 
-        // Lakes in filled depressions, rivers along high-flow paths.
-        float maxFlow = 1;
-        for (float x : flow) maxFlow = std::max(maxFlow, x);
+        // Find the basins.
+        if (liquid) {
+            auto inBasin = [&](int c) { return fill[c] - h[c] > 0.5f && !(hasOcean && h[c] <= 0.0f); };
+            for (int i = 0; i < C; i++) {
+                if (comp[i] >= 0 || !inBasin(i)) continue;
+                int id = (int)basins.size();
+                basins.emplace_back();
+                Basin& B = basins.back();
+                std::vector<int> stack{i};
+                comp[i] = id;
+                while (!stack.empty()) {
+                    int c = stack.back();
+                    stack.pop_back();
+                    B.cells.push_back(c);
+                    for (int k = 0; k < 8; k++) {
+                        int n = nb[(size_t)c * 8 + k];
+                        if (comp[n] >= 0 || !inBasin(n)) continue;
+                        comp[n] = id;
+                        stack.push_back(n);
+                    }
+                }
+                for (int c : B.cells) B.evap += lakeEvap(c);
+            }
+        }
+        accumulate();
+        // Settle the basins. Overflowing lakes stay full to the sill. The others
+        // shrink: the lake covers the lowest ground until it evaporates all the
+        // inflow (a salt lake); with too little water for a lasting lake the floor
+        // is a salt pan that floods now and then, or a dry hollow. Their floors
+        // then drain to the lake or pan instead of towards the sill.
+        bool rerouted = false;
+        int nKind[4] = {0, 0, 0, 0};
+        for (int bi = 0; bi < (int)basins.size(); bi++) {
+            Basin& B = basins[bi];
+            if (B.inflow > B.evap) {
+                B.kind = 0;
+                B.level = 1e30f;
+                for (int c : B.cells) B.level = std::min(B.level, fill[c]);
+                nKind[0]++;
+                continue;
+            }
+            rerouted = true;
+            std::sort(B.cells.begin(), B.cells.end(), [&](int a, int b2) { return h[a] < h[b2]; });
+            float acc = 0.0f;
+            size_t n = 0;
+            while (n < B.cells.size() && acc + lakeEvap(B.cells[n]) <= B.inflow) acc += lakeEvap(B.cells[n++]);
+            std::vector<int> seeds;
+            if (n >= 3) {
+                B.kind = 1;
+                float hn = h[B.cells[n - 1]];
+                float frac = n < B.cells.size() ? (B.inflow - acc) / lakeEvap(B.cells[n]) : 0.0f;
+                float next = n < B.cells.size() ? h[B.cells[n]] : hn;
+                B.level = std::max(hn + 0.5f, hn + (next - hn) * frac);
+                for (size_t k = 0; k < n; k++) seeds.push_back(B.cells[k]);
+            } else {
+                B.kind = B.inflow > 0.05f ? 2 : 3;
+                B.level = h[B.cells[0]];
+                seeds.push_back(B.cells[0]);
+            }
+            nKind[B.kind]++;
+            // (Listed for the riverend command whether or not a river reaches it.)
+            if (B.kind == 1 || B.kind == 2) {
+                dvec3 at = grid.dir(B.cells[0] / (N * N), B.cells[0] % N, (B.cells[0] / N) % N);
+                dvec3 east = glm::normalize(glm::cross(dvec3(0, 0, 1), at) + dvec3(1e-9, 0, 0));
+                m->mouths.push_back({B.kind == 1 ? END_SALT_LAKE : END_SALT_PAN, at, east, 0.0f,
+                                     (float)(std::sqrt((double)std::max(n, (size_t)1)) * cellM)});
+            }
+            // Salt: the brine itself and the evaporite flats around it, or the pan.
+            if (B.kind != 3) {
+                float saltTo = B.kind == 1 ? 1.7f * B.inflow : 3.0f * B.inflow;
+                float acc2 = 0.0f;
+                for (size_t k = 0; k < B.cells.size(); k++) {
+                    if (k > 0 && acc2 > saltTo) break;
+                    salt[B.cells[k]] = 1.0f;
+                    acc2 += lakeEvap(B.cells[k]);
+                }
+            }
+            // Drain the floor towards the lake or pan.
+            for (int c : B.cells) closed[c] = 0;
+            using Item = std::pair<float, int>;
+            std::priority_queue<Item, std::vector<Item>, std::greater<Item>> pq;
+            for (int s : seeds) {
+                closed[s] = 1;
+                recv[s] = -1;
+                fill[s] = B.kind == 1 ? B.level : h[s];
+                pq.push({fill[s], s});
+            }
+            while (!pq.empty()) {
+                auto [fc, c] = pq.top();
+                pq.pop();
+                for (int k = 0; k < 8; k++) {
+                    int nn = nb[(size_t)c * 8 + k];
+                    if (closed[nn] || comp[nn] != bi) continue;
+                    closed[nn] = 1;
+                    fill[nn] = std::max(h[nn], fc + 0.02f);
+                    recv[nn] = c;
+                    pq.push({fill[nn], nn});
+                }
+            }
+        }
+        if (rerouted) {
+            rebuildOrder();
+            accumulate();
+        }
+        if (!basins.empty())
+            LOGI("lake basins: %d overflowing, %d salt lakes, %d salt pans, %d dry hollows", nKind[0], nKind[1], nKind[2], nKind[3]);
+        if (getenv("RIVER_STATS")) {
+            // What reaches the closed basins: total inflow and the biggest single inflow.
+            std::vector<float> bigIn(basins.size(), 0.0f);
+            for (int c = 0; c < C; c++) {
+                int r = recv[c];
+                if (r >= 0 && comp[r] >= 0 && comp[c] != comp[r]) bigIn[comp[r]] = std::max(bigIn[comp[r]], flow[c]);
+            }
+            for (size_t bi = 0; bi < basins.size(); bi++)
+                if (basins[bi].kind != 0)
+                    LOGI("  basin %zu kind %d: %zu cells, inflow %.2f (largest stream %.2f), evaporation %.2f", bi, basins[bi].kind,
+                         basins[bi].cells.size(), basins[bi].inflow, bigIn[bi], basins[bi].evap);
+            int nr = 0, nrDry = 0, nrLoss = 0;
+            for (int c = 0; c < C; c++)
+                if (flow[c] >= 28.0f && h[c] > 0.0f && lake[c] == 0.0f && recv[c] >= 0) {
+                    nr++;
+                    if (moist[c] < 0.3f) nrDry++;
+                    if (recv[c] >= 0 && flow[recv[c]] < flow[c]) nrLoss++;
+                }
+            LOGI("river cells %d, in dry country %d, losing water %d", nr, nrDry, nrLoss);
+        }
+
+        // Lakes, and the water level everywhere else (what rivers run at).
         for (int i = 0; i < C; i++) {
-            float depth = fill[i] - h[i];
             if (hasOcean && h[i] <= 0) {
                 water[i] = 0.0f;
                 continue;
             }
-            // A lake needs a wet climate or a big inflow; dry basins stay dry.
-            if (liquid && depth > 2.0f && (moist[i] > 0.3f || flow[i] > 80.0f) && temp[i] > -15.0f) {
+            water[i] = fill[i];
+            int bc = comp[i];
+            if (bc < 0) continue;
+            const Basin& B = basins[bc];
+            if (B.kind == 0 || (B.kind == 1 && h[i] < B.level)) {
                 lake[i] = 1.0f;
-                water[i] = fill[i];
-            } else {
-                water[i] = fill[i];
+                water[i] = B.level;
             }
         }
+        // Material eroded upstream, carried down to the mouths (it builds deltas).
+        std::vector<float> sedFlux(C, 0.0f);
+        for (int k = (int)order.size() - 1; k >= 0; k--) {
+            int c = order[k];
+            sedFlux[c] += sediment[c];
+            if (recv[c] >= 0) sedFlux[recv[c]] += sedFlux[c];
+        }
+        if (liquid && earthlike) {
+            js.parallelFor(6 * N, [&](int row) {
+                int f = row / N, y = row % N;
+                sh::OctaveSet o;
+                for (int x = 0; x < N; x++) {
+                    int i = grid.id(f, x, y);
+                    if (h[i] <= 0.0f || lake[i] > 0.0f) continue;
+                    // Limestone country: dissolved by water, so not in deserts; not on mountains.
+                    sh::computeOctaves(grid.dir(f, x, y), o);
+                    float n = fbmO(o, 3, 6, gen.seed + 900);
+                    karst[i] = (float)(smoothstepd(0.2, 0.5, n) * smoothstepd(0.28, 0.45, moist[i]) *
+                                       (1.0 - smoothstepd(0.35, 0.6, F[i].rough)) * smoothstepd(-8.0, 0.0, temp[i]));
+                    // Swamps on wet, low, flat ground along big rivers.
+                    marsh[i] = (float)(0.7 * smoothstepd(0.72, 0.9, moist[i]) * (1.0 - smoothstepd(8.0, 40.0, h[i])) *
+                                       smoothstepd(60.0, 400.0, flow[i]) * smoothstepd(0.0, 5.0, temp[i]));
+                }
+            });
+        }
+
+        // Rivers along high-flow paths.
         float riverThresh = 28.0f;
-        std::vector<int> riverIdx(C, -1);
-        std::vector<int> mainUp(C, -1);
-        std::vector<float> upFlow(C, 0.0f);
+        std::vector<int> riverIdx(C, -1), mainUp(C, -1);
+        std::vector<float> upFlow(C, 0.0f), peak(C, 0.0f);
+        std::vector<uint8_t> tribs(C, 0);
+        auto isRiver = [&](int c) { return flow[c] >= riverThresh && h[c] > 0.0f && lake[c] == 0.0f && recv[c] >= 0; };
+        // Dry country drains through washes (wadis, arroyos) that carry water
+        // only after rare storms: wherever a big catchment of arid land drains.
+        std::vector<float> area(C, 0.0f);
+        for (int k = (int)order.size() - 1; k >= 0; k--) {
+            int c = order[k];
+            area[c] += 1.0f;
+            if (recv[c] >= 0) area[recv[c]] += area[c];
+        }
+        auto isWash = [&](int c) {
+            return liquid && !isRiver(c) && area[c] >= 120.0f && moist[c] < 0.4f && h[c] > 0.0f && lake[c] == 0.0f && recv[c] >= 0;
+        };
         for (int c = 0; c < C; c++) {
             int r = recv[c];
-            if (r >= 0 && flow[c] > upFlow[r]) {
+            if (r < 0) continue;
+            if (flow[c] > upFlow[r]) {
                 upFlow[r] = flow[c];
                 mainUp[r] = c;
             }
+            if (isRiver(c) && tribs[r] < 255) tribs[r]++;
         }
+        // The largest flow seen along the main stem (rivers that dry up remember it).
+        for (int k = (int)order.size() - 1; k >= 0; k--) {
+            int c = order[k];
+            peak[c] = std::max(flow[c], mainUp[c] >= 0 ? peak[mainUp[c]] : 0.0f);
+        }
+        // Karst: some rivers vanish into a swallow hole, run underground for a
+        // few cells below a dry valley, and come back up at a spring.
+        std::vector<uint8_t> under(C, 0), sinkAt(C, 0), springAt(C, 0);
+        for (int k = (int)order.size() - 1; k >= 0; k--) {
+            int c = order[k];
+            if (!isRiver(c) || under[c] || springAt[c] || karst[c] < 0.5f || flow[c] > 400.0f) continue;
+            Rng kr(hashCombine(gen.seed, (uint64_t)c, 0x5c1ull));
+            if (!kr.chance(0.07 * karst[c])) continue;
+            int len = kr.irange(2, 4);
+            std::vector<int> path;
+            int x = recv[c];
+            for (int j = 0; j <= len; j++) {
+                if (x < 0 || !isRiver(x) || under[x] || sinkAt[x] || tribs[x] > 1) break;
+                path.push_back(x);
+                x = recv[x];
+            }
+            if ((int)path.size() != len + 1) continue;
+            sinkAt[c] = 1;
+            for (int j = 0; j < len; j++) under[path[j]] = 1;
+            springAt[path[len]] = 1;
+        }
+        float wScale = sp.liquid == 2 ? 4.0f : 5.0f;
         for (int c = 0; c < C; c++) {
-            if (flow[c] < riverThresh || h[c] <= 0 || lake[c] > 0 || recv[c] < 0) continue;
+            bool wash = isWash(c);
+            if (!isRiver(c) && !wash) continue;
             int r = recv[c];
             RiverSeg s;
             s.p0 = grid.dir(c / (N * N), c % N, (c / N) % N);
@@ -783,31 +1095,123 @@ std::shared_ptr<PlanetMacro> generatePlanetMacro(const Body& b, const std::atomi
             s.prev = up >= 0 ? grid.dir(up / (N * N), up % N, (up / N) % N) : s.p0 * 2.0 - s.p1;
             int rr = recv[r];
             s.next = rr >= 0 ? grid.dir(rr / (N * N), rr % N, (rr / N) % N) : s.p1 * 2.0 - s.p0;
-            float wScale = sp.liquid == 2 ? 4.0f : 5.0f;
+            // Width from the flow at each end (a losing stream narrows).
             s.w0 = wScale * std::sqrt(flow[c]);
-            s.w1 = wScale * std::sqrt(std::max(flow[r], flow[c]));
+            s.w1 = wScale * std::sqrt(isRiver(r) ? flow[r] : std::max(flow[r], flow[c]));
             // Levels from the depression-filled surface, which strictly decreases
             // downstream (the terrain itself can dip in a hollow on the way).
             bool intoSea = hasOcean && h[r] <= 0;
             s.l1 = intoSea ? 0.0f : (lake[r] > 0 ? water[r] : std::max(fill[r], 0.0f));
             s.l0 = std::max(std::max(fill[c], 0.0f), s.l1 + 0.02f);
             if (!liquid) s.l0 = s.l1 = -1e6f; // dry channels
+            // (Dry kinds keep their levels, so they join wet channels smoothly.)
+            if (under[c]) {
+                s.kind = RIVER_KARST; // dry valley over the underground river
+                s.w0 *= 0.6f;
+                s.w1 *= 0.6f;
+            }
+            if (wash) {
+                s.kind = RIVER_DRY;
+                s.w0 = 2.2f * std::sqrt(area[c]);
+                s.w1 = 2.2f * std::sqrt(isWash(r) ? area[r] : area[c]);
+            }
+            if (sinkAt[c]) s.sink = std::clamp(s.w1 * 2.0f + 60.0f, 80.0f, 250.0f);
+            if (springAt[c]) s.w0 = 0.0f;
             s.seed = (uint32_t)hashCombine(gen.seed, (uint64_t)c);
             riverIdx[c] = (int)m->rivers.size();
             m->rivers.push_back(s);
-            for (int k = 0; k < 8; k++) (void)k;
         }
+        // How each river ends, where it does not flow on into another.
+        std::vector<int> endAt(C, -1);
+        int nSinks = 0;
+        for (int c = 0; c < C; c++) {
+            int si = riverIdx[c];
+            if (si < 0) continue;
+            if (sinkAt[c]) {
+                const RiverSeg& s = m->rivers[si];
+                m->mouths.push_back({END_SINKHOLE, s.p1, glm::normalize(s.p1 - s.p0), s.w1, s.sink});
+                nSinks++;
+            }
+            int r = recv[c];
+            RiverSeg& s = m->rivers[si];
+            bool wash = s.kind == RIVER_DRY;
+            if (riverIdx[r] >= 0) {
+                // Flows on, unless the water runs out here and a dry wash carries on.
+                if (wash || m->rivers[riverIdx[r]].kind != RIVER_DRY) continue;
+            } else if (wash) {
+                // A wash ends where it reaches a salt pan or salt lake (or the sea).
+                int bk = comp[r] >= 0 ? basins[comp[r]].kind : -1;
+                if (bk == 1 || bk == 2) {
+                    int end = bk == 1 ? END_SALT_LAKE : END_SALT_PAN;
+                    endAt[c] = end;
+                    PendingEnd pe{si, end, s.l1, 0.0, sedFlux[c], c, r};
+                    pe.wash = true;
+                    ends.push_back(pe);
+                }
+                continue;
+            }
+            Rng er(s.seed ^ 0xe4d5ull);
+            int end;
+            float level = s.l1;
+            double room = 0.0;
+            if (riverIdx[r] >= 0) {
+                // Dried up: a big river spreads over flat ground into an inland delta first.
+                double slope = std::max(h[c] - h[r], 0.0f) / cellM;
+                end = (peak[c] >= 150.0f && slope < 1e-3) || getenv("FORCE_INLAND") ? END_INLAND_DELTA : END_DRIES_UP;
+            } else if (hasOcean && h[r] <= 0.0f) {
+                // Delta where the river brings more sediment than waves and tides
+                // carry away; otherwise a drowned valley (estuary).
+                float energy = (float)er.uniform();
+                float supply = std::min(std::log10(1.0f + sedFlux[c]) / 1.3f, 1.5f); // ~1 for the top tenth
+                if (supply < 0.25f + 0.75f * energy) end = END_ESTUARY;
+                else if (energy < 0.25f && supply > 0.7f) end = END_DELTA_BIRDSFOOT;
+                else if (energy < 0.5f) end = END_DELTA_LOBATE;
+                else end = er.chance(0.5) ? END_DELTA_CUSPATE : END_DELTA_TIDAL;
+                level = 0.0f;
+            } else if (lake[r] > 0.0f) {
+                end = basins[comp[r]].kind == 1 ? END_SALT_LAKE : END_LAKE_DELTA;
+                level = water[r];
+                room = std::sqrt((double)basins[comp[r]].cells.size()) * cellM;
+            } else if (comp[r] >= 0 && recv[r] < 0) {
+                // Onto the floor of a closed basin.
+                int kind = basins[comp[r]].kind;
+                end = kind == 3 ? END_DRIES_UP : (flow[c] >= 40.0f ? END_INLAND_DELTA : END_SALT_PAN);
+            } else {
+                // Dried up on the way. Big rivers spread over flat ground into an
+                // inland delta first.
+                double slope = std::max(h[c] - h[r], 0.0f) / cellM;
+                end = (peak[c] >= 150.0f && slope < 1e-3) ? END_INLAND_DELTA : END_DRIES_UP;
+            }
+            endAt[c] = end;
+            ends.push_back({si, end, level, room, sedFlux[c], c, r});
+        }
+        if (getenv("RIVER_STATS")) {
+            std::vector<float> sv;
+            for (const PendingEnd& e : ends)
+                if (e.end <= END_DELTA_TIDAL) sv.push_back(e.sed);
+            std::sort(sv.begin(), sv.end());
+            if (!sv.empty())
+                LOGI("sea mouth sediment: p10 %.2f p50 %.2f p90 %.2f max %.2f", sv[sv.size() / 10], sv[sv.size() / 2], sv[sv.size() * 9 / 10], sv.back());
+        }
+        int nEnd[END_COUNT] = {};
+        for (const PendingEnd& e : ends) nEnd[e.end]++;
+        nEnd[END_SINKHOLE] = nSinks;
+        std::string es;
+        for (int e = 0; e < END_COUNT; e++) es += std::string(e ? ", " : "") + riverEndName(e) + " " + std::to_string(nEnd[e]);
+        LOGI("river ends: %s", es.c_str());
+
         // Along each river: distance from the source, meanders, and the estuary.
         {
             double R = b.radius;
             auto segLen = [&](const RiverSeg& s) { return std::acos(std::clamp(glm::dot(s.p0, s.p1), -1.0, 1.0)) * R; };
-            // Distance to the sea, outlets first (flood order), for estuaries.
+            // Distance to an estuary mouth, outlets first (flood order).
             std::vector<float> toMouth(m->rivers.size(), -1.0f);
             for (int c : order) {
                 int si = riverIdx[c];
                 if (si < 0) continue;
                 int r = recv[c];
-                float down = (r >= 0 && riverIdx[r] >= 0) ? toMouth[riverIdx[r]] : ((hasOcean && r >= 0 && h[r] <= 0) ? 0.0f : -1.0f);
+                float down = riverIdx[r] >= 0 ? toMouth[riverIdx[r]]
+                                               : ((endAt[c] == END_ESTUARY || endAt[c] == END_DELTA_TIDAL) ? 0.0f : -1.0f);
                 toMouth[si] = down < 0.0f ? -1.0f : down + (float)segLen(m->rivers[si]);
             }
             // Sources first: distance along the main stem, and meander continuity.
@@ -824,10 +1228,10 @@ std::shared_ptr<PlanetMacro> generatePlanetMacro(const Body& b, const std::atomi
                 s.u0 = u ? u->u1 : 0.0f;
                 // Meander wavelength ~12 channel widths; bends are larger on gentle
                 // lowland slopes than on steep upland ones.
-                double w = 0.5 * (s.w0 + s.w1);
+                double w = std::max(0.5 * (s.w0 + s.w1), 10.0);
                 double lambda = std::max(12.0 * w, 120.0);
                 s.halfWaves = std::max(1, (int)std::lround(2.0 * L / lambda));
-                double slope = liquid ? std::max(s.l0 - s.l1, 0.0f) / std::max(L, 1.0) : 1e-3;
+                double slope = s.l0 > -1e5f ? std::max(s.l0 - s.l1, 0.0f) / std::max(L, 1.0) : 1e-3;
                 Rng mr(s.seed ^ 0x3ea7ull);
                 double sinuosity = std::clamp(1.0 - std::log10(std::max(slope, 1e-6) * 1e4) * 0.35, 0.15, 1.2);
                 s.meander = (float)(w * (1.2 + 1.6 * mr.uniform()) * sinuosity);
@@ -837,12 +1241,17 @@ std::shared_ptr<PlanetMacro> generatePlanetMacro(const Body& b, const std::atomi
                 float tm = toMouth[si];
                 if (tm >= 0.0f && liquid) {
                     float L0 = tm, L1 = std::max(tm - (float)L, 0.0f);
-                    s.w0 *= 1.0f + 2.5f * std::exp(-L0 / (25.0f * s.w0));
-                    s.w1 *= 1.0f + 2.5f * std::exp(-L1 / (25.0f * s.w1));
+                    s.w0 *= 1.0f + 2.5f * std::exp(-L0 / (25.0f * std::max(s.w0, 1.0f)));
+                    s.w1 *= 1.0f + 2.5f * std::exp(-L1 / (25.0f * std::max(s.w1, 1.0f)));
                 }
                 s.u1 = s.u0 + (float)(L / std::max(0.5 * (s.w0 + s.w1), 1.0));
             }
         }
+        // Keep what the river ends need after packing.
+        riverAt = riverIdx;
+        mainUpAt = mainUp;
+        for (int i = 0; i < C; i++) landAt[i] = (h[i] > 0.0f && lake[i] == 0.0f && recv[i] >= 0) ? 1 : 0;
+        for (PendingEnd& e : ends) e.peakW = wScale * std::sqrt(peak[e.c]);
     } else {
         for (int i = 0; i < C; i++) water[i] = (sp.liquid != 0 && h[i] <= 0) ? 0.0f : -1e6f;
     }
@@ -853,6 +1262,7 @@ std::shared_ptr<PlanetMacro> generatePlanetMacro(const Body& b, const std::atomi
     int S = m->S;
     m->d0.assign((size_t)6 * S * S * 4, 0.0f);
     m->d1.assign((size_t)6 * S * S * 4, 0.0f);
+    m->d2.assign((size_t)6 * S * S * 4, 0.0f);
     float maxFlow = 1;
     for (float x : flow) maxFlow = std::max(maxFlow, x);
     auto put = [&](int f, int x, int y, int i) {
@@ -867,6 +1277,9 @@ std::shared_ptr<PlanetMacro> generatePlanetMacro(const Body& b, const std::atomi
         m->d1[k + 1] = moist[i];
         m->d1[k + 2] = F[i].rough;
         m->d1[k + 3] = extra;
+        m->d2[k + 0] = salt[i];
+        m->d2[k + 1] = marsh[i];
+        m->d2[k + 2] = karst[i];
     };
     for (int f = 0; f < 6; f++)
         for (int y = 0; y < N; y++)
@@ -882,6 +1295,374 @@ std::shared_ptr<PlanetMacro> generatePlanetMacro(const Body& b, const std::atomi
     m->maxH = *std::max_element(h.begin(), h.end());
     m->minSurf = m->maxH;
     for (size_t k = 0; k < m->d0.size(); k += 4) m->minSurf = std::min(m->minSurf, std::max(m->d0[k], m->d0[k + 1]));
+
+    // ---------------- River ends: deltas, inland deltas, dry washes ----------------
+    if (m->hydrology && liquid && !ends.empty()) {
+        const double R = b.radius;
+        const float wScale = sp.liquid == 2 ? 4.0f : 5.0f;
+        auto angle = [](const dvec3& a, const dvec3& c) { return std::acos(std::clamp(glm::dot(a, c), -1.0, 1.0)); };
+        auto tangentOf = [](const dvec3& p, const dvec3& v) { return glm::normalize(v - p * glm::dot(v, p) + dvec3(1e-15)); };
+        auto macroAt = [&](const dvec3& p) {
+            vec4 a, c;
+            m->sample(p, a, c);
+            return a;
+        };
+        auto cellDir = [&](int c) { return grid.dir(c / (N * N), c % N, (c / N) % N); };
+        // Distributary networks. Branches split a few times on the way to the
+        // front; the land (or marsh) each one builds is a band around it.
+        struct Style {
+            int maxDepth;
+            double pSplit, splitA, splitB, spreadA, spreadB, halfAngle, tipA, tipB;
+            float wTip, meanderK, tipBand;
+        };
+        enum { ST_LOBATE, ST_BIRDSFOOT, ST_CUSPATE, ST_TIDAL, ST_LAKE, ST_WETLAND };
+        static const Style styles[] = {
+            {3, 0.85, 0.25, 0.45, 0.30, 0.50, 1.00, 0.85, 1.10, 0.90f, 0.5f, 0.6f}, // lobate (river-dominated)
+            {2, 0.90, 0.35, 0.55, 0.18, 0.32, 0.55, 1.00, 1.30, 0.90f, 0.3f, 0.8f}, // bird's foot
+            {1, 0.40, 0.50, 0.70, 0.25, 0.35, 0.35, 0.95, 1.05, 0.90f, 0.4f, 0.6f}, // cuspate (wave-dominated)
+            {4, 0.80, 0.20, 0.35, 0.12, 0.25, 0.60, 0.90, 1.10, 1.25f, 0.3f, 0.6f}, // tidal: channels widen seaward
+            {2, 0.80, 0.30, 0.50, 0.30, 0.50, 0.90, 0.85, 1.10, 0.90f, 0.5f, 0.6f}, // into a lake
+            {3, 0.85, 0.20, 0.40, 0.30, 0.55, 1.10, 0.80, 1.10, 0.00f, 0.8f, 0.7f}, // inland delta: dries out
+        };
+        // Builds the network from apex along axis, appends its segments, and
+        // returns the band at the apex (for the river arriving there).
+        auto buildFan = [&](const dvec3& apex, const dvec3& axis, double L, float w0, float levelApex, float levelFront,
+                            bool terrainLevels, int kind, int style, uint64_t seed, float u0, float s0, const dvec3& prevP) {
+            const Style& S = styles[style];
+            Rng fr(seed);
+            dvec3 across = glm::normalize(glm::cross(apex, axis));
+            struct Node {
+                double x, y;
+                float w, wIn;
+                int parent;
+                bool tip;
+                int firstChild;
+                double pathLen;
+            };
+            std::vector<Node> nodes;
+            nodes.push_back({0.0, 0.0, w0, w0, -1, false, -1, 0.0});
+            struct Work {
+                int node;
+                double ang;
+                float w;
+                int depth;
+                double toGo;
+            };
+            std::vector<Work> stack{{0, 0.0, w0, 0, L}};
+            double pieceLen = std::max(L / 7.0, 300.0);
+            while (!stack.empty()) {
+                Work wk = stack.back();
+                stack.pop_back();
+                bool split = wk.depth < S.maxDepth && wk.w > 6.0f && nodes.size() < 300 && fr.chance(S.pSplit);
+                double len = wk.toGo * (split ? fr.range(S.splitA, S.splitB) : fr.range(S.tipA, S.tipB));
+                int pieces = std::clamp((int)std::lround(len / pieceLen), 1, 8);
+                float wEnd = split ? wk.w * (S.wTip > 1.0f ? S.wTip : 0.95f) : wk.w * S.wTip;
+                double a = wk.ang;
+                int node = wk.node;
+                for (int i = 1; i <= pieces; i++) {
+                    a = std::clamp(a + fr.range(-0.12, 0.12), -S.halfAngle, S.halfAngle);
+                    Node nd;
+                    nd.x = nodes[node].x + std::cos(a) * len / pieces;
+                    nd.y = nodes[node].y + std::sin(a) * len / pieces;
+                    nd.wIn = i == 1 ? wk.w : nodes[node].w;
+                    nd.w = (float)lerpd(wk.w, wEnd, (double)i / pieces);
+                    nd.parent = node;
+                    nd.tip = false;
+                    nd.firstChild = -1;
+                    nd.pathLen = nodes[node].pathLen + len / pieces;
+                    if (nodes[node].firstChild < 0) nodes[node].firstChild = (int)nodes.size();
+                    nodes.push_back(nd);
+                    node = (int)nodes.size() - 1;
+                }
+                if (split) {
+                    double f = fr.range(0.35, 0.65), spr = fr.range(S.spreadA, S.spreadB);
+                    float kw = S.wTip > 1.0f ? 1.0f : 1.08f;
+                    double rest = wk.toGo - len;
+                    stack.push_back({node, a + spr * fr.range(0.6, 1.0), wEnd * (float)std::sqrt(f) * kw, wk.depth + 1, rest});
+                    stack.push_back({node, a - spr * fr.range(0.6, 1.0), wEnd * (float)std::sqrt(1.0 - f) * kw, wk.depth + 1, rest});
+                } else {
+                    nodes[node].tip = true;
+                }
+            }
+            // Bands: wide enough between neighbouring branches to join into one
+            // plain (lobate, wetland), narrow fingers (bird's foot), a tapering
+            // cusp (wave-dominated), or long islands between tidal channels.
+            int nTips = 0;
+            double amin = 1e9, amax = -1e9;
+            for (const Node& nd : nodes)
+                if (nd.tip) {
+                    nTips++;
+                    double aa = std::atan2(nd.y, nd.x);
+                    amin = std::min(amin, aa);
+                    amax = std::max(amax, aa);
+                }
+            double spread = std::max(amax - amin, 0.25);
+            size_t n = nodes.size();
+            std::vector<dvec3> P(n);
+            std::vector<float> band(n), lev(n), uAt(n);
+            for (size_t j = 0; j < n; j++) {
+                const Node& nd = nodes[j];
+                P[j] = glm::normalize(apex + (axis * nd.x + across * nd.y) / R);
+                double rho = std::hypot(nd.x, nd.y);
+                double spacing = rho * spread / std::max(nTips - 1, 1);
+                double w = nd.w > 0.0f ? nd.w : nd.wIn;
+                double B;
+                switch (style) {
+                case ST_BIRDSFOOT: B = 1.6 * w + 220.0 + 0.12 * spacing; break;
+                case ST_CUSPATE:
+                    B = 0.45 * L * std::tan(S.halfAngle) * std::pow(std::max(1.0 - rho / L, 0.0), 0.7) + 1.5 * w + 150.0;
+                    break;
+                case ST_TIDAL: B = std::max(0.38 * spacing, 1.2 * w + 150.0); break;
+                case ST_WETLAND: B = std::max(0.7 * spacing, 3.0 * w + 300.0); break;
+                default: B = std::max(0.62 * spacing, 2.5 * w + 200.0); break;
+                }
+                band[j] = (float)(B * (nd.tip ? S.tipBand : 1.0f));
+                if (j == 0) {
+                    lev[j] = levelApex;
+                    uAt[j] = u0;
+                } else {
+                    int pj = nd.parent;
+                    lev[j] = terrainLevels ? std::min(lev[pj] - 0.05f, macroAt(P[j]).x + 0.2f)
+                                           : (float)lerpd(levelApex, levelFront, std::min(nd.pathLen / L, 1.0));
+                    double len = angle(P[pj], P[j]) * R;
+                    uAt[j] = uAt[pj] + (float)(len / std::max(0.5 * (nd.wIn + nd.w), 1.0));
+                }
+            }
+            for (size_t j = 1; j < n; j++) {
+                const Node& nd = nodes[j];
+                int pj = nd.parent;
+                RiverSeg s;
+                s.p0 = P[pj];
+                s.p1 = P[j];
+                s.prev = pj == 0 ? prevP : P[nodes[pj].parent];
+                s.next = nd.firstChild >= 0 ? P[nd.firstChild] : glm::normalize(s.p1 * 2.0 - s.p0);
+                s.w0 = nd.wIn;
+                s.w1 = nd.w;
+                s.l0 = lev[pj];
+                s.l1 = std::min(lev[j], lev[pj] - 0.01f);
+                double len = angle(s.p0, s.p1) * R;
+                s.s0 = s0 + (float)nodes[pj].pathLen;
+                s.s1 = s0 + (float)nd.pathLen;
+                s.u0 = uAt[pj];
+                s.u1 = uAt[j];
+                double wm = std::max(0.5 * (s.w0 + s.w1), 5.0);
+                s.halfWaves = std::max(1, (int)std::lround(2.0 * len / std::max(12.0 * wm, 120.0)));
+                s.meander = (float)(wm * S.meanderK * fr.range(0.8, 1.4));
+                s.side = fr.chance(0.5) ? 1.0f : -1.0f;
+                s.kind = kind;
+                s.band0 = band[pj];
+                s.band1 = band[j];
+                s.seed = (uint32_t)hashCombine(seed, (uint64_t)j);
+                m->rivers.push_back(s);
+            }
+            return band[0];
+        };
+        // Great circle from p with initial direction dir (unit tangent), dist metres on.
+        auto along = [&](const dvec3& p, const dvec3& dir, double dist) {
+            double a = dist / R;
+            return glm::normalize(p * std::cos(a) + dir * std::sin(a));
+        };
+        // Reshapes a river segment to run from its p0 to p1 (on its chord), with
+        // the given end width, level and band; s, u and meanders follow.
+        auto reshape = [&](RiverSeg& s, const dvec3& p1, const dvec3& next, float w1, float l1, float band1, double halfWavesPerM) {
+            s.p1 = p1;
+            s.next = next;
+            s.w1 = w1;
+            s.l1 = std::min(l1, s.l0 - 0.02f);
+            s.band1 = band1;
+            double L = angle(s.p0, p1) * R;
+            s.halfWaves = std::max(1, (int)std::lround(halfWavesPerM * L));
+            s.s1 = s.s0 + (float)L;
+            s.u1 = s.u0 + (float)(L / std::max(0.5 * (s.w0 + s.w1), 1.0));
+        };
+        // Where each river reaching the sea or a lake really meets open water,
+        // on the ground as rendered: the smoothed surface can put the shore
+        // short of the last cell (even a reach or two upstream), or well beyond
+        // it. (In parallel: this samples the full terrain height a lot.)
+        struct Shore {
+            int seg = -1;          // the reach where the river meets the water
+            std::vector<int> drop; // reaches below it, under water
+            double dist = -1.0;    // from that reach's start to the shore (m)
+        };
+        std::vector<Shore> shores(ends.size());
+        js.parallelFor((int)ends.size(), [&](int k) {
+            const PendingEnd& e = ends[k];
+            if (e.wash || !(e.end <= END_DELTA_TIDAL || e.end == END_LAKE_DELTA || e.end == END_SALT_LAKE)) return;
+            auto wetAt = [&](const dvec3& p) {
+                double w;
+                double hh = m->height(p, &w, 100.0f, 99, false);
+                return hh < w - 0.5;
+            };
+            // A kilometre of water along dir from p (not a pond in low ground).
+            auto openWater = [&](const dvec3& p, const dvec3& dir) {
+                for (int i = 0; i < 5; i++)
+                    if (!wetAt(along(p, dir, i * 250.0))) return false;
+                return true;
+            };
+            Shore& sh = shores[k];
+            sh.seg = e.seg;
+            if (e.end != END_ESTUARY) {
+                std::vector<int> chain{e.seg};
+                for (int x = e.c, n = 0; n < 3; n++) {
+                    int u = mainUpAt[x];
+                    if (u < 0 || riverAt[u] < 0) break;
+                    chain.insert(chain.begin(), riverAt[u]);
+                    x = u;
+                }
+                for (size_t j = 1; j < chain.size(); j++) {
+                    const RiverSeg& r = m->rivers[chain[j]];
+                    if (openWater(r.p0, tangentOf(r.p0, r.p1 - r.p0))) {
+                        sh.seg = chain[j - 1];
+                        sh.drop.assign(chain.begin() + j, chain.end());
+                        break;
+                    }
+                }
+            }
+            const RiverSeg& ss = m->rivers[sh.seg];
+            dvec3 T0 = tangentOf(ss.p0, ss.p1 - ss.p0);
+            double segL = angle(ss.p0, ss.p1) * R;
+            int run = 0;
+            for (double d = 0.0; d <= segL + 60000.0; d += 250.0) {
+                run = wetAt(along(ss.p0, T0, d)) ? run + 1 : 0;
+                if (run == 5) {
+                    sh.dist = d - 1000.0;
+                    break;
+                }
+            }
+        });
+        for (const PendingEnd& e : ends) {
+            const RiverSeg ms = m->rivers[e.seg]; // a copy: rivers grows below
+            if (e.wash) {
+                m->mouths.push_back({e.end, ms.p1, tangentOf(ms.p1, ms.p1 - ms.p0), ms.w1, 0.0f});
+                continue;
+            }
+            dvec3 T = tangentOf(ms.p1, ms.p1 - ms.p0);
+            Rng er(ms.seed ^ 0x51d7ull);
+            bool sea = e.end <= END_DELTA_TIDAL;
+            bool lakeEnd = e.end == END_LAKE_DELTA || e.end == END_SALT_LAKE;
+            if (sea || lakeEnd) {
+                const Shore& sh = shores[&e - ends.data()];
+                int segIdx = sh.seg;
+                for (int j : sh.drop) m->rivers[j].kind = -1;
+                const RiverSeg ss = m->rivers[segIdx];
+                dvec3 T0 = tangentOf(ss.p0, ss.p1 - ss.p0);
+                double segL = angle(ss.p0, ss.p1) * R;
+                double hwPerM = ss.halfWaves / std::max(segL, 1.0);
+                double dC = sh.dist;
+                if (dC < 0.0) continue; // (no shore found: leave it be)
+                // Bigger rivers carrying more sediment build bigger deltas.
+                double L = 600.0 * (ss.w1 / wScale) * (0.6 + 0.25 * std::log10(1.0 + e.sed));
+                L = std::clamp(L, 2500.0, 160000.0);
+                if (lakeEnd) L = std::min(L * 0.6, std::max(0.35 * e.maxLen, 2000.0));
+                if (e.end == END_ESTUARY) {
+                    // Make sure it opens into the sea.
+                    if (dC + 1500.0 > segL) {
+                        RiverSeg& s = m->rivers[segIdx];
+                        reshape(s, along(ss.p0, T0, dC + 1500.0), along(ss.p0, T0, dC + 6000.0), ss.w1, e.level, 0.0f, hwPerM);
+                    }
+                    m->mouths.push_back({END_ESTUARY, along(ss.p0, T0, dC), T0, ss.w1, 25.0f * ss.w1});
+                    continue;
+                }
+                // The apex sits ~30% of the delta inland; the plain begins upstream of it.
+                double dA = std::max(dC - 0.3 * L, 0.3 * dC);
+                dvec3 apex = along(ss.p0, T0, dA);
+                dvec3 axis = tangentOf(apex, apex - ss.p0);
+                int style = lakeEnd ? ST_LAKE
+                                    : (e.end == END_DELTA_BIRDSFOOT ? ST_BIRDSFOOT
+                                                                     : (e.end == END_DELTA_CUSPATE ? ST_CUSPATE
+                                                                                                   : (e.end == END_DELTA_TIDAL ? ST_TIDAL : ST_LOBATE)));
+                float levApex = std::min(e.level + 0.5f, ss.l0 - 0.05f);
+                float sApex = ss.s0 + (float)dA, uApex = ss.u0 + (float)(dA / std::max(0.5 * (ss.w0 + ss.w1), 1.0));
+                double dM = dA - 0.35 * L;
+                bool split = dM > 2000.0;
+                dvec3 M = split ? along(ss.p0, T0, dM) : ss.p0;
+                float bApex = buildFan(apex, axis, L, ss.w1, levApex, e.level, false, RIVER_DELTA, style,
+                                       hashCombine(ss.seed, 0xde17aull), uApex, sApex, M);
+                float levM = (float)lerpd(ss.l0, levApex, split ? dM / dA : 0.0);
+                RiverSeg& s = m->rivers[segIdx];
+                if (split) {
+                    // The upper course stays an ordinary river; its last stretch
+                    // crosses the delta plain.
+                    reshape(s, M, apex, ss.w1, levM, 0.0f, hwPerM);
+                    RiverSeg low = s;
+                    low.p0 = M;
+                    low.prev = ss.p0;
+                    low.w0 = ss.w1;
+                    low.l0 = levM;
+                    low.s0 = s.s1;
+                    low.u0 = s.u1;
+                    low.side = s.side * ((s.halfWaves & 1) ? -1.0f : 1.0f);
+                    low.band0 = 0.0f;
+                    low.kind = RIVER_DELTA;
+                    low.seed = (uint32_t)hashCombine(ss.seed, 0x10full);
+                    reshape(low, apex, along(apex, axis, 0.2 * L), ss.w1, levApex, bApex, hwPerM);
+                    m->rivers.push_back(low);
+                } else {
+                    s.kind = RIVER_DELTA;
+                    reshape(s, apex, along(apex, axis, 0.2 * L), ss.w1, levApex, bApex, hwPerM);
+                }
+                m->mouths.push_back({e.end, apex, axis, ss.w1, (float)L});
+            } else if (e.end == END_INLAND_DELTA) {
+                // Spreads over the flat into marsh and pools, and evaporates.
+                double L = std::clamp(250.0 * e.peakW, 4000.0, 120000.0);
+                double tApex = 0.55;
+                dvec3 apex = glm::normalize(ms.p0 + (ms.p1 - ms.p0) * tApex);
+                dvec3 axis = tangentOf(apex, ms.p1 - ms.p0);
+                float levApex = (float)lerpd(ms.l0, ms.l1, tApex);
+                float uApex = (float)lerpd(ms.u0, ms.u1, tApex), sApex = (float)lerpd(ms.s0, ms.s1, tApex);
+                float bApex = buildFan(apex, axis, L, ms.w1, levApex, levApex, true, RIVER_WETLAND, ST_WETLAND,
+                                       hashCombine(ms.seed, 0x1a1dull), uApex, sApex, ms.p0);
+                double segL = angle(ms.p0, ms.p1) * R;
+                reshape(m->rivers[e.seg], apex, along(apex, axis, 0.2 * L), ms.w1, levApex, bApex, ms.halfWaves / std::max(segL, 1.0));
+                m->mouths.push_back({e.end, apex, axis, ms.w1, (float)L});
+            } else {
+                // Dries up (or runs out onto a salt pan): the water narrows away,
+                // and below a river that dried up a dry wash carries on.
+                m->rivers[e.seg].w1 = std::min(ms.w1, 0.3f * ms.w0);
+                m->mouths.push_back({e.end, ms.p1, T, ms.w0, 0.0f});
+                if (e.end != END_DRIES_UP) continue;
+                int K = er.irange(3, 7);
+                std::vector<int> chain;
+                int x = e.r;
+                while ((int)chain.size() <= K && x >= 0 && landAt[x] && riverAt[x] < 0) {
+                    chain.push_back(x);
+                    x = recv[x];
+                }
+                if (chain.size() < 2) continue;
+                float ww = 1.3f * ms.w0, u = ms.u1, s = ms.s1;
+                int nSeg = (int)chain.size() - 1;
+                for (int i = 0; i < nSeg; i++) {
+                    RiverSeg ws;
+                    ws.p0 = cellDir(chain[i]);
+                    ws.p1 = cellDir(chain[i + 1]);
+                    ws.prev = i > 0 ? cellDir(chain[i - 1]) : ms.p0;
+                    ws.next = i + 2 < (int)chain.size() ? cellDir(chain[i + 2]) : glm::normalize(ws.p1 * 2.0 - ws.p0);
+                    ws.w0 = ww * (1.0f - (float)i / nSeg);
+                    ws.w1 = ww * (1.0f - (float)(i + 1) / nSeg);
+                    // Levels on from the river's, following the ground down.
+                    ws.l0 = i == 0 ? m->rivers[e.seg].l1 : m->rivers.back().l1;
+                    ws.l1 = std::min(ws.l0 - 0.05f, macroAt(ws.p1).x);
+                    double len = angle(ws.p0, ws.p1) * R;
+                    ws.s0 = s;
+                    ws.s1 = s + (float)len;
+                    ws.u0 = u;
+                    ws.u1 = u + (float)(len / std::max(0.5 * (ws.w0 + ws.w1), 1.0));
+                    s = ws.s1;
+                    u = ws.u1;
+                    double wm = std::max(0.5 * (ws.w0 + ws.w1), 5.0);
+                    ws.halfWaves = std::max(1, (int)std::lround(2.0 * len / std::max(12.0 * wm, 120.0)));
+                    ws.meander = (float)(wm * 0.8);
+                    ws.side = er.chance(0.5) ? 1.0f : -1.0f;
+                    ws.kind = RIVER_DRY;
+                    ws.seed = (uint32_t)hashCombine(ms.seed, (uint64_t)(i + 77));
+                    m->rivers.push_back(ws);
+                }
+            }
+        }
+    }
+
+    // Drop the reaches that ended up under water.
+    m->rivers.erase(std::remove_if(m->rivers.begin(), m->rivers.end(), [](const RiverSeg& r) { return r.kind < 0; }), m->rivers.end());
 
     // ---------------- River bins ----------------
     m->bins.assign((size_t)6 * PlanetMacro::NB * PlanetMacro::NB, {});
@@ -985,13 +1766,16 @@ void dumpPlanetMacro(const PlanetMacro& m, const std::string& prefix) {
         for (int x = 0; x < W; x++) {
             double lat = (0.5 - (y + 0.5) / H) * units::PI, lon = ((x + 0.5) / W) * units::TAU - units::PI;
             dvec3 d(std::cos(lat) * std::cos(lon), std::cos(lat) * std::sin(lon), std::sin(lat));
-            vec4 a, b;
-            m.sample(d, a, b);
+            vec4 a, b, c2;
+            m.sample(d, a, b, c2);
             size_t i = ((size_t)y * W + x) * 3;
             float h = a.x;
             vec3 ce = h < 0 ? glm::mix(vec3(0, 0, 0.25f), vec3(0.2f, 0.4f, 0.9f), glm::clamp(1.0f + h / 5000.0f, 0.0f, 1.0f))
                             : glm::mix(vec3(0.1f, 0.5f, 0.1f), vec3(1.0f), glm::clamp(h / 5000.0f, 0.0f, 1.0f));
             if (a.z > 0.5f) ce = vec3(0.3f, 0.7f, 1.0f);
+            ce = glm::mix(ce, a.z > 0.5f ? vec3(0.2f, 0.9f, 0.8f) : vec3(1.0f), glm::clamp(c2.x * 1.5f - 0.3f, 0.0f, 1.0f)); // salt
+            ce = glm::mix(ce, vec3(0.0f, 0.25f, 0.1f), glm::clamp(c2.y, 0.0f, 1.0f));                                     // marsh
+            ce = glm::mix(ce, vec3(0.8f, 0.2f, 0.8f), glm::clamp(c2.z, 0.0f, 1.0f) * 0.5f);                                // karst
             vec3 cm = glm::mix(vec3(0.8f, 0.5f, 0.2f), vec3(0.1f, 0.4f, 1.0f), glm::clamp(b.y, 0.0f, 1.0f));
             vec3 ct = glm::mix(vec3(0.1f, 0.2f, 1.0f), vec3(1.0f, 0.2f, 0.05f), glm::clamp((b.x + 30.0f) / 70.0f, 0.0f, 1.0f));
             vec3 cr = vec3(a.w, a.w, a.w);

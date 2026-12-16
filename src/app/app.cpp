@@ -1397,6 +1397,97 @@ void App::runScript() {
                 o << "surface " << i << " " << alt << " " << std::clamp(lat, -89.0, 89.0) << " " << lon << " " << pitch;
                 script_.push_front(o.str());
             }
+        } else if (cmd == "riverend") {
+            // riverend <body> <kind> <rank> <altitude m> <pitch> [back m]: hover near where a river ends
+            // (kinds: estuary delta birdsfoot cuspate tidal lakedelta saltlake saltpan inland dry sinkhole),
+            // biggest first, in daylight; back: how far upstream of the end (default half the delta).
+            int i, rank;
+            std::string kind;
+            double alt, pitch, back = -1.0;
+            ss >> i >> kind >> rank >> alt >> pitch;
+            if (!(ss >> back)) back = -1.0;
+            const PlanetMacro* m = world_->system ? systemRenderer_->planets()->macro(world_->system->bodies[i].id) : nullptr;
+            int want = -1;
+            for (int e = 0; e < END_COUNT; e++)
+                if (kind == riverEndName(e)) want = e;
+            if (!m || want < 0) {
+                LOGW("riverend: no macro map yet or unknown kind '%s'", kind.c_str());
+            } else {
+                StarSystem& sys = *world_->system;
+                const Body& b = sys.bodies[i];
+                dquat q = b.orientation(world_->simTime);
+                dvec3 sunDir;
+                sys.irradiance(b.pos, &sunDir);
+                dvec3 sb = glm::normalize(glm::inverse(q) * sunDir);
+                std::vector<int> pick, any;
+                for (size_t k = 0; k < m->mouths.size(); k++) {
+                    if (m->mouths[k].end != want) continue;
+                    any.push_back((int)k);
+                    if (glm::dot(m->mouths[k].at, sb) > 0.35) pick.push_back((int)k);
+                }
+                if (pick.empty()) pick = any;
+                if (pick.empty()) {
+                    LOGW("riverend: none of kind %s", kind.c_str());
+                } else {
+                    std::sort(pick.begin(), pick.end(), [&](int a, int c) {
+                        const RiverMouth &ma = m->mouths[a], &mc = m->mouths[c];
+                        return std::max(ma.size, ma.width) > std::max(mc.size, mc.width);
+                    });
+                    const RiverMouth& rm = m->mouths[pick[std::min(rank, (int)pick.size() - 1)]];
+                    if (glm::dot(rm.at, sb) < 0.35) {
+                        // Only at night: move time on to when the sun is highest there.
+                        double best = -2.0, bestT = 0.0;
+                        for (int k = 0; k < 96; k++) {
+                            double t = k * 1800.0;
+                            double e = glm::dot(b.orientation(world_->simTime + t) * rm.at, sunDir);
+                            if (e > best) {
+                                best = e;
+                                bestT = t;
+                            }
+                        }
+                        world_->simTime += bestT;
+                        q = b.orientation(world_->simTime);
+                        LOGI("riverend: advanced %.1f h to daylight", bestT / 3600.0);
+                    }
+                    if (back < 0.0) back = std::max(0.5 * rm.size, 2000.0);
+                    dvec3 at = glm::normalize(rm.at - rm.axis * (back / b.radius));
+                    double h = systemRenderer_->surfaceHeight(*world_, i, at);
+                    dvec3 dirW = q * at;
+                    cam_.pos = sys.bodyPos(i) + dirW * (b.radius + std::max(h, 0.0) + alt);
+                    dvec3 along = q * rm.axis;
+                    double p = pitch * PI / 180.0;
+                    lookAt(along * std::cos(p) + dirW * std::sin(p), &dirW);
+                    attachToBody(i);
+                    double lat = std::asin(std::clamp(rm.at.z, -1.0, 1.0)) * 180.0 / PI, lon = std::atan2(rm.at.y, rm.at.x) * 180.0 / PI;
+                    LOGI("river end %s #%d of %d: width %.0f m, extent %.1f km, at lat %.2f lon %.2f, ground %.1f m", kind.c_str(), rank,
+                         (int)pick.size(), rm.width, rm.size / 1000.0, lat, lon, h);
+                    if (getenv("RIVER_MAP")) {
+                        // Profile along the river through the end: ground, water, surface class.
+                        double span = std::max((double)rm.size, 400.0) * 1.5;
+                        for (int k = -12; k <= 12; k++) {
+                            double dd = span * k / 12.0;
+                            dvec3 d = glm::normalize(rm.at + rm.axis * (dd / b.radius));
+                            double wl;
+                            float cls;
+                            double hh = m->height(d, &wl, 0.0f, 99, true, &cls);
+                            LOGI("  %+8.0f m: ground %8.2f water %8.2f class %+.2f", dd, hh, wl, cls);
+                        }
+                        if (const char* cs = getenv("RIVER_CROSS")) {
+                            // Cross-section this far along the axis (m, negative: upstream).
+                            double along = atof(cs);
+                            dvec3 c0 = glm::normalize(rm.at + rm.axis * (along / b.radius));
+                            dvec3 across = glm::normalize(glm::cross(c0, rm.axis));
+                            for (int k = -20; k <= 20; k++) {
+                                dvec3 d = glm::normalize(c0 + across * (k * 40.0 / b.radius));
+                                double wl;
+                                float cls;
+                                double hh = m->height(d, &wl, 0.0f, 99, true, &cls);
+                                LOGI("  across %+5d m: ground %8.2f water %8.2f class %+.2f", k * 40, hh, wl, cls);
+                            }
+                        }
+                    }
+                }
+            }
         } else if (cmd == "riverview") {
             // riverview <body> <rank> <altitude m> <pitch>: hover over a large river looking downstream
             int i, rank;

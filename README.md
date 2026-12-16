@@ -106,8 +106,33 @@ planet's ocean fraction. Hydrology then runs:
 - a climate model: temperature from latitude and elevation, and moisture from
   prevailing winds with rain shadows
 
-The resulting river network is carved into the terrain, with meanders and with
-widths that grow downstream.
+The resulting river network is carved into the terrain. Rivers always run
+downhill, meander more on gentle lowland slopes than in steep uplands, vary in
+width (with islands and bars in the wide ones), and widen towards the sea.
+Runoff depends on the climate: dry country has few rivers, and rivers crossing
+deserts lose water on the way.
+
+Every hollow holds a lake whose surface spreads until evaporation balances the
+inflow. Lakes in wet climates overflow and drain on. In dry ones the water
+never reaches the sill, leaving a salt lake ringed by salt flats, or a salt pan
+that only floods now and then. Deserts drain through dry washes (wadis) that
+run only after rare storms, often out onto those pans. Mountains catch more
+rain and snow than the lowlands around them.
+
+Rivers end in every way real ones do:
+
+- at the sea, in estuaries or in deltas, depending on how much sediment the
+  river carries against the waves and tides. Deltas can be lobate,
+  bird's-foot, wave-dominated cusps, or tidal mazes of channels and islands.
+- in lakes, with lake deltas, including salt lakes without an outlet
+- on salt pans
+- in inland deltas, where a big river spreads into marsh and pools and
+  evaporates
+- by drying up, as a losing stream that narrows into a dry wash
+- underground, through a sinkhole in limestone (karst) country. The river runs
+  on beneath a dry valley and comes back up at a spring, and dolines pit the
+  land around it.
+- by joining another river
 
 On top of that, every planet gets its own geology mix, and regional fields vary
 it from place to place: plains that range from nearly flat to tall hill
@@ -160,6 +185,9 @@ ship                      circularize               info
 debug N                   ui 0|1                    quit
 lod PIXELS                bodyframe I X Y Z QW QX QY QZ
 feature I KIND DIST ALT PITCH  (KIND: volcano, cliff, terrace, flat, hilly)
+riverend I KIND RANK ALT PITCH [BACK]
+          (KIND: estuary, delta, birdsfoot, cuspate, tidal, lakedelta, saltlake,
+           saltpan, inland, dry, sinkhole; largest first, in daylight if any)
 fly X Y Z FRAMES          (hold movement keys: x right, y up, z back)
 ```
 

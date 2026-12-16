@@ -33,7 +33,7 @@ struct PlanetGpu {
     std::shared_ptr<MacroJob> job;
     std::shared_ptr<PlanetMacro> macro;
     bool uploaded = false;
-    Texture macro0, macro1;
+    Texture macro0, macro1, macro2;
     std::unique_ptr<TerrainNode> roots[6];
     Texture lut;
     Texture elevCube;         // ground level for the weather (PlanetMacro::elevCube)

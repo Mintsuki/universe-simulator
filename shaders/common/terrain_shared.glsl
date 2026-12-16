@@ -257,11 +257,48 @@ float duneHeight(PlanetShape P, int kStart, int kEnd, float sandiness) {
     return h * sandiness;
 }
 
+// Sinkholes (dolines) pitting limestone country; karst 0..1 scales their depth
+// (presence depends on the lattice cell alone, so none is ever cut in half).
+float dolineHeight(PlanetShape P, float karst, float texelM) {
+    if (karst <= 0.01f) return 0.0f;
+    int k = int(log2(P.radius / 350.0f));
+    float cellM = P.radius * exp2(-float(k));
+    float res = smoothstep(2.0f, 6.0f, 0.2f * cellM / max(texelM, 1e-3f));
+    if (res <= 0.0f) return 0.0f;
+    OctPt o = octavePoint(k);
+    vec3 fl = floor(o.p);
+    vec3 c0 = o.base + fl;
+    vec3 f = o.p - fl;
+    float h = 0.0f;
+    for (int dz = -1; dz <= 1; dz++) {
+        for (int dy = -1; dy <= 1; dy++) {
+            for (int dx = -1; dx <= 1; dx++) {
+                vec3 off = vec3(float(dx), float(dy), float(dz));
+                vec3 c = c0 + off;
+                vec3 hv = hashVec(c, mod289f(P.seed + 811.0f));
+                if (hv.x > 0.55f) continue;
+                vec3 j = hashVec(c, mod289f(P.seed + 812.0f));
+                vec3 dv = f - (off + 0.15f + 0.7f * j);
+                float vz = dot(dv, o.up);
+                float near = 1.0f - smoothstep(0.4f, 0.5f, abs(vz));
+                if (near <= 0.0f) continue;
+                float R = 0.12f + 0.22f * hv.y; // radius in cells
+                float d = length(dv - o.up * vz) / R;
+                if (d >= 1.0f) continue;
+                float bowl = 1.0f - d * d;
+                h -= R * cellM * (0.25f + 0.2f * hv.z) * bowl * bowl * near;
+            }
+        }
+    }
+    return h * karst * res;
+}
+
 // Everything added to the macro elevation except rivers and craters: hills,
-// tablelands, strata, volcanoes and dunes. elev is the macro elevation (m),
-// moist 0..1, sand 0..1. Returns (height offset m, steep-rock mask, volcanic
-// mask, plateau fraction).
-vec4 surfaceRelief(PlanetShape P, float elev, float rough, float moist, float sand, int kEnd, float texelM, float valley) {
+// tablelands, strata, volcanoes, dunes and sinkholes. elev is the macro
+// elevation (m), moist 0..1, sand 0..1, panFlat 0..1 levels salt pans, karst 0..1.
+// Returns (height offset m, steep-rock mask, volcanic mask, plateau fraction).
+vec4 surfaceRelief(PlanetShape P, float elev, float rough, float moist, float sand, int kEnd, float texelM, float valley,
+                   float panFlat, float karst) {
     float mtn = clamp(rough * 1.2f - 0.1f, 0.0f, 1.0f);
     float hm = (P.debugOff & 1) != 0 ? 1.0f : hillMultiplier(P);
     float h = detailHeight(P, rough, mtn, kEnd, texelM, hm) * (1.0f - 0.85f * valley);
@@ -283,6 +320,9 @@ vec4 surfaceRelief(PlanetShape P, float elev, float rough, float moist, float sa
     vec2 v = (P.debugOff & 8) != 0 ? vec2(0.0f) : volcanoHeight(P, rough, kEnd, texelM);
     h += v.x * (1.0f - valley);
     if ((P.type == 5 || P.type == 11) && (P.debugOff & 16) == 0) h += duneHeight(P, P.kMacro, kEnd, sand) * (1.0f - valley);
+    h += dolineHeight(P, karst, texelM) * (1.0f - valley);
+    // Salt pans are the flattest ground there is.
+    h *= 1.0f - panFlat;
     // On worlds with seas, keep land above water: hollows may dip to 30% of the
     // macro elevation, so the coastlines and drainage of the macro map hold.
     if (liquidWorld && elev > 0.0f) {
@@ -297,24 +337,49 @@ vec4 surfaceRelief(PlanetShape P, float elev, float rough, float moist, float sa
 // ---- Rivers (segments from PlanetMacro::chunkRivers, offsets from a reference
 // direction; q is the sample's offset from that same reference).
 
-// The nearest channel so far. a: distance to the channel edge, distance to the
-// centre line (m), width, water level; b: distance along the river in channel
-// widths, signed offset from the centre line (m).
+// a: nearest channel: distance to its edge, to its centre line (m), width, water
+//    level. b: nearest channel: distance along the river in channel widths,
+//    signed offset from its centre line (m), its band (m), its kind (RiverKind).
+// c: over all channels: delta or wetland plain height (m), how fully the plain
+//    replaces the ground, wetland, depth of a sinkhole (m).
+// d: over all channels: x: how far a delta builds out under water (weight);
+//    y: how much the relief is subdued around delta and wetland plains.
 struct RiverHit {
     vec4 a;
     vec4 b;
+    vec4 c;
+    vec4 d;
 };
 
 RiverHit riverStart() {
     RiverHit r;
     r.a = vec4(1e30f, 1e30f, 0.0f, 0.0f);
     r.b = vec4(0.0f);
+    r.c = vec4(-1e30f, 0.0f, 0.0f, 0.0f);
+    r.d = vec4(0.0f);
     return r;
 }
 
+// Shoreline wobble of delta plains and wetlands (multiplies their bands).
+float riverBandScale(PlanetShape P) {
+    OctPt o = octavePoint(int(log2(P.radius / 3000.0f)));
+    OctPt o2 = octavePoint(int(log2(P.radius / 700.0f)));
+    return 0.85f + 0.5f * gnoise(o.base, o.p, mod289f(P.seed + 741.0f)) + 0.3f * gnoise(o2.base, o2.p, mod289f(P.seed + 743.0f));
+}
+
+// Pools and lagoons on delta plains and in marshes (0..1), faded out where the
+// chunk cannot resolve them.
+float pondMask(PlanetShape P, float texelM) {
+    int k = int(log2(P.radius / 400.0f));
+    OctPt o = octavePoint(k);
+    OctPt o2 = octavePoint(k + 2);
+    float n = gnoise(o.base, o.p, mod289f(P.seed + 731.0f)) + 0.5f * gnoise(o2.base, o2.p, mod289f(P.seed + 733.0f));
+    return smoothstep(0.12f, 0.35f, n) * smoothstep(2.0f, 4.0f, P.radius * exp2(-float(k)) / max(texelM, 1e-3f));
+}
+
 // q: the sample's offset from the segments' reference direction; up: the
-// sample's own direction.
-RiverHit riverNearest(RiverHit best, vec3 q, vec3 up, vec4 A, vec4 B, vec4 L, float radius) {
+// sample's own direction. E: bands at the ends (m), kind, sinkhole radius at B.
+RiverHit riverNearest(RiverHit best, vec3 q, vec3 up, vec4 A, vec4 B, vec4 L, vec4 E, float radius, float bandScale) {
     vec3 a = vec3(A);
     vec3 sg = vec3(B) - a;
     float t = clamp(dot(q - a, sg) / max(dot(sg, sg), 1e-30f), 0.0f, 1.0f);
@@ -322,47 +387,110 @@ RiverHit riverNearest(RiverHit best, vec3 q, vec3 up, vec4 A, vec4 B, vec4 L, fl
     float d = length(dv) * radius;
     float w = mix(A.w, B.w, t);
     float n = d - w * 0.5f;
+    float lev = mix(L.x, L.y, t);
+    float band = mix(E.x, E.y, t) * bandScale;
+    if (band > 1.0f) {
+        // The plain a delta distributary builds (levees highest by the channel,
+        // then a gentle submerged front), or the flat a wetland channel floods.
+        // Combined with max over all channels, so it stays continuous where one
+        // channel takes over from the next. The front fades out within 1.5 km
+        // past the band; beyond 2 km the plain plunges out of the way (chunks
+        // collect channels about that far).
+        float x = d / band;
+        float beyond = max(d - band, 0.0f);
+        float far = max(beyond - 2000.0f, 0.0f);
+        bool wetland = E.z > 1.5f;
+        float plain = wetland ? lev + 0.4f - 0.05f * beyond : lev + 1.4f - min(x, 1.0f) - 0.012f * beyond;
+        plain -= 0.05f * far * far;
+        float wgt = 1.0f - smoothstep(1.0f, 1.5f, x);
+        best.c.x = max(best.c.x, plain);
+        best.c.y = max(best.c.y, wgt);
+        // (Ramped in with the band, so a drowned valley above the delta narrows
+        // into it gradually.)
+        if (!wetland) best.d.x = max(best.d.x, (1.0f - smoothstep(band, band + 1500.0f, d)) * smoothstep(0.0f, 600.0f, band));
+        // Hills return gradually beyond the plain (however narrow its band).
+        best.d.y = max(best.d.y, 1.0f - smoothstep(band, band * 1.5f + 300.0f, d));
+        // Marsh on the plain (not along the river arriving at it).
+        best.c.z = max(best.c.z, wgt * (wetland ? 1.0f : (E.z > 0.5f ? 0.5f : 0.0f)));
+    }
+    if (E.w > 0.0f) {
+        // The sinkhole a karst river vanishes into.
+        float de = length(q - vec3(B)) * radius / E.w;
+        float bowl = max(1.0f - de * de, 0.0f);
+        best.c.w = max(best.c.w, E.w * 0.2f * bowl * bowl);
+    }
     if (n < best.a.x) {
         float side = dot(cross(sg, dv), up) >= 0.0f ? 1.0f : -1.0f;
-        best.a = vec4(n, d, w, mix(L.x, L.y, t));
-        best.b = vec4(mix(L.z, L.w, t), side * d, 0.0f, 0.0f);
+        best.a = vec4(n, d, w, lev);
+        best.b = vec4(mix(L.z, L.w, t), side * d, band, E.z);
     }
     return best;
 }
 
-// How much a river valley suppresses the relief around it (0..1).
+// How much a river valley (or a delta plain) suppresses the relief around it (0..1).
 float riverValley(RiverHit hit) {
     vec4 best = hit.a;
-    if (best.z <= 0.0f) return 0.0f;
+    if (best.z <= 0.0f) return hit.d.y;
     float halfW = best.z * 0.5f;
-    return 1.0f - smoothstep(halfW, halfW + max(best.z * 4.0f, 400.0f), best.y);
+    return max(hit.d.y, 1.0f - smoothstep(halfW, halfW + max(best.z * 4.0f, 400.0f), best.y));
 }
 
 // Carve the channel: banks only ever lower the ground towards the water, and
-// cut steeper canyon walls through tablelands. Returns (height, water level, wetness).
-vec3 riverCarve(float h, float water, float macroElev, RiverHit hit, float plateauFrac, bool liquid) {
+// cut steeper canyon walls through tablelands. Delta plains and wetlands level
+// the ground around their channels. pond: pondMask; texelM: the chunk's texel
+// size. Returns (height, water level, wetness, surface class: + pale sediment
+// or salt, - marsh).
+vec4 riverCarve(float h, float water, float macroElev, RiverHit hit, float plateauFrac, bool liquid, float pond, float texelM) {
     vec4 best = hit.a;
-    float wet = 0.0f;
+    float wet = 0.0f, cls = 0.0f;
+    if (hit.c.x > -1e4f) {
+        // Levelled to the plain near the channels, but not up hillsides: only
+        // on low ground near the plain's level. Under water the delta front
+        // builds out (only there, or it would raise dry hollows).
+        float keep = 1.0f - smoothstep(25.0f, 120.0f, macroElev - hit.c.x);
+        float under = 1.0f - smoothstep(water - 3.0f, water + 3.0f, h);
+        h = mix(h, max(h, hit.c.x), hit.d.x * under);
+        // Levels low rises onto the plain, but leaves the hills around it alone
+        // (no trough with walls along the band's edge).
+        float wf = hit.c.y * keep * (1.0f - smoothstep(4.0f, 25.0f, h - hit.c.x));
+        if (hit.c.x > h) wf *= under;
+        h = mix(h, hit.c.x, wf);
+        float marshW = hit.c.z * keep;
+        if (marshW > 0.0f) {
+            float dip = 2.2f * pond * marshW;
+            h -= dip;
+            if (liquid && dip > 0.95f) water = max(water, hit.c.x - 0.9f);
+            cls = -marshW;
+            wet = marshW;
+        }
+    }
+    h -= hit.c.w; // sinkhole
     if (best.z > 0.0f) {
-        float halfW = best.z * 0.5f;
-        bool flowing = best.w > -1e5f;
-        float level = flowing ? best.w : macroElev - 3.0f;
-        float depth = 1.5f + best.z * 0.035f;
+        // Channels narrower than the mesh can resolve are drawn ~1.5 texels wide
+        // (rather than as a dotted line), and shallower to match.
+        float trueHalfW = best.z * 0.5f;
+        float halfW = max(trueHalfW, 0.75f * texelM);
+        // Dry washes and karst valleys (kinds 3, 4) keep the river's levels but
+        // carry no water; on worlds without liquid every channel is dry.
+        bool dryKind = hit.b.w > 2.5f;
+        bool flowing = best.w > -1e5f && !dryKind;
+        float level0 = best.w > -1e5f ? best.w : macroElev - 3.0f;
+        float level = level0 - hit.c.w; // the channel (and its water) pours down into a sinkhole
+        float depth = (1.5f + best.z * 0.035f) * trueHalfW / halfW * (dryKind ? 0.5f : 1.0f);
         // Capped so it stays within the reach that chunks collect segments for.
         float bank = min(halfW * 2.0f + max(h - level, 0.0f) * mix(6.0f, 1.4f, plateauFrac) + 60.0f, 1500.0f);
         if (best.y < halfW + bank) {
             float tt = smoothstep(halfW, halfW + bank, best.y);
-            wet = 1.0f - tt;
+            wet = max(wet, 1.0f - tt);
+            if (dryKind && hit.b.w < 3.5f) cls = max(cls, 0.35f * (1.0f - smoothstep(halfW, halfW * 1.6f + 20.0f, best.y))); // pale gravel bed
             if (best.y < halfW) {
                 float r = best.y / halfW;
                 h = min(h, level - depth * max(1.0f - r * r, 0.0f) - 0.3f);
                 if (flowing && liquid) water = max(water, level);
-                // Islands and sand bars in wide channels, laid out in channel
-                // coordinates (along, across), clear of the banks.
                 // Islands: lens-shaped, a few channel widths long, near mid-channel,
                 // coming and going along the river (wide rivers have more).
                 float w = best.z;
-                if (w > 50.0f) {
+                if (w > 50.0f && trueHalfW >= halfW) {
                     // hit.b.x counts channel widths along the river (see RiverSeg::u0).
                     vec3 ia = mod(vec3(hit.b.x / 3.5f, 1.3f, 3.7f), 289.0f);
                     vec3 fa = floor(ia);
@@ -383,5 +511,5 @@ vec3 riverCarve(float h, float water, float macroElev, RiverHit hit, float plate
             }
         }
     }
-    return vec3(h, water, wet);
+    return vec4(h, water, wet, cls);
 }

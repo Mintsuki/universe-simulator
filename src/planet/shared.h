@@ -34,16 +34,22 @@ struct Shape {
 // Relief added to the macro elevation (all but rivers and craters):
 // (height m, steep-rock mask, volcanic mask, plateau fraction).
 vec4 surfaceRelief(const OctaveSet& o, const Shape& s, float elev, float rough, float moist, float sand, int kEnd,
-                   float texelM = 0.0f, float valley = 0.0f);
+                   float texelM = 0.0f, float valley = 0.0f, float flat = 0.0f, float karst = 0.0f);
 vec2 craterHeight(const OctaveSet& o, const Shape& s, int kStart, int kEnd, float texelM = 0.0f);
 // River helpers shared with the chunk generator (see terrain_shared.glsl).
 struct RiverHit { // as in terrain_shared.glsl
     vec4 a{1e30f, 1e30f, 0.0f, 0.0f};
     vec4 b{0.0f};
+    vec4 c{-1e30f, 0.0f, 0.0f, 0.0f};
+    vec4 d{0.0f};
 };
-RiverHit riverNearest(const RiverHit& best, vec3 q, vec3 up, vec4 a, vec4 b, vec4 lv, float radius);
+RiverHit riverNearest(const RiverHit& best, vec3 q, vec3 up, vec4 a, vec4 b, vec4 lv, vec4 ex, float radius, float bandScale);
 float riverValley(const RiverHit& best);
-vec3 riverCarve(float h, float water, float macroElev, const RiverHit& best, float plateauFrac, bool liquid);
+// (height, water level, wetness, surface class)
+vec4 riverCarve(float h, float water, float macroElev, const RiverHit& best, float plateauFrac, bool liquid, float pond,
+                float texelM);
+float riverBandScale(const OctaveSet& o, const Shape& s);
+float pondMask(const OctaveSet& o, const Shape& s, float texelM);
 float duneHeight(const OctaveSet& o, const Shape& s, int kStart, int kEnd, float sandiness);
 // Raw noise for CPU generators: octave k noise at the point.
 float noiseAt(const OctaveSet& o, int k, uint32_t seed);
