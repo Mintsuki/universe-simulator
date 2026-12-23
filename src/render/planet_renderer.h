@@ -58,6 +58,8 @@ struct PlanetGpu {
     double nextTime = 0, cloudSeen = -1e30;
     float cloudMix(double t) const { return nextValid ? (float)std::clamp((t - cloudTime) / (nextTime - cloudTime), 0.0, 1.0) : 0.0f; }
     bool cloudsReady = false;
+    int cloudFirst = 0;       // faces done of the very first map
+    bool shown = false;       // its terrain has been drawn before
     double cloudTime = -1e30;  // time of the displayed map
     double cloudBuildTime = 0; // time of the map being built
     int cloudFace = 6;         // next face of the map being built (6 = idle)
@@ -74,7 +76,7 @@ public:
     void reload();
     // Prepares resources; returns true when the LOD terrain can draw this body.
     bool wantsBody(const Body& b, double pixelRadius);
-    void renderBody(Renderer& r, const FrameView& v, const StarSystem& sys, int index, double simTime,
+    bool renderBody(Renderer& r, const FrameView& v, const StarSystem& sys, int index, double simTime,
                     const vec3& lightDir, float irradiance, const vec3& lightColor);
     void renderAtmospheres(Renderer& r, const FrameView& v, const StarSystem& sys, double simTime);
     // Rain or snow around the camera when it is below precipitating clouds.

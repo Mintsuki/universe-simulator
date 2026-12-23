@@ -145,6 +145,7 @@ void PlanetRenderer::reload() {
                 drop(root.get());
             }
         pg->cloudsReady = false;
+        pg->cloudFirst = 0;
         pg->lutReady = false;
     }
 }
@@ -237,6 +238,7 @@ void PlanetRenderer::upload(PlanetGpu& pg) {
             glTexSubImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, 0, 0, 0, E, E, GL_RG, GL_FLOAT, m.seaCube.data() + (size_t)f * E * E);
         pg.seasonTime = -1e30;
         pg.cloudsReady = false; // (made before the land was known)
+        pg.cloudFirst = 0;
     }
     for (int f = 0; f < 6; f++) {
         auto n = std::make_unique<TerrainNode>();
@@ -484,15 +486,20 @@ void PlanetRenderer::updateClouds(Renderer& r, PlanetGpu& pg, const Body& b, dou
         glDispatchCompute(SIZE / 8, SIZE / 8, 1);
     };
     if (!pg.cloudsReady) {
-        for (auto& t : pg.clouds) t.createCube(SIZE, GL_RGBA8, 11);
-        for (auto& t : pg.high) t.createCube(SIZE, GL_RGBA8, 11);
-        for (int f = 0; f < 6; f++) renderFace(pg.clouds[pg.cloudFront], pg.high[pg.cloudFront], f, simTime);
+        // (A face a frame here as well: all at once would hold up the picture for half a second.)
+        if (pg.cloudFirst == 0) {
+            for (auto& t : pg.clouds) t.createCube(SIZE, GL_RGBA8, 11);
+            for (auto& t : pg.high) t.createCube(SIZE, GL_RGBA8, 11);
+            pg.cloudTime = simTime;
+        }
+        renderFace(pg.clouds[pg.cloudFront], pg.high[pg.cloudFront], pg.cloudFirst, pg.cloudTime);
+        if (++pg.cloudFirst < 6) return;
+        pg.cloudFirst = 0;
         glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
         pg.high[pg.cloudFront].bind(6);
         glGenerateMipmap(GL_TEXTURE_CUBE_MAP);
         pg.clouds[pg.cloudFront].bind(6);
         glGenerateMipmap(GL_TEXTURE_CUBE_MAP);
-        pg.cloudTime = simTime;
         pg.cloudsReady = true;
         pg.cloudFace = 6;
         if (const char* dir = getenv("CLOUD_DUMP")) {
@@ -907,16 +914,25 @@ void PlanetRenderer::keepLive(Renderer& r, const StarSystem& sys, int index, dou
     updateClouds(r, pg, b, simTime, false);
 }
 
-void PlanetRenderer::renderBody(Renderer& r, const FrameView& v, const StarSystem& sys, int index, double simTime,
+bool PlanetRenderer::renderBody(Renderer& r, const FrameView& v, const StarSystem& sys, int index, double simTime,
                                 const vec3& lightDir, float irradiance, const vec3& lightColor) {
     const Body& b = sys.bodies[index];
     PlanetGpu& pg = get(b);
-    if (!pg.uploaded) return;
+    if (!pg.uploaded) return false;
     ensureLut(pg, b);
     pg.sunB = glm::normalize(glm::inverse(b.orientation(simTime)) * dvec3(lightDir));
     updateSeason(pg, sys, index, simTime);
     updateClouds(r, pg, b, simTime, false);
     pg.liveFrame = frame_;
+    if (!pg.shown) {
+        // The first time all it takes is made bit by bit, while the planet shows as it did.
+        if (b.atm.clouds && !pg.cloudsReady) return false;
+        int todo = 0;
+        for (auto& root : pg.roots)
+            if (root->layer < 0 && ++todo <= 2) generate(r, pg, b, root.get());
+        if (todo > 2) return false;
+        pg.shown = true;
+    }
     const PlanetMacro& m = *pg.macro;
 
     dquat q = b.orientation(simTime);
@@ -1053,7 +1069,7 @@ void PlanetRenderer::renderBody(Renderer& r, const FrameView& v, const StarSyste
         for (auto& root : pg.roots) prune(root.get());
 
     lastDraw_ = draw;
-    if (draw.empty()) return;
+    if (draw.empty()) return true;
 
     // Shadows belong to the body the camera is at.
     dvec3 sunB = glm::normalize(Ri * dvec3(lightDir));
@@ -1192,6 +1208,7 @@ void PlanetRenderer::renderBody(Renderer& r, const FrameView& v, const StarSyste
     glDrawElementsInstanced(GL_TRIANGLES, gridIndexCount_, GL_UNSIGNED_SHORT, nullptr, (GLsizei)inst.size());
     glBindVertexArray(0);
     gpuProfile("terrain");
+    return true;
 }
 
 bool PlanetRenderer::probeWeather(const Body& b, const std::vector<vec3>& dirs, std::vector<vec4>& out, std::vector<vec4>* high,

@@ -289,10 +289,7 @@ void SystemRenderer::render(Renderer& r, const FrameView& v, World& w, int selec
             giant_.set("uRingRadii", vec2((float)b.ringInner, (float)b.ringOuter));
             r.noise3D().bind(5);
         } else {
-            if (planets_ && planets_->wantsBody(b, px)) {
-                planets_->renderBody(r, v, sys, (int)i, simT, toF(lightDir), (float)(E * W_TO_SCENE), lightColor);
-                continue;
-            }
+            if (planets_ && planets_->wantsBody(b, px) && planets_->renderBody(r, v, sys, (int)i, simT, toF(lightDir), (float)(E * W_TO_SCENE), lightColor)) continue;
             rocky_.use();
             rocky_.set("uCenter", toF(rel));
             rocky_.set("uRadius", (float)b.radius);

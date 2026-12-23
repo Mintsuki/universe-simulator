@@ -275,6 +275,7 @@ void gpuProfile(const char* pass) {
     auto now = clock::now();
     double ms = std::chrono::duration<double, std::milli>(now - last).count();
     last = now;
+    if (ms > 100.0) LOGI("slow pass: %s took %.0f ms", pass, ms);
     bool found = false;
     for (auto& [n, t] : sums)
         if (n == pass) { t += ms; found = true; }

@@ -7,6 +7,7 @@
 #include <mutex>
 #include <condition_variable>
 #include <functional>
+#include <memory>
 #include <deque>
 #include <vector>
 #include <atomic>
@@ -26,29 +27,30 @@ public:
         }
         cv_.notify_one();
     }
-    // Run fn(i) for i in [0,n) across the pool, blocking until done. The calling
-    // thread takes part, so it is safe to call from a worker.
+    // Run fn(i) for i in [0,n) across the pool, blocking until done. The calling thread takes
+    // part, so it is safe to call from a worker; and it never does any other work meanwhile, nor
+    // waits for a thread that is busy with some (the main thread would stand still for seconds
+    // while the maps of a planet are made): helpers that come too late find nothing left to do.
     void parallelFor(int n, const std::function<void(int)>& fn) {
         if (n <= 0) return;
-        std::atomic<int> next{0}, done{0};
-        int helpers = std::min<int>((int)workers_.size(), n - 1);
-        auto body = [&]() {
-            int i;
-            while ((i = next.fetch_add(1)) < n) {
-                fn(i);
-                done.fetch_add(1);
+        struct Batch {
+            std::atomic<int> next{0}, done{0};
+            int n;
+            const std::function<void(int)>* fn; // (there as long as not all is done)
+            void work() {
+                for (int i; (i = next.fetch_add(1)) < n;) {
+                    (*fn)(i);
+                    if (done.fetch_add(1) + 1 == n) done.notify_all();
+                }
             }
         };
-        std::atomic<int> helpersFinished{0};
-        for (int h = 0; h < helpers; h++) {
-            submit([&]() { body(); helpersFinished.fetch_add(1); }, -1);
-        }
-        body();
-        // Wait for all items and for helpers to leave the lambda (they reference locals).
-        while (done.load() < n || helpersFinished.load() < helpers) {
-            // Helpers might still be queued behind other work; run queued work meanwhile.
-            if (!runOne()) std::this_thread::yield();
-        }
+        auto batch = std::make_shared<Batch>();
+        batch->n = n;
+        batch->fn = &fn;
+        const int helpers = std::min<int>((int)workers_.size(), n - 1);
+        for (int h = 0; h < helpers; h++) submit([batch] { batch->work(); }, -1);
+        batch->work();
+        for (int d; (d = batch->done.load()) < n;) batch->done.wait(d);
     }
     int threads() const { return (int)workers_.size(); }
     size_t pending() {
@@ -70,17 +72,6 @@ private:
         }
         cv_.notify_all();
         for (auto& t : workers_) t.join();
-    }
-    bool runOne() {
-        std::function<void()> fn;
-        {
-            std::lock_guard<std::mutex> lk(m_);
-            if (q_.empty()) return false;
-            fn = std::move(q_.front());
-            q_.pop_front();
-        }
-        fn();
-        return true;
     }
     void loop() {
         for (;;) {
