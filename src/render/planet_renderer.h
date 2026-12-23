@@ -197,6 +197,10 @@ public:
     bool fineClouds = false; // look at every 4th pixel of the clouds each frame, not every 9th
     int chunkBudget = 24;
     int chunksDrawn = 0;
+    // What was renewed since last cleared, to find what makes the picture jump: bits 0-3 terrain
+    // shadow maps, 4-5 cloud shadows, 6 weather here, 7 fog and ridge clouds, 8 weather maps,
+    // 9 clouds started afresh, 10 terrain chunks.
+    uint32_t events = 0;
     int chunksGenerated = 0;
     size_t pendingMacros() const;
 
@@ -236,6 +240,9 @@ private:
     void updateStorms(const StarSystem& sys, int index, const dvec3& camBody, double simTime, double now);
     void setStormUniforms(Shader& s, uint64_t body, int unit);
     void setWeatherUniforms(Shader& s, const PlanetGpu& pg, int unit, int unitNext, double t);
+    // The map that follows cloudTex() or highTex(), for shaders that fade from one to the
+    // other (they would jump every quarter of an hour), and how far now lies between them.
+    void setNextMap(Shader& s, const char* name, const PlanetGpu& pg, bool high, int unit, double t);
     std::vector<Storm> storms_, stormsNow_;
     Storm forcedStorm_;
     Shader stormMap_;
@@ -362,5 +369,7 @@ private:
     std::vector<TerrainNode*> lastDraw_;
 public:
     void validate(const Body& b);
+    // Do the chunks on screen meet along their edges? Logs the worst steps.
+    void checkSeams(const Body& b, int show);
 private:
 };

@@ -27,6 +27,22 @@ struct RiverSeg {
                          // or of the wetland an inland delta floods, at the ends
     int kind = 0;        // RiverKind
     float sink = 0;      // radius (m) of a sinkhole the river vanishes into at p1
+    // Levels at even steps from p0 to p1, fitted to the ground beside the river.
+    static constexpr int NLEV = 16;
+    float lev[NLEV + 1] = {};
+    bool fitted = false;
+    float cut = 0;       // most that the river changes the ground (m): what leaving it out would show
+    float levelAt(double t) const {
+        if (!fitted) return (float)(l0 + (l1 - l0) * t);
+        double x = t * NLEV;
+        int k = x < 0.0 ? 0 : x >= NLEV ? NLEV - 1 : (int)x;
+        return (float)(lev[k] + (lev[k + 1] - lev[k]) * (x - k));
+    }
+    // The course without its meanders: Catmull-Rom through prev, p0, p1, next (not normalised).
+    dvec3 course(double t) const {
+        double t2 = t * t, t3 = t2 * t;
+        return 0.5 * ((2.0 * p0) + (-prev + p1) * t + (2.0 * prev - 5.0 * p0 + 4.0 * p1 - next) * t2 + (-prev + 3.0 * p0 - 3.0 * p1 + next) * t3);
+    }
     uint32_t seed;
 };
 
@@ -75,7 +91,7 @@ public:
     // Interleaved RGBA, (6 * S * S) texels each, with PAD texels of border per face.
     std::vector<float> d0; // elevation, water level, lake mask, river flow
     std::vector<float> d1; // temperature C, moisture, roughness, extra
-    std::vector<float> d2; // salt (brine lakes, salt pans), marsh, karst, unused
+    std::vector<float> d2; // salt (brine lakes, salt pans), marsh, karst, country along rivers
     std::vector<RiverSeg> rivers;
     std::vector<RiverMouth> mouths;
     std::vector<std::vector<uint32_t>> bins; // [face * NB * NB]

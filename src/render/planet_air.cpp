@@ -129,10 +129,11 @@ void PlanetRenderer::updateOrography(const StarSystem& sys, int index, const dve
         return;
     }
     // (Fog shows up with the map: no fading in from pictures without it.)
-    if (oroBody_ != b.id) cloudPrev_ = CloudHistory();
+    if (oroBody_ != b.id) cloudPrev_ = CloudHistory(), events |= 512;
     oroBody_ = b.id;
     if (oroFrame_ && frame_ - oroFrame_ < 8 && std::abs(simTime - oroTime_) < 120.0) return;
     oroFrame_ = frame_;
+    events |= 128;
     oroTime_ = simTime;
     // Fog: thick at the end of a clear, calm, damp night, burnt off within a few
     // hours of sunrise.

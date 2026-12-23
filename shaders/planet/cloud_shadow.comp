@@ -16,7 +16,7 @@ uniform float uExtent;      // half width (m)
 uniform vec3 uSunB;
 uniform vec3 uCloudOffset;
 uniform float uDensity;
-uniform samplerCube uHigh; // high and middle cloud
+uniform samplerCube uHigh, uHighNext; // high and middle cloud, now and later
 
 void main() {
     ivec2 id = ivec2(gl_GlobalInvocationID.xy);
@@ -41,7 +41,7 @@ void main() {
         if (od * uDensity > 7.0) break;
     }
     // Thin cloud above takes a little more.
-    vec4 H = textureLod(uHigh, d, 0.0);
+    vec4 H = mix(textureLod(uHigh, d, 0.0), textureLod(uHighNext, d, 0.0), uWeatherMix);
     float above = 1.0 - 0.45 * H.b * (1.0 - 0.5 * H.a) - 0.12 * H.r;
     imageStore(oShadow, ivec3(id, uLayer), vec4(exp(-od * uDensity * 0.6) * above, od > 1e-3 ? hsum / od * 1e-3 : 0.5, 0.0, 0.0));
 }

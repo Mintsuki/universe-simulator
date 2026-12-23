@@ -318,18 +318,24 @@ float dolineHeight(PlanetShape P, float karst, float texelM) {
 
 // Everything added to the macro elevation except rivers and craters: hills,
 // tablelands, strata, volcanoes, dunes and sinkholes. elev is the macro
-// elevation (m), moist 0..1, sand 0..1, panFlat 0..1 levels salt pans, karst 0..1.
+// elevation (m), moist 0..1, sand 0..1, panFlat 0..1 levels salt pans, karst 0..1,
+// valley from riverValley, riverland 0..1 the country (tens of km) along rivers.
 // Returns (height offset m, steep-rock mask, volcanic mask, plateau fraction).
-vec4 surfaceRelief(PlanetShape P, float elev, float rough, float moist, float sand, int kEnd, float texelM, float valley,
-                   float panFlat, float karst) {
+vec4 surfaceRelief(PlanetShape P, float elev, float rough, float moist, float sand, int kEnd, float texelM, vec2 valley,
+                   float panFlat, float karst, float riverland) {
     float mtn = clamp(rough * 1.2f - 0.1f, 0.0f, 1.0f);
     float hm = (P.debugOff & 1) != 0 ? 1.0f : hillMultiplier(P);
-    float h = detailHeight(P, rough, mtn, kEnd, texelM, hm) * (1.0f - 0.85f * valley);
+    float d0 = detailHeight(P, rough, mtn, kEnd, texelM, hm);
+    // Rivers have long filled the hollows on their way: broad ones over tens of
+    // kilometres, or the river would run through them on a rampart of its own. Hills
+    // are only cleared close to the channel (gorges through high ground stay).
+    float up = 0.5f * (d0 + sqrt(d0 * d0 + 100.0f));
+    float h = up * (1.0f - 0.3f * riverland) * (1.0f - 0.85f * valley.x) + (d0 - up) * (1.0f - 0.92f * riverland) * (1.0f - 0.85f * valley.y);
     // Tablelands only on land, away from the sea floor.
     bool liquidWorld = P.type == 3 || P.type == 4 || P.type == 11;
     float landMask = liquidWorld ? smoothstep(-30.0f, 120.0f, elev) : 1.0f;
     vec3 pl = (P.debugOff & 2) != 0 ? vec3(0.0f) : plateauHeight(P, landMask, kEnd, texelM);
-    h += pl.x * (1.0f - 0.6f * valley);
+    h += pl.x * (1.0f - 0.6f * valley.x);
     // Strata in dry country.
     float arid = 1.0f - moist;
     float tAmt = P.terraces * smoothstep(0.45f, 0.8f, arid) * clamp(0.5f + regionNoise(P, max(P.kMacro - 1, 2), 421.0f) * 1.6f, 0.0f, 1.0f);
@@ -341,9 +347,9 @@ vec4 surfaceRelief(PlanetShape P, float elev, float rough, float moist, float sa
         h = terraced(elev + h, stepH, tAmt * fade) - elev;
     }
     vec2 v = (P.debugOff & 8) != 0 ? vec2(0.0f) : volcanoHeight(P, rough, kEnd, texelM);
-    h += v.x * (1.0f - valley);
-    if ((P.type == 5 || P.type == 11) && (P.debugOff & 16) == 0) h += duneHeight(P, P.kMacro, kEnd, sand) * (1.0f - valley);
-    h += dolineHeight(P, karst, texelM) * (1.0f - valley);
+    h += v.x * (1.0f - valley.x);
+    if ((P.type == 5 || P.type == 11) && (P.debugOff & 16) == 0) h += duneHeight(P, P.kMacro, kEnd, sand) * (1.0f - valley.x);
+    h += dolineHeight(P, karst, texelM) * (1.0f - valley.x);
     // Salt pans are the flattest ground there is.
     h *= 1.0f - panFlat;
     // On worlds with seas, keep land above water: hollows may dip to 30% of the
@@ -450,12 +456,14 @@ RiverHit riverNearest(RiverHit best, vec3 q, vec3 up, vec4 A, vec4 B, vec4 L, ve
     return best;
 }
 
-// How much a river valley (or a delta plain) suppresses the relief around it (0..1).
-float riverValley(RiverHit hit) {
+// How much a river valley (or a delta plain) suppresses the relief around it (0..1):
+// x: hills, y: hollows (over a wider strip: their filling must not end in a slope).
+vec2 riverValley(RiverHit hit) {
     vec4 best = hit.a;
-    if (best.z <= 0.0f) return hit.d.y;
+    if (best.z <= 0.0f) return vec2(hit.d.y, hit.d.y);
     float halfW = best.z * 0.5f;
-    return max(hit.d.y, 1.0f - smoothstep(halfW, halfW + max(best.z * 4.0f, 400.0f), best.y));
+    return vec2(max(hit.d.y, 1.0f - smoothstep(halfW, halfW + max(best.z * 4.0f, 400.0f), best.y)),
+                max(hit.d.y, 1.0f - smoothstep(halfW, halfW + max(best.z * 4.0f, 1200.0f), best.y)));
 }
 
 // Carve the channel: banks only ever lower the ground towards the water, and
@@ -492,17 +500,26 @@ vec4 riverCarve(float h, float water, float macroElev, RiverHit hit, float plate
     if (best.z > 0.0f) {
         // Channels narrower than the mesh can resolve are drawn ~1.5 texels wide
         // (rather than as a dotted line), and shallower to match.
+        // Those far too narrow for it have no water here, but keep their valley: left
+        // out, a gorge would end in a cliff where a finer chunk carries it on.
         float trueHalfW = best.z * 0.5f;
-        float halfW = max(trueHalfW, 0.75f * texelM);
+        bool thin = best.z < 0.35f * texelM;
+        float halfW = thin ? trueHalfW : max(trueHalfW, 0.75f * texelM);
         // Dry washes and karst valleys (kinds 3, 4) keep the river's levels but
         // carry no water; on worlds without liquid every channel is dry.
         bool dryKind = hit.b.w > 2.5f;
-        bool flowing = best.w > -1e5f && !dryKind;
+        bool flowing = best.w > -1e5f && !dryKind && !thin;
         float level0 = best.w > -1e5f ? best.w : macroElev - 3.0f;
         float level = level0 - hit.c.w; // the channel (and its water) pours down into a sinkhole
-        float depth = (1.5f + best.z * 0.035f) * trueHalfW / halfW * (dryKind ? 0.5f : 1.0f);
+        float depth = thin ? 0.0f : (1.5f + best.z * 0.035f) * trueHalfW / halfW * (dryKind ? 0.5f : 1.0f);
         // Capped so it stays within the reach that chunks collect segments for.
         float bank = min(halfW * 2.0f + max(h - level, 0.0f) * mix(6.0f, 1.4f, plateauFrac) + 60.0f, 1500.0f);
+        // Levels are fitted to the ground (PlanetMacro: fitRiverLevels); where a little of
+        // it still lies lower, the banks slope down to it instead of ending in a wall.
+        if (flowing && liquid && best.y >= halfW && h < level) {
+            float x = best.y - halfW;
+            h = mix(h, max(h, level + 0.3f - 0.05f * x - 1e-4f * x * x), smoothstep(water - 1.0f, water + 0.5f, h));
+        }
         if (best.y < halfW + bank) {
             float tt = smoothstep(halfW, halfW + bank, best.y);
             wet = max(wet, 1.0f - tt);

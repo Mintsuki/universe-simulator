@@ -16,6 +16,8 @@
 #include <fstream>
 #include <sstream>
 #include <algorithm>
+#include <array>
+#include <numeric>
 
 using namespace units;
 
@@ -452,6 +454,8 @@ void App::updateCamFrame() {
 }
 
 void App::handleEvent(const SDL_Event& e) {
+    // (Someone is at the controls: what the flicker command sees is not the game's doing.)
+    if (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_WHEEL) flicker_.touched = true;
     ImGui_ImplSDL3_ProcessEvent(&e);
     ImGuiIO& io = ImGui::GetIO();
     switch (e.type) {
@@ -1205,6 +1209,208 @@ void App::drawUi() {
     }
 }
 
+// Takes in a frame for the flicker command. After the last one, logs a verdict:
+//  jumps: how much of the picture changes at one frame far more than it usually does there;
+//  tremble: how much of it goes back and forth all the time (each frame is held against the
+//  middle between the ones before and after, so smooth change does not count);
+//  rush: how much of it changes smoothly but too fast. A second later, a spot may show what
+//  was near it before (clouds and their shadows drift), but hardly anything else;
+//  mesh: how much of the last frame has a pattern that repeats every 2, 3 or 4 pixels.
+void App::watchFlicker() {
+    FlickerWatch& f = flicker_;
+    PlanetRenderer* pr = systemRenderer_->planets();
+    const size_t P = (size_t)width_ * height_;
+    const int W = width_ / 4, H = height_ / 4;
+    std::vector<uint8_t> px(P * 4), now(P);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadBuffer(GL_BACK);
+    glReadPixels(0, 0, width_, height_, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+    std::vector<float> lum((size_t)W * H);
+    if (f.frames == 0) f.tremble.assign(P, 0.0f), f.mean.assign(P, 0.0f);
+    JobSystem::get().parallelFor(H, [&](int by) {
+        for (int y = by * 4; y < by * 4 + 4; y++)
+            for (int x = 0; x < W * 4; x++) {
+                size_t i = (size_t)y * width_ + x;
+                const uint8_t* p = &px[i * 4];
+                now[i] = (uint8_t)((p[0] * 77 + p[1] * 153 + p[2] * 26) >> 8);
+                lum[(size_t)by * W + x / 4] += (p[0] * 0.3f + p[1] * 0.6f + p[2] * 0.1f) / 16.0f;
+                f.mean[i] += now[i];
+                if (f.frames >= 2) f.tremble[i] += std::max(std::abs(f.last[i] - 0.5f * (now[i] + f.last2[i])) - 0.5f, 0.0f);
+            }
+    });
+    f.last2.swap(f.last);
+    f.last.swap(now);
+    f.blocks.push_back(std::move(lum));
+    f.events.push_back(pr->events);
+    f.time.push_back(wallTime_);
+    pr->events = 0;
+    f.frames++;
+    if (--f.left > 0) return;
+
+    static const char* names[] = {"shadow0", "shadow1", "shadow2", "shadow3", "cloudshadow0", "cloudshadow1", "weather", "fogmap", "weathermaps", "cloudsafresh", "chunks"};
+    auto what = [&](uint32_t e) {
+        std::string s;
+        for (int k = 0; k < 11; k++)
+            if (e >> k & 1) s += std::string(s.empty() ? "" : " ") + names[k];
+        return s.empty() ? std::string("nothing known") : s;
+    };
+    const int T = f.frames - 1;
+    std::vector<int> jumps(T, 0);
+    std::vector<double> cx(T, 0.0), cy(T, 0.0);
+    std::vector<uint8_t> map((size_t)W * H * 3);
+    std::vector<float> d(T), sorted(T);
+    for (int i = 0; i < W * H; i++) {
+        for (int t = 0; t < T; t++) d[t] = std::abs(f.blocks[t + 1][i] - f.blocks[t][i]);
+        sorted = d;
+        std::nth_element(sorted.begin(), sorted.begin() + T * 3 / 4, sorted.end());
+        float usual = sorted[T * 3 / 4], limit = std::max(1.5f + 0.02f * f.blocks[0][i], usual * 5.0f), most = 0.0f;
+        for (int t = 0; t < T; t++) {
+            most = std::max(most, d[t] - usual);
+            if (d[t] <= limit) continue;
+            jumps[t]++;
+            cx[t] += i % W;
+            cy[t] += H - 1 - i / W;
+        }
+        map[((size_t)(H - 1 - i / W) * W + i % W) * 3] = (uint8_t)std::clamp(most * 16.0f, 0.0f, 255.0f);
+    }
+    // Pixels that tremble by more than one level and one part in forty, and where most of them are.
+    size_t shaky = 0;
+    const int GX = 16, GY = 9;
+    std::vector<int> grid(GX * GY, 0);
+    double all = 0.0;
+    for (int y = 0; y < H * 4; y++)
+        for (int x = 0; x < W * 4; x++) {
+            size_t i = (size_t)y * width_ + x;
+            float m = f.mean[i] / f.frames, tr = f.tremble[i] / std::max(f.frames - 2, 1);
+            all += tr;
+            uint8_t& g = map[((size_t)(H - 1 - y / 4) * W + x / 4) * 3 + 1];
+            g = std::max(g, (uint8_t)std::clamp(tr * 40.0f, 0.0f, 255.0f));
+            if (tr < 1.0f || tr < m * 0.025f) continue;
+            shaky++;
+            grid[(size_t)((height_ - 1 - y) * GY / height_) * GX + x * GX / width_]++;
+        }
+    int worst = (int)(std::max_element(grid.begin(), grid.end()) - grid.begin());
+    double rush = 0.0, rushX = 0.0, rushY = 0.0, rushAt = 0.0, rushBy = 0.0;
+    {
+        const int NEAR = 4; // blocks: 16 pixels of drift a second
+        std::vector<float> lo((size_t)W * H), hi((size_t)W * H), lo2((size_t)W * H), hi2((size_t)W * H);
+        // (Means of three frames: jumps and trembling are counted above.)
+        auto at = [&](int t, int i) { return (f.blocks[t - 1][i] + f.blocks[t][i] + f.blocks[t + 1][i]) / 3.0f; };
+        for (int a = 1, b = 1; a + 1 < f.frames; a += 8) {
+            while (b + 1 < f.frames && f.time[b] - f.time[a] < 1.0) b++;
+            if (b + 1 >= f.frames) break;
+            for (int pass = 0; pass < 2; pass++)
+                JobSystem::get().parallelFor(H, [&](int y) {
+                    for (int x = 0; x < W; x++) {
+                        float l = 1e9f, h = -1e9f;
+                        for (int k = -NEAR; k <= NEAR; k++) {
+                            int j = pass == 0 ? y * W + std::clamp(x + k, 0, W - 1) : std::clamp(y + k, 0, H - 1) * W + x;
+                            l = std::min(l, pass == 0 ? at(a, j) : lo2[j]);
+                            h = std::max(h, pass == 0 ? at(a, j) : hi2[j]);
+                        }
+                        (pass == 0 ? lo2 : lo)[(size_t)y * W + x] = l;
+                        (pass == 0 ? hi2 : hi)[(size_t)y * W + x] = h;
+                    }
+                });
+            int n = 0;
+            double sx = 0, sy = 0, by = 0;
+            for (int i = 0; i < W * H; i++) {
+                float v = at(b, i), off = std::max(v - hi[i], lo[i] - v) / (float)(f.time[b] - f.time[a]);
+                uint8_t& m = map[((size_t)(H - 1 - i / W) * W + i % W) * 3 + 2];
+                m = std::max(m, (uint8_t)std::clamp(off * 30.0f, 0.0f, 255.0f));
+                if (off < 1.5f + 0.02f * hi[i]) continue;
+                n++;
+                sx += i % W;
+                sy += H - 1 - i / W;
+                by += off;
+            }
+            double share = 100.0 * n / (W * H);
+            if (share > rush) rush = share, rushX = sx / n * 4, rushY = sy / n * 4, rushAt = f.time[a] - f.time[0], rushBy = by / n;
+        }
+    }
+    std::vector<int> bad;
+    for (int t = 0; t < T; t++)
+        if (jumps[t] > W * H / 1000) bad.push_back(t);
+    double shake = 100.0 * shaky / P;
+    double mesh = 0.0, meshX = 0.0, meshY = 0.0;
+    {
+        const int B = 36; // a multiple of all the periods
+        int n = 0, tiles = 0;
+        auto at = [&](int x, int y) { return (float)f.last[(size_t)y * width_ + x]; };
+        for (int ty = 0; (ty + 1) * B + 2 < height_; ty++)
+            for (int tx = 0; (tx + 1) * B + 2 < width_; tx++) {
+                tiles++;
+                std::vector<float> hp((size_t)B * B);
+                double level = 0.0;
+                for (int y = 0; y < B; y++)
+                    for (int x = 0; x < B; x++) {
+                        int X = tx * B + x + 1, Y = ty * B + y + 1;
+                        // Against the middle between the neighbours, whatever way the picture slopes.
+                        float v = at(X, Y) - 0.25f * (at(X - 1, Y) + at(X + 1, Y) + at(X, Y - 1) + at(X, Y + 1));
+                        hp[(size_t)y * B + x] = std::clamp(v, -12.0f, 12.0f);
+                        level += at(X, Y);
+                    }
+                // Nine parts of the tile must agree on a pattern, compared between those that share
+                // neither rows nor columns (streaks repeat along those by chance).
+                bool found = false;
+                for (int p = 2; p <= 4 && !found; p++) {
+                    std::array<std::array<double, 16>, 9> part{};
+                    for (int y = 0; y < B; y++)
+                        for (int x = 0; x < B; x++) part[y / 12 * 3 + x / 12][(y % p) * p + x % p] += hp[(size_t)y * B + x] * p * p / 144.0;
+                    for (auto& q : part) {
+                        double mid = 0.0;
+                        for (int c = 0; c < p * p; c++) mid += q[c] / (p * p);
+                        for (int c = 0; c < p * p; c++) q[c] -= mid;
+                    }
+                    double sum = 0.0, sum2 = 0.0;
+                    int pairs = 0;
+                    for (int i = 0; i < 9; i++)
+                        for (int j = i + 1; j < 9; j++) {
+                            if (i / 3 == j / 3 || i % 3 == j % 3) continue;
+                            double dot = 0.0;
+                            for (int c = 0; c < p * p; c++) dot += part[i][c] * part[j][c] / (p * p);
+                            sum += dot;
+                            sum2 += dot * dot;
+                            pairs++;
+                        }
+                    double mean = sum / pairs, err = std::sqrt(std::max(sum2 / pairs - mean * mean, 0.0) / pairs) + 1e-9;
+                    double seen = std::max(0.5, 0.0045 * level / (B * B)); // (fainter ones do not show)
+                    found = mean > 4.0 * err && mean > seen * seen;
+                }
+                if (!found) continue;
+                n++;
+                for (int y = ty * B / 4; y < (ty + 1) * B / 4; y++) // (grey in the map)
+                    for (int x = tx * B / 4; x < (tx + 1) * B / 4; x++)
+                        for (int c = 0; c < 3; c++) map[((size_t)(H - 1 - y) * W + x) * 3 + c] = std::max<uint8_t>(map[((size_t)(H - 1 - y) * W + x) * 3 + c], 110);
+                meshX += (tx + 0.5) * B;
+                meshY += height_ - (ty + 0.5) * B;
+            }
+        mesh = 100.0 * n / std::max(tiles, 1);
+        if (n) meshX /= n, meshY /= n;
+    }
+    bool ok = bad.empty() && shake < 0.1 && rush < 0.2 && mesh < 1.5;
+    LOGI("flicker %s: %s (%d frames, %.1f s; %zu with jumps, %.3f%% trembles, %.3f%% rushes, %.1f%% mesh; %.3f levels on average)", f.label.c_str(), f.touched ? "INVALID, controls used" : ok ? "OK" : "FAIL", f.frames,
+         f.time.back() - f.time.front(), bad.size(), shake, rush, mesh, all / P);
+    if (shake >= 0.1) LOGI("  trembles most about x %d y %d (%.0f%% of it)", (worst % GX * 2 + 1) * width_ / GX / 2, (worst / GX * 2 + 1) * height_ / GY / 2, 100.0 * grid[worst] / shaky);
+    if (mesh >= 1.5) LOGI("  a mesh about x %.0f y %.0f", meshX, meshY);
+    if (rush >= 0.2) LOGI("  rushes most about x %.0f y %.0f, %.1f s in: by %.1f levels a second", rushX, rushY, rushAt, rushBy);
+    if (bad.size() > 2) {
+        std::vector<double> gaps;
+        for (size_t k = 1; k < bad.size(); k++) gaps.push_back(f.time[bad[k] + 1] - f.time[bad[k - 1] + 1]);
+        std::sort(gaps.begin(), gaps.end());
+        LOGI("  a jump about every %.2f s", gaps[gaps.size() / 2]);
+    }
+    std::stable_sort(bad.begin(), bad.end(), [&](int a, int b) { return jumps[a] > jumps[b]; });
+    for (size_t k = 0; k < std::min<size_t>(bad.size(), 6); k++) {
+        int t = bad[k];
+        LOGI("  frame %d: %.2f%% of the picture jumps, about x %.0f y %.0f; renewed: %s", t + 1, 100.0 * jumps[t] / (W * H), cx[t] / jumps[t] * 4, cy[t] / jumps[t] * 4,
+             what(f.events[t + 1]).c_str());
+    }
+    // (Red: what jumped, green: what trembles, blue: what rushes, grey: a mesh.)
+    if (!f.path.empty() && stbi_write_png(f.path.c_str(), W, H, 3, map.data(), W * 3)) LOGI("saved %s", f.path.c_str());
+    f = FlickerWatch();
+}
+
 void App::saveScreenshot(const std::string& path) {
     std::vector<uint8_t> px((size_t)width_ * height_ * 4);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
@@ -1252,6 +1458,19 @@ void App::runScript() {
         } else if (cmd == "home") gotoHome();
         else if (cmd == "shot") {
             ss >> pendingShot_;
+            break;
+        } else if (cmd == "flicker") {
+            // flicker <frames> <label> [picture]: watch that many frames; logs OK or FAIL with what
+            // jumps, trembles or changes too fast, where and when (picture: a map: red, green, blue)
+            {
+                bool touched = flicker_.touched; // (since the last one: the view may be another)
+                flicker_ = FlickerWatch();
+                flicker_.touched = touched;
+            }
+            ss >> flicker_.left >> flicker_.label >> flicker_.path;
+            flicker_.left = std::max(flicker_.left, 8);
+            systemRenderer_->planets()->events = 0;
+            scriptWait_ = flicker_.left + 1;
             break;
         } else if (cmd == "quit") running_ = false;
         else if (cmd == "ui") {
@@ -1789,6 +2008,93 @@ void App::runScript() {
                     }
                     LOGI("lodcheck macro %.0f rough %.2f: %s", a.x, b.z, line.c_str());
                 }
+            }
+        } else if (cmd == "noon") {
+            // noon <body> <lat> <lon>: move time on to when the sun stands highest there
+            int i;
+            double lat, lon;
+            ss >> i >> lat >> lon;
+            if (world_->system) {
+                const Body& b = world_->system->bodies[i];
+                lat *= PI / 180.0;
+                lon *= PI / 180.0;
+                dvec3 d(std::cos(lat) * std::cos(lon), std::cos(lat) * std::sin(lon), std::sin(lat)), sunDir;
+                world_->system->irradiance(b.pos, &sunDir);
+                double best = -2.0, bestT = 0.0, day = std::min(std::abs(b.rotPeriod), 40.0 * 86400.0);
+                for (int k = 0; k < 96; k++) {
+                    double t = day * k / 96.0, e = glm::dot(b.orientation(world_->simTime + t) * d, sunDir);
+                    if (e > best) best = e, bestT = t;
+                }
+                world_->simTime += bestT;
+            }
+        } else if (cmd == "seams") {
+            // seams <body> [how many to show]: do the chunks on screen meet along their edges?
+            int i, show = 5;
+            ss >> i;
+            if (!(ss >> show)) show = 5;
+            if (world_->system) systemRenderer_->planets()->checkSeams(world_->system->bodies[i], show);
+        } else if (cmd == "riverlevels") {
+            // riverlevels <body> [samples]: does the water of the rivers stand above the land beside it?
+            int i, count = 3000;
+            ss >> i;
+            if (!(ss >> count)) count = 3000;
+            const PlanetMacro* m = world_->system ? systemRenderer_->planets()->macro(world_->system->bodies[i].id) : nullptr;
+            if (m && !m->rivers.empty()) {
+                const double R = m->shape.radius;
+                struct Bad {
+                    double drop;
+                    dvec3 at;
+                    float level, w;
+                    int kind;
+                    double edge;
+                };
+                std::vector<Bad> bad;
+                std::vector<double> depth; // of the valley, against the land without the river
+                const double limits[] = {0.3, 1.0, 3.0, 10.0, 30.0};
+                int over[5] = {0}, overEdge[5] = {0}, n = 0;
+                for (int k = 0; k < count; k++) {
+                    const RiverSeg& r = m->rivers[(size_t)((double)k / count * m->rivers.size())];
+                    if (r.kind == RIVER_DELTA || r.kind == RIVER_WETLAND) continue;
+                    dvec3 mid = glm::normalize(r.p0 + r.p1);
+                    int f;
+                    double a, b;
+                    sphereToCube(mid, f, a, b);
+                    dvec3 c = cubeToSphere(f, a, b);
+                    std::vector<GpuRiverSeg> g;
+                    double s = 200.0 / R;
+                    m->chunkRivers(f, a - s, a + s, b - s, b + s, 0.0, c, R, g, 25.0);
+                    // The bit of channel nearest to the middle.
+                    double best = 1e30;
+                    GpuRiverSeg bit{};
+                    for (const GpuRiverSeg& q : g) {
+                        double d = glm::length(dvec3(vec3(q.a) + vec3(q.b)) * 0.5);
+                        if (d < best && std::abs(q.a.w - q.b.w) < 50.0f) best = d, bit = q;
+                    }
+                    if (best * R > 4000.0) continue;
+                    dvec3 at = glm::normalize(c + dvec3(vec3(bit.a) + vec3(bit.b)) * 0.5);
+                    dvec3 along = glm::normalize(dvec3(vec3(bit.b) - vec3(bit.a))), across = glm::normalize(glm::cross(at, along));
+                    float w = (bit.a.w + bit.b.w) * 0.5f, level = (bit.lv.x + bit.lv.y) * 0.5f;
+                    double drop = 0.0, edge = 0.0;
+                    for (int side = -1; side <= 1; side += 2)
+                        for (double x : {3.0, 20.0, 60.0, 150.0, 400.0, 900.0}) {
+                            double wl, h = m->height(glm::normalize(at + across * (side * (w * 0.55 + x) / R)), &wl);
+                            double d = level - std::max(h, wl);
+                            drop = std::max(drop, d);
+                            if (x < 30.0) edge = std::max(edge, d);
+                        }
+                    n++;
+                    depth.push_back(m->height(at, nullptr, 0.0f, 99, false) - level);
+                    for (int l = 0; l < 5; l++) over[l] += drop > limits[l], overEdge[l] += edge > limits[l];
+                    if (drop > 0.3) bad.push_back({drop, at, level, w, r.kind, edge});
+                }
+                LOGI("riverlevels: %d places; land within 1 km lower than the water by 0.3/1/3/10/30 m: %d %d %d %d %d; right at the bank: %d %d %d %d %d", n, over[0], over[1],
+                     over[2], over[3], over[4], overEdge[0], overEdge[1], overEdge[2], overEdge[3], overEdge[4]);
+                std::sort(depth.begin(), depth.end());
+                if (n) LOGI("  valley depth: 10%% %.0f m, half %.0f m, 90%% %.0f m, deepest %.0f m", depth[n / 10], depth[n / 2], depth[n * 9 / 10], depth[n - 1]);
+                std::sort(bad.begin(), bad.end(), [](const Bad& a, const Bad& b) { return a.edge > b.edge; });
+                for (size_t k = 0; k < std::min<size_t>(bad.size(), 6); k++)
+                    LOGI("  bank %.1f m, land %.1f m lower at lat %.4f lon %.4f: level %.1f width %.0f kind %d", bad[k].edge, bad[k].drop, std::asin(bad[k].at.z) * 180.0 / PI,
+                         std::atan2(bad[k].at.y, bad[k].at.x) * 180.0 / PI, bad[k].level, bad[k].w, bad[k].kind);
             }
         } else if (cmd == "validate") {
             int i;
@@ -2463,6 +2769,7 @@ int App::run() {
             saveScreenshot(pendingShot_);
             pendingShot_.clear();
         }
+        if (flicker_.left > 0) watchFlicker();
         gpuProfile("ui");
         SDL_GL_SwapWindow(window_);
         gpuProfile("present");

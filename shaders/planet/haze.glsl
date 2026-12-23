@@ -13,6 +13,12 @@ uniform float uCloudR;
 uniform float uCloudThick;
 uniform int uOpaqueDeck;
 uniform samplerCube uClouds;
+uniform samplerCube uCloudsNext; // the map after it, and how far now lies between them
+uniform float uWeatherMix;
+vec4 cloudsAt(vec3 d, float lod) {
+    vec4 W = textureLod(uClouds, d, lod);
+    return uWeatherMix > 0.0 ? mix(W, textureLod(uCloudsNext, d, lod), uWeatherMix) : W;
+}
 uniform sampler3D uNoise3D;
 uniform int uVolClouds;          // 1: volumetric clouds from the half-resolution pass
 uniform float uDusty;            // desert worlds: extinction of a full dust storm at the ground (1/m)
@@ -43,7 +49,7 @@ void hazeStep(vec3 ro, vec3 rd, float t, vec3 sunBs, vec3 rdB, float cosT, float
         lit = 0.06 + 0.94 * cs.x;
         if (cs.y < 1.0) { // beyond the maps: from the weather map
             vec3 pcs = p + uSunDir * ((uCloudR - r) / max(mu, 0.15));
-            float cov = textureLod(uClouds, transpose(uBodyRot) * pcs, max(log2(t * 0.0013 / (uAtmR * 0.00153)), 0.0)).r;
+            float cov = cloudsAt(transpose(uBodyRot) * pcs, max(log2(t * 0.0013 / (uAtmR * 0.00153)), 0.0)).r;
             lit = mix(1.0 - 0.92 * smoothstep(0.2, 0.85, cov), lit, cs.y);
         }
     }
@@ -62,7 +68,7 @@ void hazeStep(vec3 ro, vec3 rd, float t, vec3 sunBs, vec3 rdB, float cosT, float
     // since the cloud above shades them.
     if (uHasClouds == 1 && uOpaqueDeck == 0 && uVolClouds == 0 && r < uCloudR && uDusty == 0.0) {
         vec3 pb = transpose(uBodyRot) * p;
-        vec4 Wr = textureLod(uClouds, pb / r, max(log2(t * 0.0013 / (uAtmR * 0.00153)), 0.0));
+        vec4 Wr = cloudsAt(pb / r, max(log2(t * 0.0013 / (uAtmR * 0.00153)), 0.0));
         // Heavy rain: ~3e-4 /m, about 10 km visibility.
         float rainExt = Wr.b * Wr.b * 3.5e-4 * smoothstep(uAtmR - 200.0, uCloudR, r + 300.0);
         if (rainExt > 0.0) {
@@ -75,7 +81,7 @@ void hazeStep(vec3 ro, vec3 rd, float t, vec3 sunBs, vec3 rdB, float cosT, float
     }
     if (uDusty > 0.0 && uHasClouds == 1 && h < uDustH * 6.0) {
         // Dust storms: a tan pall that swallows the ground.
-        float du = textureLod(uClouds, pbs / r, max(log2(t * 0.0013 / (uAtmR * 0.00153)), 0.0)).b;
+        float du = cloudsAt(pbs / r, max(log2(t * 0.0013 / (uAtmR * 0.00153)), 0.0)).b;
         float churn = 0.65 + 0.7 * textureLod(uNoise3D, (pbs + uHighDrift) / 21500.0, max(log2(t * 0.0013 * 128.0 / 21500.0), 0.0)).r;
         float dext = uDusty * du * du * churn * exp(-h / uDustH);
         ext += vec3(dext);

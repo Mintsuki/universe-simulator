@@ -4,6 +4,8 @@
 #include "core/log.h"
 #include "core/rng.h"
 #include "planet/weather.h"
+#include <array>
+#include <map>
 #include <sstream>
 #include <algorithm>
 #include <cstdlib>
@@ -422,6 +424,7 @@ void PlanetRenderer::generate(Renderer& r, PlanetGpu& pg, const Body& b, Terrain
     glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
     if (getenv("GEN_FINISH")) glFinish();
     chunksGenerated++;
+    events |= 1024;
 }
 
 void PlanetRenderer::setAtmoUniforms(Shader& s, const Body& b) {
@@ -529,6 +532,8 @@ void PlanetRenderer::updateClouds(Renderer& r, PlanetGpu& pg, const Body& b, dou
                 std::swap(pg.cloudFront, pg.cloudBack);
                 pg.cloudTime = pg.cloudBuildTime;
                 pg.nextValid = pg.backValid = pg.cloudLeap = false;
+                cloudPrev_ = CloudHistory(); // (other clouds: nothing to remember of the old ones)
+                events |= 512;
             } else if (!pg.nextValid) {
                 std::swap(pg.cloudNext, pg.cloudBack);
                 pg.nextTime = pg.cloudBuildTime;
@@ -543,6 +548,7 @@ void PlanetRenderer::updateClouds(Renderer& r, PlanetGpu& pg, const Body& b, dou
                 pg.cloudTime = pg.nextTime;
                 pg.nextTime = pg.cloudBuildTime;
                 pg.backValid = false;
+                events |= 256;
             }
         }
     }
@@ -620,22 +626,33 @@ void PlanetRenderer::updateShadows(Renderer& r, const FrameView& v, PlanetGpu& p
                       glm::length(cs.sun - sunB) > (c == 0 ? 2e-4 : 6e-4) || frame_ - cs.frame > 240u ||
                       ((chunksGenerated > 0 || lastGenerated > 0) && frame_ - cs.frame > (1u << c));
         if (redraw) {
+            bool keep = cs.valid && cs.radius == rad;
             cs.valid = true;
             cs.frame = frame_;
+            events |= 1u << c;
             cs.radius = rad;
             cs.depth = all ? whole * 1.05 : rad * 1.6 + 40000.0;
             cs.right = right;
             cs.up = up;
             cs.sun = sunB;
-            // Whole texels, so that edges do not crawl as the camera moves.
-            double texel = 2.0 * rad / SHADOW_SIZE;
-            double cx = std::round(glm::dot(center, right) / texel) * texel, cy = std::round(glm::dot(center, up) / texel) * texel;
-            cs.center = right * cx + up * cy + sunB * glm::dot(center, sunB);
+            // The grid hangs on a point of the ground, and moves on from it by whole texels:
+            // edges neither crawl as the camera moves nor jump as the sun does. (Counted from
+            // the planet's centre, the slightest turn of the sun shifts the grid by many texels.)
+            if (keep) {
+                double texel = 2.0 * rad / SHADOW_SIZE;
+                dvec3 by = center - cs.center;
+                if (glm::length(by) > rad * 0.15) cs.center += right * (std::round(glm::dot(by, right) / texel) * texel) + up * (std::round(glm::dot(by, up) / texel) * texel) + sunB * glm::dot(by, sunB);
+            } else cs.center = center;
 
             // The same chunks as the view where it has them (any other mesh would
             // shade itself), coarser ones outside of it.
             std::vector<Inst> inst;
             dmat3 toCs = glm::transpose(dmat3(right, up, sunB));
+            auto add = [&](TerrainNode* t, vec4 part) {
+                double arc = t->angRadius * 2.0 * R;
+                inst.push_back({vec4(vec3(toCs * (t->dir0 * R - cs.center)), (float)t->layer),
+                                vec4(vec3(t->dir0), (float)std::clamp(arc / 64.0 * 1.5 + 2.0, 2.0, 1500.0)), part});
+            };
             std::function<void(TerrainNode*)> collect = [&](TerrainNode* t) {
                 dvec3 rc = t->dir0 * (R + t->hCenter) - cs.center;
                 double tr = t->angRadius * (R + t->hCenter) + t->hRange;
@@ -655,17 +672,22 @@ void PlanetRenderer::updateShadows(Renderer& r, const FrameView& v, PlanetGpu& p
                                 generate(r, pg, b, ch.get());
                                 budget_--;
                             }
-                    ready = true;
-                    for (auto& ch : t->child) ready &= ch->layer >= 0;
-                    if (ready) {
-                        for (auto& ch : t->child) collect(ch.get());
+                    // Only the quarters that are missing (out of view, usually) come from this
+                    // coarser chunk: all of it would shade the finer ground in view with a
+                    // rough copy of itself, in patches with straight edges.
+                    bool any = false;
+                    for (auto& ch : t->child) any |= ch->layer >= 0;
+                    if (any) {
+                        for (int k = 0; k < 4; k++) {
+                            float x = (float)((k & 1) * 32), y = (float)((k >> 1) * 32);
+                            if (t->child[k]->layer >= 0) collect(t->child[k].get());
+                            else if (t->layer >= 0) add(t, vec4(x, y, x + 32.0f, y + 32.0f));
+                        }
                         return;
                     }
                 } else if (want && budget_ > 0) makeChildren(t, pg.macro.get(), R);
                 if (t->layer < 0) return;
-                double arc = t->angRadius * 2.0 * R;
-                inst.push_back({vec4(vec3(toCs * (t->dir0 * R - cs.center)), (float)t->layer),
-                                vec4(vec3(t->dir0), (float)std::clamp(arc / 64.0 * 1.5 + 2.0, 2.0, 1500.0)), vec4(0.0f)});
+                add(t, vec4(0.0f, 0.0f, 64.0f, 64.0f));
             };
             for (auto& root : pg.roots) collect(root.get());
 
@@ -761,6 +783,7 @@ void PlanetRenderer::updateCloudShadow(PlanetGpu& pg, const Body& b, const dvec3
     setStormUniforms(cloudShadow_, b.id, 2);
     cloudShadow_.set("uHigh", 13);
     pg.highTex().bind(13);
+    setNextMap(cloudShadow_, "uHighNext", pg, true, 5, simTime);
     cloudShadow_.set("uCloudNoise", 4);
     cloudNoise_.bind(4);
     cloudShadow_.set("uElevCube", 10);
@@ -783,6 +806,7 @@ void PlanetRenderer::updateCloudShadow(PlanetGpu& pg, const Body& b, const dvec3
         CloudShadowMap& m = csMap_[k];
         if (!redraw[k]) continue;
         m.valid = true;
+        events |= 16u << k;
         m.frame = frame_;
         m.time = simTime;
         m.n = n;
@@ -1065,7 +1089,10 @@ void PlanetRenderer::renderBody(Renderer& r, const FrameView& v, const StarSyste
     poolM_.bind(3);
     poolM2_.bind(4);
     r.noise3DMip().bind(5);
-    if (pg.cloudsReady) pg.cloudTex().bind(6);
+    if (pg.cloudsReady) {
+        pg.cloudTex().bind(6);
+        setNextMap(terrain_, "uCloudsNext", pg, false, 8, simTime);
+    } else terrain_.set("uCloudsNext", 8), terrain_.set("uWeatherMix", 0.0f);
     if (pg.lutReady) pg.lut.bind(7);
     setAtmoUniforms(terrain_, b);
     terrain_.set("uSunDirBody", vec3(Ri * dvec3(lightDir)));
@@ -1165,7 +1192,8 @@ bool PlanetRenderer::probeWeather(const Body& b, const std::vector<vec3>& dirs, 
     setStormUniforms(probe_, raw ? 0 : b.id, 5);
     probe_.set("uHigh", 13);
     it->second->highTex().bind(13);
-    setAirUniforms(probe_, *it->second, b, it->second->cloudTime);
+    setNextMap(probe_, "uHighNext", *it->second, true, 8, it->second->cloudSeen);
+    setAirUniforms(probe_, *it->second, b, it->second->cloudSeen);
     setOroUniforms(probe_, b.id, 3);
     glDispatchCompute((GLuint)((dirs.size() + 63) / 64), 1, 1);
     glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
@@ -1205,6 +1233,7 @@ void PlanetRenderer::updateLocalWeather(const FrameView& v, const StarSystem& sy
     double camR = glm::length(camB);
     dvec3 dirB = camB / camR;
     if (localWx_.body != b.id || frame_ % 8 == 0) {
+        events |= 64;
         std::vector<vec4> w, hi;
         std::vector<AirProbe> air;
         if (probeWeather(b, {vec3(dirB)}, w, &hi, &air)) localWx_.w = w[0], localWx_.high = hi[0], localWx_.oro = air[0].oro;
@@ -2136,6 +2165,8 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
                 atmo_.set("uHasHigh", high ? 1 : 0);
                 atmo_.set("uHigh", 13);
                 pg.high[pg.cloudFront].bind(13);
+                atmo_.set("uHighNext", 2);
+                if (high) setNextMap(atmo_, "uHighNext", pg, true, 2, simTime);
                 atmo_.set("uCloudNoise", 4);
                 if (high) cloudNoise_.bind(4);
                 double base = b.radius + b.atm.cloudHeight, thick = b.atm.cloudThickness;
@@ -2188,6 +2219,9 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
             atmo_.set("uOpaqueDeck", b.atm.opaqueDeck ? 1 : 0);
             atmo_.set("uClouds", 6);
             if (clouds) pg.cloudTex().bind(6);
+            atmo_.set("uCloudsNext", 3);
+            atmo_.set("uWeatherMix", 0.0f);
+            if (clouds) setNextMap(atmo_, "uCloudsNext", pg, false, 3, simTime);
             atmo_.set("uNoise3D", 5);
             r.noise3DMip().bind(5);
             atmo_.set("uTime", (float)std::fmod(simTime, 10000.0));
@@ -2237,6 +2271,85 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
     r.bindSceneFbo();
 }
 
+
+void PlanetRenderer::checkSeams(const Body& b, int show) {
+    auto it = planets_.find(b.id);
+    if (it == planets_.end() || !it->second->macro || lastDraw_.empty()) return;
+    const PlanetMacro& m = *it->second->macro;
+    std::vector<float> all((size_t)65 * 65 * POOL * 4);
+    std::vector<vec2> wat((size_t)65 * 65 * POOL);
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    poolP_.bind(0);
+    glGetTexImage(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA, GL_FLOAT, all.data());
+    poolW_.bind(1);
+    glGetTexImage(GL_TEXTURE_2D_ARRAY, 0, GL_RG, GL_FLOAT, wat.data());
+    const double R = b.radius;
+    struct Vert {
+        TerrainNode* n;
+        dvec3 d;
+        double top; // displayed height (m): ground or water
+        float h, w;
+    };
+    // Vertices on chunk edges, by place (to a tenth of a metre).
+    std::map<std::array<int64_t, 3>, std::vector<Vert>> at;
+    for (TerrainNode* n : lastDraw_) {
+        if (n->layer < 0) continue;
+        for (int j = 0; j < 65; j++)
+            for (int i = 0; i < 65; i += (j == 0 || j == 64) ? 1 : 64) {
+                size_t k = ((size_t)n->layer * 65 + j) * 65 + i;
+                dvec3 d = cubeToSphere(n->face, n->a0 + n->size * i / 64.0, n->b0 + n->size * j / 64.0);
+                dvec3 p = n->dir0 * R + dvec3(all[k * 4], all[k * 4 + 1], all[k * 4 + 2]);
+                at[{(int64_t)std::llround(d.x * R * 10.0), (int64_t)std::llround(d.y * R * 10.0), (int64_t)std::llround(d.z * R * 10.0)}].push_back(
+                    {n, d, glm::length(p) - R, all[k * 4 + 3], wat[k].x});
+            }
+    }
+    struct Step {
+        double d;
+        Vert a, b;
+    };
+    std::map<std::pair<TerrainNode*, TerrainNode*>, Step> worst;
+    size_t shared = 0;
+    for (auto& [key, v] : at)
+        for (size_t i = 0; i < v.size(); i++)
+            for (size_t j = i + 1; j < v.size(); j++) {
+                if (v[i].n == v[j].n) continue;
+                shared++;
+                double d = std::abs(v[i].top - v[j].top);
+                auto pr = std::minmax(v[i].n, v[j].n);
+                auto [w, fresh] = worst.try_emplace({pr.first, pr.second}, Step{d, v[i], v[j]});
+                if (!fresh && d > w->second.d) w->second = {d, v[i], v[j]};
+            }
+    std::vector<Step> s;
+    int same = 0, big = 0;
+    const Step* twin = nullptr; // the worst between two chunks of one size
+    for (auto& [k, w] : worst) {
+        double texel = std::max(k.first->size, k.second->size) * 0.25 * PI * R / 64.0;
+        if (k.first->level == k.second->level && w.d > 0.05) {
+            same++;
+            if (!twin || w.d > twin->d) twin = &w;
+        }
+        if (w.d > 1.5 * texel + 2.0) big++; // more than the skirts hide
+        s.push_back(w);
+        s.back().d /= texel + 2.0;
+    }
+    std::sort(s.begin(), s.end(), [](const Step& a, const Step& b) { return a.d > b.d; });
+    LOGI("seams: %zu chunks, %zu shared vertices, %zu edges; %d edges with steps beyond their skirts, %d between chunks of the same size", lastDraw_.size(), shared,
+         worst.size(), big, same);
+    if (twin) s.insert(s.begin(), *twin);
+    for (int k = 0; k < std::min(show, (int)s.size()); k++) {
+        const Step& w = s[k];
+        if (w.d < 0.2 && !(twin && k == 0)) break;
+        auto tex = [&](TerrainNode* n) { return n->size * 0.25 * PI * R / 64.0; };
+        auto rivers = [&](TerrainNode* n) {
+            std::vector<GpuRiverSeg> r;
+            m.chunkRivers(n->face, n->a0, n->a0 + n->size, n->b0, n->b0 + n->size, tex(n), n->dir0, R, r);
+            return r.size();
+        };
+        LOGI("  step %.1f m at lat %.5f lon %.5f: texel %.1f m shows %.1f (ground %.1f water %.1f, %zu river bits), texel %.1f m shows %.1f (ground %.1f water %.1f, %zu)",
+             std::abs(w.a.top - w.b.top), std::asin(w.a.d.z) * 180.0 / PI, std::atan2(w.a.d.y, w.a.d.x) * 180.0 / PI, tex(w.a.n), w.a.top, w.a.h,
+             w.a.w, rivers(w.a.n), tex(w.b.n), w.b.top, w.b.h, w.b.w, rivers(w.b.n));
+    }
+}
 
 void PlanetRenderer::validate(const Body& b) {
     auto it = planets_.find(b.id);

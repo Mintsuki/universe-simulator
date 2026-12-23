@@ -122,6 +122,19 @@ private:
     std::deque<std::string> script_;
     int scriptWait_ = 0;
     std::string pendingShot_;
+    // The flicker command watches the picture for some frames: what jumps, what trembles, and
+    // what had been renewed in the frames where it did.
+    struct FlickerWatch {
+        int left = 0, frames = 0;
+        bool touched = false; // keys or mouse used meanwhile
+        std::string label, path;
+        std::vector<uint8_t> last, last2;       // brightness of the frames before, by pixel
+        std::vector<float> tremble, mean;       // by pixel: how far off the way from last to next, summed; brightness
+        std::vector<std::vector<float>> blocks; // brightness of 4x4 blocks, by frame
+        std::vector<uint32_t> events;           // PlanetRenderer::events, by frame
+        std::vector<double> time;               // wall clock (s)
+    } flicker_;
+    void watchFlicker();
 
     bool initWindow();
     void handleEvent(const SDL_Event& e);

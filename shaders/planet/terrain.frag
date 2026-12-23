@@ -20,6 +20,12 @@ uniform sampler2DArray uPoolM;
 uniform sampler2DArray uPoolM2;
 uniform sampler3D uNoise3D;
 uniform samplerCube uClouds;
+uniform samplerCube uCloudsNext; // the map after it, and how far now lies between them
+uniform float uWeatherMix;
+vec4 cloudsAt(vec3 d, float lod) {
+    vec4 W = textureLod(uClouds, d, lod);
+    return uWeatherMix > 0.0 ? mix(W, textureLod(uCloudsNext, d, lod), uWeatherMix) : W;
+}
 
 uniform mat3 uBodyRot;
 uniform vec3 uSunDirBody;
@@ -316,13 +322,13 @@ void main() {
         vec3 cp = posAbs + L * max(tc, 0.0);
         // Explicit level: derivatives are unreliable in this branch. Pixel
         // footprint over the weather map's texel (pi/2 R / 1024).
-        float cd = textureLod(uClouds, normalize(cp), max(log2(dist * 0.0013 / (uAtmR * 0.00153)), 0.0)).r;
+        float cd = cloudsAt(normalize(cp), max(log2(dist * 0.0013 / (uAtmR * 0.00153)), 0.0)).r;
         shadow = 1.0 - 0.75 * smoothstep(0.1, 0.8, cd);
         // Near the camera, the shadows of the very clouds in the sky.
         vec2 cs = cloudShadow(posAbs, L, cloudR, uCloudThick);
         shadow = mix(shadow, 0.08 + 0.92 * cs.x, cs.y);
         // Ground wet from the rain falling on it now.
-        vec4 wx = textureLod(uClouds, up, max(log2(dist * 0.0013 / (uAtmR * 0.00153)), 0.0));
+        vec4 wx = cloudsAt(up, max(log2(dist * 0.0013 / (uAtmR * 0.00153)), 0.0));
         rainWet = uType == 5 ? 0.0 : smoothstep(0.05, 0.4, wx.b); // (deserts: that is dust)
         overcast = smoothstep(0.45, 0.95, wx.r);
     }

@@ -4,6 +4,7 @@
 // veil that puts a halo round the sun (cirrostratus) or fine ripples
 // (cirrocumulus). For the atmosphere pass: uses its uniforms.
 uniform samplerCube uHigh;   // r high amount, g its kind, b middle amount, a its kind
+uniform samplerCube uHighNext; // the map after it (see cloudsAt in haze.glsl)
 uniform int uHasHigh;
 uniform vec2 uHighR;         // radii of the middle and high layers (m)
 uniform float uWindStrong;   // 0..1: enough wind over the mountains for standing waves
@@ -19,15 +20,21 @@ float hcNoiseG(vec3 p, float period, float foot) { return textureLod(uNoise3D, p
 // thin, so that a patch dissolves towards its edge; where it is strong they nearly
 // touch, with thin lanes between them. Never a sheet with holes in it. `soft` is how
 // gently a heap thins out towards its rim.
+// All periods here must divide the 688 km at which the drift wraps (p jumps by that much
+// along an axis), the stretched axis included, or the whole sky changes at once.
+const float DRIFT_WRAP = 688000.0;
 float heaps(vec3 p, float pitch, float fill, float soft, float foot) {
     if (fill <= 0.0) return 0.0;
-    vec3 q = p * vec3(1.0, 1.0, 0.72);
+    vec3 q = p * vec3(1.0, 1.0, 0.8);
+    float tiles = 5.0 * floor(DRIFT_WRAP / (pitch * 8.0 * 5.0) + 0.5);              // (of 5: so 0.8 of it is whole, too)
+    float bend = DRIFT_WRAP / floor(DRIFT_WRAP / (pitch * 90.0) + 0.5);
+    float roll = DRIFT_WRAP / (25.0 * max(floor(DRIFT_WRAP / (pitch * 38.0 * 25.0) + 0.5), 1.0)); // (of 25: 0.24 of it)
     // (Bent a little, so that neither the cells nor their repetition look regular; more
     // would draw the heaps out into slivers.)
-    q += (vec3(hcNoise(p, pitch * 90.0, foot), hcNoiseG(p, pitch * 90.0, foot), hcNoise(p.yzx, pitch * 90.0, foot)) - 0.5) * pitch * 1.3;
-    float rolls = hcNoise(q * vec3(1.0, 1.0, 0.3), pitch * 38.0, foot) - 0.5;
+    q += (vec3(hcNoise(p, bend, foot), hcNoiseG(p, bend, foot), hcNoise(p.yzx, bend, foot)) - 0.5) * pitch * 1.3;
+    float rolls = hcNoise(q * vec3(1.0, 1.0, 0.3), roll, foot) - 0.5;
     float f = clamp(fill + rolls * 1.1 * (1.0 - 0.5 * fill), 0.0, 1.0);
-    float cell = textureLod(uCloudNoise, q / (pitch * 8.0), max(log2(foot * 16.0 / pitch), 0.0)).b;
+    float cell = textureLod(uCloudNoise, q * (tiles / DRIFT_WRAP), max(log2(foot * 16.0 / pitch), 0.0)).b;
     float th = mix(0.8, 0.12, f);
     return smoothstep(th, th + soft, cell) * smoothstep(0.0, 0.35, f);
 }
@@ -43,7 +50,9 @@ const float ALTO_PITCH = 720.0, ALTO_SOFT = 0.9, CIRRO_PITCH = 270.0, CIRRO_SOFT
 vec4 highCloud(int k, vec3 pw, float t, vec3 rd) {
     vec3 pb = transpose(uBodyRot) * pw, sb = transpose(uBodyRot) * uSunDir;
     vec3 up = normalize(pb);
-    vec4 W = textureLod(uHigh, up, max(log2(t * 0.0013 / (uAtmR * 0.00153)), 0.0));
+    float wlod = max(log2(t * 0.0013 / (uAtmR * 0.00153)), 0.0);
+    vec4 W = textureLod(uHigh, up, wlod);
+    if (uWeatherMix > 0.0) W = mix(W, textureLod(uHighNext, up, wlod), uWeatherMix);
     float slant = max(abs(dot(normalize(pw), rd)), 0.06);
     float foot = t * 0.0013 / sqrt(slant);
     vec3 p = pb + uHighDrift;
@@ -138,7 +147,7 @@ vec4 highCloud(int k, vec3 pw, float t, vec3 rd) {
         // Ripples: tiny heaps in rows, in patches with much clear sky between them.
         float ripples = 0.0;
         if (kind > 0.55) {
-            float fill = smoothstep(0.25, 1.15, amt * 0.55 + (hcNoise(p, 86000.0, foot) - 0.5) * 2.4 + (hcNoise(p, 32000.0, foot) - 0.5) * 0.9 + 0.12);
+            float fill = smoothstep(0.25, 1.15, amt * 0.55 + (hcNoise(p, 86000.0, foot) - 0.5) * 2.4 + (hcNoise(p, 34400.0, foot) - 0.5) * 0.9 + 0.12);
             float film = fill * 0.3;
             ripples = film + (1.0 - film) * heaps(p, CIRRO_PITCH, fill, CIRRO_SOFT, foot);
         }

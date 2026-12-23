@@ -4,7 +4,7 @@ layout(local_size_x = 64) in;
 layout(std430, binding = 0) readonly buffer Dirs { vec4 dirs[]; };
 layout(std430, binding = 1) writeonly buffer Result { vec4 result[]; };
 uniform samplerCube uWeather;
-uniform samplerCube uHigh; // high and middle cloud
+uniform samplerCube uHigh, uHighNext; // high and middle cloud, now and later
 uniform int uCount;
 
 #include "planet/airmass.glsl"
@@ -31,7 +31,7 @@ void main() {
         W.a = max(W.a, S.a * under);
     }
     result[i * 5u] = W;
-    result[i * 5u + 1u] = textureLod(uHigh, d, 0.0);
+    result[i * 5u + 1u] = mix(textureLod(uHigh, d, 0.0), textureLod(uHighNext, d, 0.0), uWeatherMix);
     result[i * 5u + 2u] = o;
     if (uHasRelief == 1) {
         Air a = airAt(d);

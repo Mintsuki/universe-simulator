@@ -44,7 +44,7 @@ vec2 sphereHit(vec3 ro, vec3 rd, float R) {
 
 // Cloud cover with finer structure, unsaturated: about the height of the tops.
 float cloudField(vec3 pb, float viewDist) {
-    vec4 W = textureLod(uClouds, normalize(pb), max(log2(viewDist * 0.0013 / (uAtmR * 0.00153)), 0.0));
+    vec4 W = cloudsAt(normalize(pb), max(log2(viewDist * 0.0013 / (uAtmR * 0.00153)), 0.0));
     float foot = viewDist * 0.0013 * 128.0;
     float wide = textureLod(uNoise3D, pb / 420000.0, max(log2(foot / 420000.0), 0.0)).g * 0.6 +
                  textureLod(uNoise3D, pb / 130000.0, max(log2(foot / 130000.0), 0.0)).b * 0.4;
@@ -73,7 +73,7 @@ float cloudDensityAt(vec3 pw, float viewDist) {
     vec3 pb = transpose(uBodyRot) * pw;
     vec3 d = normalize(pb);
     // Pixel footprint (~0.0013 rad) over the weather map's texel (pi/2 R / 1024).
-    float base = textureLod(uClouds, d, max(log2(viewDist * 0.0013 / (uAtmR * 0.00153)), 0.0)).r;
+    float base = cloudsAt(d, max(log2(viewDist * 0.0013 / (uAtmR * 0.00153)), 0.0)).r;
     if (uOpaqueDeck == 1) return 1.0;
     float near = 1.0 - smoothstep(30000.0, 600000.0, viewDist);
     float near2 = 1.0 - smoothstep(5000.0, 60000.0, viewDist);
@@ -95,7 +95,7 @@ vec3 cloudLight(vec3 pw, vec3 rd, float dens, float relief) {
     vec3 pb = transpose(uBodyRot) * pw;
     vec3 sb = transpose(uBodyRot) * uSunDir;
     // Self shadowing: thicker cloud towards the sun.
-    float towards = textureLod(uClouds, normalize(pb + sb * uCloudThick * 3.0), 2.0).r;
+    float towards = cloudsAt(normalize(pb + sb * uCloudThick * 3.0), 2.0).r;
     float shade = exp(-towards * 1.6) * 0.65 + 0.35;
     float cosT = dot(rd, uSunDir);
     float phase = 0.75 + 0.6 * pow(max(cosT, 0.0), 8.0);
@@ -122,7 +122,7 @@ vec4 flatCloud(vec3 pc, vec3 rd, float tc) {
     vec3 pcb = transpose(uBodyRot) * pc;
     if (uOpaqueDeck == 1) {
         // Darker, yellower bands where something in the clouds soaks up violet.
-        float m = textureLod(uClouds, normalize(pcb), max(log2(tc * 0.0013 / (uAtmR * 0.00153)), 0.0)).r;
+        float m = cloudsAt(normalize(pcb), max(log2(tc * 0.0013 / (uAtmR * 0.00153)), 0.0)).r;
         cl *= mix(vec3(0.66, 0.53, 0.34), vec3(1.1, 1.08, 1.05), smoothstep(0.15, 0.85, m));
     }
     // Lightning shows the cloud's own structure, lit from inside.
@@ -182,7 +182,7 @@ void main() {
             if (tc > 1e29 || tc < -1e29) continue;
             vec3 db = transpose(uBodyRot) * normalize(ro + rd * tc);
             float lift = uHasElev == 1 ? max(textureLod(uElevCube, db, 0.0).r + 700.0 - (uCloudR - uAtmR), 0.0) : 0.0;
-            float ty = textureLod(uClouds, db, 2.0).g;
+            float ty = cloudsAt(db, 2.0).g;
             float top = fromAbove ? uCloudThick * (uOpaqueDeck == 1 ? 0.2 : 0.1 + 0.15 * smoothstep(0.28, 0.55, ty) + 0.7 * smoothstep(0.55, 0.97, ty)) : 0.0;
             vec2 t2 = sphereHit(ro, rd, uCloudR + lift + top);
             if (c == 0) tcs.x = t2.x; else tcs.y = t2.y;

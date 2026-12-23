@@ -59,6 +59,9 @@ void main() {
     vec4 sum = vec4(0.0), sum2 = vec4(0.0), blend = vec4(0.0), mine = vec4(0.0, 0.0, 0.0, 1.0);
     float n = 0.0, wb = 0.0, dSum = 0.0, dW = 0.0, mineD = 1e30, turning = 0.0;
     bool fresh = false;
+    vec4 lookC[5]; // the looks that count: what and where
+    ivec2 lookAt[5];
+    int m = 0;
     for (int j = -1; j <= 1; j++)
         for (int i = -1; i <= 1; i++) {
             if (i * j != 0) continue; // (the nearest and its four neighbours)
@@ -79,6 +82,8 @@ void main() {
             n += 1.0;
             blend += c * w;
             wb += w;
+            lookC[m] = c;
+            lookAt[m++] = at;
             if (d < 1e29) {
                 float o = w * (1.0 - c.a);
                 dSum += d * o;
@@ -129,9 +134,24 @@ void main() {
                 }
                 looks = min(info.b + (fresh ? 1.0 : 0.0), 20.0);
                 float least = mix(uBlock == 2 ? 0.055 : 0.11, 0.3, max(smoothstep(1.0, 8.0, motion), 0.6 * turning));
-                // (Pixels not seen this time lean on their neighbours only a little.)
                 float k = fresh ? max(1.0 / looks, least) : wb > 0.0 ? max(0.25 / (info.b * info.b), 0.008 + 0.06 * max(rough, turning)) : 0.0;
                 col = mix(past, now, k);
+                if (fresh && m >= 3) {
+                    // Pixels that take their turn together remember together: when the clouds change
+                    // at a stroke, each of these sets is left with an error of its own, which shows as
+                    // a mesh until it has faded. What all looks around here are off by, more than
+                    // chance would have it, is such an error: put it right at once. (Noise differs
+                    // from look to look and is averaged away as ever.)
+                    vec4 off[5], mean = vec4(0.0), var = vec4(0.0);
+                    for (int i = 0; i < m; i++) {
+                        off[i] = lookC[i] - (motion < 0.002 ? texelFetch(uPrevCol, lookAt[i], 0) : textureLod(uPrevCol, puv + vec2(lookAt[i] - px) / uViewport.xy, 0.0));
+                        mean += off[i] / float(m);
+                    }
+                    for (int i = 0; i < m; i++) var += (off[i] - mean) * (off[i] - mean) / float(m - 1);
+                    vec4 sure = smoothstep(vec4(2.0), vec4(4.0), abs(mean) / sqrt(var / float(m) + 1e-9));
+                    col = max(col + mean * sure * max(0.75 - k, 0.0), vec4(0.0));
+                    col.a = min(col.a, 1.0);
+                }
                 float a = (1.0 - past.a) * (1.0 - k), b = (1.0 - now.a) * k;
                 if (hd > 1e29) a = 0.0;
                 if (nowD > 1e29) b = 0.0;

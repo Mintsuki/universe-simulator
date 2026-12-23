@@ -300,6 +300,11 @@ compactview I DIST ELEV AZIMUTH                     (DIST in units of GM/c²)
 findworld KIND K          (KIND: titan, venus, desert, ice, lava, volcanic, ocean,
                            gasgiant, icegiant)
 found COMMAND             (every @ becomes the body findworld came upon)
+noon I LAT LON            (go on to when the sun stands highest there)
+flicker FRAMES LABEL [MAP.png]                      (does the picture hold still? see below)
+seams I [N]               (do the terrain chunks on screen meet along their edges?)
+riverlevels I [SAMPLES]   (does the water of the rivers stand above the land beside it?)
+validate I                (is the terrain on screen the same as the CPU computes?)
 ```
 
 `shot` writes PNG, or uncompressed PPM when the name ends in `.ppm` (handy for
@@ -307,6 +312,16 @@ diffing consecutive frames). `bodyframe` places the camera at an exact position
 and rotation in a body's rotating frame, to reproduce a view.
 
 Body indices are those printed by `info`.
+
+`tests/flicker.sh` looks for flicker by itself. It visits the places listed in
+`tests/flicker.txt` in real time, where nothing should change quickly, and has the
+game watch its own picture with the `flicker` command. For each place it prints OK
+or FAIL with what is wrong, where, when, and what the renderer had renewed in that
+frame: parts that *jump* from one frame to the next, that *tremble* all the time, that
+change smoothly but too fast (*rush*; drifting clouds do not count), or that show a
+*mesh* repeating every few pixels. Failures leave a map of the trouble spots in
+`build/flicker`. `tests/flicker.sh ab` runs only the parts a and b of the list; using
+the keyboard or mouse in the window makes a result invalid.
 
 A few environment variables help with testing: `PROFILE=1` logs the GPU time of
 each pass, `FORCE_PRECIP=rain|snow` and `FORCE_HAIL=MM` bring on precipitation
@@ -325,4 +340,5 @@ src/render     renderer, galaxies, stars, system bodies, black holes, planet
                terrain/atmosphere
 src/app        window, camera, navigation, UI, scripting
 shaders        GLSL (shaders/common/*.glsl are also compiled as C++)
+tests          flicker test
 ```

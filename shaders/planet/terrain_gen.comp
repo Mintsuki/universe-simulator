@@ -43,7 +43,7 @@ uniform int uGeoDebug;
 
 uniform sampler2DArray uMacro0;
 uniform sampler2DArray uMacro1;
-uniform sampler2DArray uMacro2; // salt, marsh, karst
+uniform sampler2DArray uMacro2; // salt, marsh, karst, country along rivers
 uniform int uMacroN;
 uniform int uRiverCount;
 uniform float uTexelM;     // chunk texel size in metres
@@ -127,14 +127,14 @@ void main() {
     float bandScale = riverBandScale(P);
     for (int i = 0; i < uRiverCount; i++)
         river = riverNearest(river, gOff, upDir, rv[i * 4], rv[i * 4 + 1], rv[i * 4 + 2], rv[i * 4 + 3], uRadius, bandScale);
-    float valley = riverValley(river);
+    vec2 valley = riverValley(river);
 
     float rough = m1.z;
     int kE = uGenDebug >= 100 ? min(uKEnd, uGenDebug - 100) : uKEnd;
     // Desert and Titan dunes; the shade pass derives the same value for shading.
     float sand = (uType == 5 || uType == 11) ? clamp(m1.w * 1.5 - 0.2, 0.0, 1.0) : 0.0;
     float panFlat = smoothstep(0.3, 0.7, m2.x); // salt pans
-    vec4 rel = uGenDebug == 1 ? vec4(0.0) : surfaceRelief(P, m0.x, rough, m1.y, sand, kE, uTexelM, valley, panFlat, m2.z);
+    vec4 rel = uGenDebug == 1 ? vec4(0.0) : surfaceRelief(P, m0.x, rough, m1.y, sand, kE, uTexelM, valley, panFlat, m2.z, m2.w);
     float h = m0.x + rel.x;
     vec2 cr = craterHeight(P, craterStart(P), uKEnd, uTexelM);
     h += cr.x;

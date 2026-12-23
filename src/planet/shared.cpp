@@ -70,9 +70,9 @@ static glsl::PlanetShape conv(const Shape& s) {
 }
 
 vec4 surfaceRelief(const OctaveSet& o, const Shape& s, float elev, float rough, float moist, float sand, int kEnd,
-                   float texelM, float valley, float flat, float karst) {
+                   float texelM, vec2 valley, float flat, float karst, float riverland) {
     glsl::tlOct = &o;
-    return glsl::surfaceRelief(conv(s), elev, rough, moist, sand, kEnd, texelM, valley, flat, karst);
+    return glsl::surfaceRelief(conv(s), elev, rough, moist, sand, kEnd, texelM, valley, flat, karst, riverland);
 }
 
 static glsl::RiverHit toG(const RiverHit& h) {
@@ -92,7 +92,7 @@ RiverHit riverNearest(const RiverHit& best, vec3 q, vec3 up, vec4 a, vec4 b, vec
     r.d = g.d;
     return r;
 }
-float riverValley(const RiverHit& best) { return glsl::riverValley(toG(best)); }
+vec2 riverValley(const RiverHit& best) { return glsl::riverValley(toG(best)); }
 vec4 riverCarve(float h, float water, float macroElev, const RiverHit& best, float plateauFrac, bool liquid, float pond,
                 float texelM) {
     return glsl::riverCarve(h, water, macroElev, toG(best), plateauFrac, liquid, pond, texelM);

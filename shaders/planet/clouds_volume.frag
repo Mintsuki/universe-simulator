@@ -123,7 +123,7 @@ vec4 marchFog(vec3 ro, vec3 rd, float tStop, mat3 toBody, float jitter, out floa
             continue;
         }
         // A ragged top, in slow heaps.
-        float n = textureLod(uCloudNoise, (pb + gWind * 0.2) / 3000.0, max(log2(t * uPxAngle * 2.0 / 23.0), 0.0)).g;
+        float n = textureLod(uCloudNoise, (pb + gWind * 0.2) / 3200.0, max(log2(t * uPxAngle * 2.0 / 23.0), 0.0)).g;
         float d = o.a * smoothstep(-25.0, 45.0, depth + (n - 0.45) * 90.0);
         if (d < 0.003) continue;
         float sigma = d * 0.011;

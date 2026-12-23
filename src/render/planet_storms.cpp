@@ -217,6 +217,14 @@ void PlanetRenderer::setWeatherUniforms(Shader& s, const PlanetGpu& pg, int unit
     pg.clouds[mix > 0.0f ? pg.cloudNext : pg.cloudFront].bind(unitNext);
 }
 
+void PlanetRenderer::setNextMap(Shader& s, const char* name, const PlanetGpu& pg, bool high, int unit, double t) {
+    float mix = pg.cloudMix(t);
+    s.set("uWeatherMix", mix);
+    s.set(name, unit);
+    int k = mix > 0.0f ? pg.cloudNext : pg.cloudFront;
+    (high ? pg.high : pg.clouds)[k].bind(unit);
+}
+
 void PlanetRenderer::forceStorm(const Body& b, const dvec3& dirB, double simTime, double age, double power) {
     Storm s;
     s.power = std::clamp(power, 0.1, 1.0);
