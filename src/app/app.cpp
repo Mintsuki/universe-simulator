@@ -1175,7 +1175,7 @@ void App::drawUi() {
         ImGui::Checkbox("High clouds", &systemRenderer_->planets()->highClouds);
         ImGui::SameLine();
         ImGui::Checkbox("Fine clouds", &systemRenderer_->planets()->fineClouds);
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Off: faster, but clouds take longer to sharpen when the view moves");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Clouds sharpen sooner when the view moves, at some cost in speed");
         float fov = (float)(cam_.fovY * 180.0 / PI);
         if (ImGui::SliderFloat("Field of view", &fov, 5, 120)) cam_.fovY = fov * PI / 180.0;
         ImGui::End();

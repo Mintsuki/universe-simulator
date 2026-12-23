@@ -6,6 +6,23 @@ systems are simulated with real N-body gravity instead of fixed orbital rails.
 
 Nothing in it is a real astronomical object; everything comes from the seed.
 
+![A thunderstorm grows, spreads its anvil and fades](docs/storm.gif)
+
+*An hour and a half in the life of a thunderstorm: a tower wells up, hits the
+ceiling of the weather, opens into an anvil, rains, and falls apart.*
+
+| | |
+|---|---|
+| ![Cumulus clouds forming and dissolving](docs/cumulus.gif) Fair weather cumulus over forty minutes | ![A tornado under its storm](docs/tornado.gif) A tornado under its parent storm |
+| ![The same hills through the seasons](docs/seasons.gif) The same hills through a year | ![Fog in the valleys at dawn](docs/fog.jpg) Fog in the valleys at dawn |
+| ![The home planet from space](docs/planet.jpg) The home planet | ![Mountains in autumn](docs/autumn.jpg) Autumn in the lee of a mountain range |
+| ![A black hole and its accretion disk](docs/blackhole.jpg) A black hole bends the light of its own disk | ![A gas giant with rings](docs/giant.jpg) A ringed giant with cyclones round its pole |
+| ![A spiral galaxy](docs/galaxy.jpg) A spiral galaxy | ![A river delta](docs/delta.jpg) A river ends in a bird's-foot delta |
+| ![Methane rain](docs/methane.jpg) Methane rain on a hydrocarbon world | ![A cold desert world](docs/desert.jpg) A cold desert world with seasonal frost |
+
+All of these are taken in the program with seed 1, most of them with the
+[script commands](#scripting-and-testing) below.
+
 ## Building
 
 Requirements: a C++20 compiler, CMake ≥ 3.20, Ninja (or Make), SDL3, libepoxy,
@@ -56,7 +73,7 @@ universe. It can also be changed at run time in the settings window (F2).
 | Z / X | Zoom in / out |
 | O | Toggle orbit lines |
 | Tab | Hide the interface |
-| F1 / F2 | Help / settings (seed, exposure, star and galaxy brightness, bloom, terrain detail, FOV) |
+| F1 / F2 | Help / settings (seed, exposure, star and galaxy brightness, bloom, terrain detail, shadows, clouds, FOV) |
 | F3 | Cycle terrain debug views (moisture, temperature, albedo, normals, height, LOD) |
 | F12 | Screenshot |
 
@@ -188,11 +205,20 @@ window at the top left names what is overhead.
   mammatus. Above them float altostratus and altocumulus, lens-shaped clouds
   in the lee of mountains, and cirrus, cirrocumulus and cirrostratus, whose ice
   crystals draw a 22° halo and sundogs around the sun.
+- *They live.* A cumulus wells up, stands dense and hard-edged, then thins, frays
+  and is gone, all in some twenty minutes, while others form beside it.
+  Thunderstorms take an hour or two at most: a cauliflower tower that opens into an
+  anvil under the ceiling of the weather, with a dome where the updraught shoots
+  through, rain and lightning below, and at last only the anvil, drifting off.
+  The interface tells which stage the storms around are in.
+- *What falls depends on the cloud.* Small cumulus stays dry, stratus gives a
+  drizzle at most, a deep closed sheet (nimbostratus) steady rain, and showers
+  take towering cumulus or a thunderstorm; in the cold, less will do.
 - *Rain, snow and hail* fall on the wind and hang below their clouds as shafts.
   Drops splash on the ground and throw up crowns, rings and spray on water,
   snow settles where it is cold enough, and hailstones bounce on land and
   plunge into water. Thunderstorms flash and throw bolts.
-- *Tornadoes* come from the strongest thunderstorms over warm, fairly flat
+- *Tornadoes* hang from the strongest thunderstorms over warm, fairly flat
   land, *waterspouts* from towering clouds over warm water, and *dust devils*
   rise from hot, dry ground in the sun. Each has a likelihood that follows from
   the weather of the place; for the first two the interface shows it as an
@@ -260,11 +286,13 @@ lowsun I ELEV ALT PITCH HEADING                     shadows 0..3
 cloudview I KIND DIST ALT PITCH
           (KIND: cloud, overcast, rain, snow, storm, shafts, stratus, stratocumulus,
            towering, anvil, altostratus, altocumulus, cirrus, veil, ripples, dust)
-highclouds 0|1            findsnow I ALT PITCH [TRIES]
+highclouds 0|1            fineclouds 0|1            findsnow I ALT PITCH [TRIES]
 season I PHASE            (go on to a time of the year: 0 northern spring, 0.25 summer, ...)
 oroview I KIND DIST ALT PITCH
           (KIND: windward, lee, peak, fog, lake, woods)
 airstats I                (log how the weather differs with what the air has crossed)
+storm DIST AGE [POWER]    (a thunderstorm ahead at that point of its life, 0..1)
+stormaim DIST ALT PITCH   (stand that far from the best of the storms around)
 twister tornado|spout|devil|none DIST EF            (one ahead of the camera)
 findtwister I tornado|spout|devil DIST ALT [TRIES]  (one the weather brought)
 compact bh|ns|centre K [disk|jet|bare]              (K-th nearest remnant)
@@ -283,8 +311,8 @@ Body indices are those printed by `info`.
 A few environment variables help with testing: `PROFILE=1` logs the GPU time of
 each pass, `FORCE_PRECIP=rain|snow` and `FORCE_HAIL=MM` bring on precipitation
 anywhere, `FORCE_FOG=0..1` sets the fog, `NO_OROGRAPHY=1` leaves land, water and
-seasons out of the weather, and `NO_HAZE_GRID=1` marches the haze per pixel
-instead of through the grid.
+seasons out of the weather, `NO_STORMS=1` leaves out single thunderstorms, and
+`NO_HAZE_GRID=1` marches the haze per pixel instead of through the grid.
 
 ## Layout
 

@@ -41,8 +41,10 @@ vec4 highCloud(int k, vec3 pw, float t, vec3 rd) {
         if (uOroOn == 1 && dot(up, uOroN) > cos(uOroHalf * 0.8)) {
             // Near the camera, the waves of the very ridges there: a lens on every crest.
             float crest = oroAt(up).g * (0.8 + (hcNoise(pb, 21500.0, foot) - 0.5));
-            lensH = smoothstep(0.3, 0.95, crest) * uWindStrong * smoothstep(0.04, 0.2, amt + 0.12);
-            lens = smoothstep(0.0, 0.3, lensH) * 0.95;
+            // (Only where the air up there is damp enough; brushed along the wind.)
+            float brushed = hcNoise(pb * vec3(1.0, 1.0, 2.5), 10750.0, foot) * 0.6 + hcNoiseG(pb * vec3(1.0, 1.0, 2.0), 4300.0, foot) * 0.4;
+            lensH = clamp(smoothstep(0.38, 1.0, crest) * uWindStrong * smoothstep(0.0, 0.45, amt + 0.1) * 1.3 + (brushed - 0.5) * 0.3, 0.0, 1.0) * smoothstep(0.38, 0.5, crest);
+            lens = smoothstep(0.0, 0.75, lensH) * 0.85;
         } else if (uHasElev == 1 && uWindStrong > 0.15 && textureLod(uElevCube, up, 1.0).r > 900.0) {
             float lat = asin(clamp(up.z, -1.0, 1.0)), lon = atan(up.y, up.x);
             const float NS = 26000.0, EW = 15000.0;

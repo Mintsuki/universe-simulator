@@ -194,7 +194,7 @@ public:
     float lodPixels = 640.0f; // split chunks wider than this on screen (64 cells each)
     int debugMode = 0;
     bool terrainShadows = true, cloudShadows = true, highClouds = true;
-    bool fineClouds = true; // look at every 4th pixel of the clouds each frame, not every 9th
+    bool fineClouds = false; // look at every 4th pixel of the clouds each frame, not every 9th
     int chunkBudget = 24;
     int chunksDrawn = 0;
     int chunksGenerated = 0;
