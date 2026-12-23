@@ -1532,8 +1532,12 @@ void App::runScript() {
             showUi_ = u != 0;
         } else if (cmd == "ready") {
             // ready <body> [tries]: wait until the maps of the planet and its weather are made (go near it first)
-            int i, tries = 200;
+            int i = -1, tries = 80;
             ss >> i >> tries;
+            if (!world_->system || i < 0 || i >= (int)world_->system->bodies.size() || !isRocky(world_->system->bodies[i].type)) {
+                LOGW("ready: body %d has no maps to wait for", i);
+                continue;
+            }
             bool ok = world_->system && i >= 0 && i < (int)world_->system->bodies.size() && systemRenderer_->planets()->ready(world_->system->bodies[i]);
             if (!ok && tries > 0) {
                 script_.push_front("ready " + std::to_string(i) + " " + std::to_string(tries - 1));
@@ -2722,8 +2726,10 @@ void App::runScript() {
             // findworld <titan|venus|desert|ice|lava|volcanic|icegiant|gasgiant|ocean> <k>: jump to the k-th nearest
             // system that has one (the body's index is logged)
             std::string kind;
-            int k = 0;
-            ss >> kind >> k;
+            int k = 0, tries = 40;
+            ss >> kind >> k >> tries;
+            const int nth = k;
+            foundWorld_ = -1;
             BodyType want = kind == "titan" ? BodyType::Titan : kind == "venus" ? BodyType::Venusian : kind == "desert" ? BodyType::Desert
                           : kind == "ice" ? BodyType::Ice : kind == "lava" ? BodyType::Lava : kind == "volcanic" ? BodyType::Volcanic
                           : kind == "icegiant" ? BodyType::IceGiant : kind == "ocean" ? BodyType::Ocean : BodyType::GasGiant;
@@ -2746,6 +2752,14 @@ void App::runScript() {
                 LOGI("findworld %s: body %d, %s, %.1f ly away, %.2g bar, %.0f K", kind.c_str(), at, world_->system->bodies[at].name.c_str(), d,
                      world_->system->bodies[at].atm.pressure, world_->system->bodies[at].temperature);
                 break;
+            }
+            if (foundWorld_ < 0 && tries > 0) { // (the stars around take a moment to appear)
+                script_.push_front("findworld " + kind + " " + std::to_string(nth) + " " + std::to_string(tries - 1));
+                scriptWait_ = 10;
+            } else if (foundWorld_ < 0) {
+                LOGE("FAIL: findworld: no such world within 60 light years");
+                script_.clear();
+                script_.push_back("quit");
             }
         } else if (cmd == "found") {
             // found <command...>: the command with every @ replaced by the body findworld came upon
