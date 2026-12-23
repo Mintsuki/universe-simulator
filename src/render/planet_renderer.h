@@ -258,6 +258,7 @@ private:
     Shader oro_;
     Texture reliefTex_, oroTex_;
     uint64_t oroBody_ = 0;
+    float oroHeat_ = 0.0f; // 0..1, see orography.glsl
     uint32_t oroFrame_ = 0;
     double oroTime_ = -1e30;
     float fogLand_ = 0, fogSea_ = 0, hazeHumid_ = 1;

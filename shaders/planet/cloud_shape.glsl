@@ -82,7 +82,7 @@ float carve(float d, vec3 pd, float crisp, float up01, float vig, float detail) 
     // nothing at all, so the change from one to the other is quick.)
     float frayed = max(1.0 - smoothstep(0.03, 0.12, up01), 0.8 * smoothstep(0.42, 0.2, vig) * crisp);
     e = mix(e, 1.0 - e, smoothstep(0.35, 0.65, frayed));
-    d = clamp(remap(d, clamp((e - 0.5) * 1.35 + 0.5, 0.0, 1.0) * mix(0.4, mix(0.85, 0.66, vig), crisp) * detail, 1.0, 0.0, 1.0), 0.0, 1.0);
+    d = clamp(remap(d, clamp((e - 0.5) * 1.35 + 0.5, 0.0, 1.0) * mix(0.7, mix(0.85, 0.66, vig), crisp) * detail, 1.0, 0.0, 1.0), 0.0, 1.0);
     // Dry air mixes in at the edges: outside, a torn veil one can see through; the
     // dense heart starts farther in, soon in a growing cloud, late or never in a
     // fading one.
@@ -118,21 +118,27 @@ float plainCloud(vec3 pb, float r, vec4 W, float baseR, float detail) {
     // Rain clouds without thunder (nimbostratus) are deep grey sheets.
     top += 0.22 * smoothstep(0.2, 0.7, W.b) * (1.0 - smoothstep(0.4, 0.7, type));
     float tower = smoothstep(0.8, 0.97, type); // cumulonimbus: with an anvil
-    if (hf > top + 0.02 && tower <= 0.0) return 0.0;
+    // Sheets have lumpy tops (seen from above, a level one is a sheet of paper).
+    float sheet = 1.0 - smoothstep(0.2, 0.36, type);
+    if (hf > top * (1.0 + 0.45 * sheet) + 0.02 && tower <= 0.0) return 0.0;
     gClear = 0.0;
+    vec3 pn = pb + gWind + pb / r * alt * 1.3;
+    vec4 n = textureLod(uCloudNoise, (pn + uEvo[0]) / 16000.0, max(log2(gFoot / 125.0), 0.0));
+    if (sheet > 0.0) top *= 1.0 + sheet * clamp((n.g * 0.5 + n.b * 0.3 + n.a * 0.2 - 0.5) * 1.8, -0.5, 0.45);
     float prof = smoothstep(0.0, 0.018 + 0.012 * type, hf) * (1.0 - smoothstep(top * mix(0.5, 0.8, type), top, hf));
     // Perlin-Worley: value fbm carved by Worley fbm; roughly uniform over 0..1,
     // so cover maps to about the same cloud fraction.
     // Two incommensurate tilings (16 and 43 km) so the repetition never lines up.
     // Compressed vertically: billows stack up the sides of a cloud instead of
     // being drawn out into walls.
-    vec3 pn = pb + gWind + pb / r * alt * 1.3;
-    vec4 n = textureLod(uCloudNoise, (pn + uEvo[0]) / 16000.0, max(log2(gFoot / 125.0), 0.0));
     vec4 n2 = textureLod(uCloudNoise, (pn + uEvo[1]) / 43000.0 + vec3(0.37, 0.71, 0.13), max(log2(gFoot / 336.0), 0.0));
     float wfbm = n.g * mix(0.625, 0.5, heapy) + n.b * mix(0.25, 0.29, heapy) + n.a * mix(0.125, 0.21, heapy);
     float shape = clamp(n.r * wfbm * 2.0, 0.0, 1.0);
     float shape2 = clamp(n2.r * (n2.g * 0.625 + n2.b * 0.25 + n2.a * 0.125) * 2.0, 0.0, 1.0);
-    shape = clamp(shape * 0.6 + shape2 * 0.55 - 0.08, 0.0, 1.0);
+    shape = clamp(shape * 0.6 + shape2 * 0.55 - 0.08, 0.0, mix(1.0, 1.4, sheet));
+    // (In sheets the thickest places stay below 1: cut off there, they would be solid
+    // patches with smooth outlines wherever there is any cloud at all.)
+    if (sheet > 0.0 && shape > 0.65) shape = mix(min(shape, 1.0), 1.0 - 0.35 * exp((0.65 - shape) / 0.35), sheet);
     // Stratocumulus: the sheet breaks up into rounded cells a couple of km across.
     float sc = smoothstep(0.06, 0.14, type) * (1.0 - smoothstep(0.3, 0.42, type));
     if (sc > 0.0) {
@@ -152,7 +158,8 @@ float plainCloud(vec3 pb, float r, vec4 W, float baseR, float detail) {
     float heap = smoothstep(0.25, 0.45, type) * (1.0 - tower);
     float up01 = clamp(hf / top, 0.0, 1.0);
     float covH = cov * (1.0 - 0.55 * heap * up01 * up01 * up01 * up01 - 0.1 * heap * up01);
-    float d = clamp(remap(base, 1.0 - covH, 1.0, 0.0, 1.0), 0.0, 1.0);
+    // (Little cover in sheets means thin ones.)
+    float d = clamp((base - 1.0 + covH) / max(covH, 0.4 * sheet), 0.0, 1.0);
     if (d > 0.0 && detail > 0.0) d = carve(d, pn + uEvo[3], smoothstep(0.16, 0.4, type), up01, gVig, detail); // heaps have hard edges, sheets soft ones
     // The water in a heap grows with height above its base; fading ones hold little.
     d *= mix(1.0, mix(0.28, 1.0, smoothstep(0.0, 0.5, up01)) * mix(0.3, 1.0, gVig), heapy);

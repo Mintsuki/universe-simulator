@@ -2621,7 +2621,10 @@ void App::runScript() {
                     if (z < 0.5 || z > 0.85) continue;
                     dvec3 d(c * std::cos(a), c * std::sin(a), z);
                     vec4 r = mac->relief(d);
-                    double s = r.x > 80.0f && mac->sea(d).x < 0.1f ? r.y - std::abs(r.z - 7.5) * 0.12 + std::min(r.w / 800.0, 1.0) : -1e8;
+                    if (r.x <= 80.0f || mac->sea(d).x >= 0.1f) continue;
+                    double s = r.y + std::min(r.w / 800.0, 1.0);
+                    if (s <= best) continue;
+                    s -= std::abs(r.z - 6.5e-3 * (mac->height(d, nullptr, 500.0f, 99, false) - r.x) - 7.5) * 0.12; // (as warm as it is up there)
                     if (s > best) best = s, at = d;
                 }
                 double ahead = std::atan2(sunB.y, sunB.x) - std::atan2(at.y, at.x);

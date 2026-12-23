@@ -314,6 +314,11 @@ void main() {
             if (T < 0.035) break;
             t += dt;
         }
+        // What was not walked to its end is opaque: a trace of the glare of the sun on the
+        // sea would still shine through it, as a grainy patch.
+        float rest = max(T - 0.035, 0.0) / 0.965;
+        L *= (1.0 - rest) / max(1.0 - T, 1e-4);
+        T = rest;
     }
 
     // Rain and snow shafts: grey (rain) or whitish (snow) veils lit by what gets

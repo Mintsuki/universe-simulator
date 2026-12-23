@@ -177,6 +177,7 @@ void PlanetRenderer::updateOrography(const StarSystem& sys, int index, const dve
     oro_.set("uBaseMin", b.atm.cloudHeight);
     oro_.set("uHumid", (float)wx.humidity);
     oro_.set("uBreeze", (float)breeze);
+    oroHeat_ = (float)std::max(breeze, 0.0);
     oro_.set("uFogLand", fogLand_);
     oro_.set("uFogSea", fogSea_);
     glBindImageTexture(0, oroTex_.id, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA16F);
@@ -194,6 +195,7 @@ void PlanetRenderer::setOroUniforms(Shader& s, uint64_t body, int unit) {
     s.set("uOroE1", vec3(relief_->e1));
     s.set("uOroE2", vec3(relief_->e2));
     s.set("uOroHalf", (float)relief_->half);
+    s.set("uOroHeat", oroHeat_);
 }
 
 // The wind near the ground: faster over crests, slack in valleys and turned along
