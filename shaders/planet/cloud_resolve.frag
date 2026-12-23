@@ -110,7 +110,11 @@ void main() {
             // off by something that has moved out of the way.
             bool behind = hd < 1e29 && hd > limit + max(moved, 0.0) + 0.02 * hd;
             bool cut = hs < 1e29 && hs < min(tRef, tScene) * 0.93 - 3.0;
-            if (!behind && !cut && info.b > 0.5) {
+            // Nor seen before a different ground: hills sharpen a moment after one arrives, and
+            // the fog that lay where they stand now would fade out slowly, in a grid of dots.
+            // (While the view moves, the limits below see to that.)
+            bool changed = motion < 0.2 && abs(hs - (tScene + moved)) > tScene * (0.004 + 0.05 * motion) + 3.0;
+            if (!behind && !cut && !changed && info.b > 0.5) {
                 vec4 past = motion < 0.002 ? texelFetch(uPrevCol, px, 0) : max(sharpFetch(puv), vec4(0.0));
                 past.a = min(past.a, 1.0);
                 float rough = 0.0;

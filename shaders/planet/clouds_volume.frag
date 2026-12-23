@@ -100,22 +100,28 @@ vec4 marchFog(vec3 ro, vec3 rd, float tStop, mat3 toBody, float jitter, out floa
     float ph = mix(hg(cosT, 0.6), 1.0 / (4.0 * PI), 0.4);
     // Clouds overhead keep the sun off it.
     float sunny = 1.0 - 0.9 * smoothstep(0.35, 0.9, textureLod(uWeather, normalize(toBody * ro), 2.0).r);
-    const int N = 28;
-    float prev = a;
-    // Closer steps towards the ground the ray ends on, if it comes from above, or
-    // else near the eye.
-    bool down = b >= tStop - 1.0 && a > 0.0;
-    for (int i = 0; i < N; i++) {
-        float s = float(i + 1) / float(N);
-        float t1 = a + (b - a) * (down ? 1.0 - (1.0 - s) * (1.0 - s) : s * s);
-        float dt = t1 - prev, t = prev + dt * fract(jitter + float(i) * 0.618034);
-        prev = t1;
+    // The fog is a thin layer, often far away: stride through the clear air by how high
+    // the ray is above it, then walk through it in steps of some metres of height.
+    // (Even steps along the whole ray hit it or missed it by luck: speckled edges.)
+    // The steps join up, and each is looked at in a random place.
+    float next = 30.0, t1 = a;
+    for (int i = 0; i < 64 && t1 < b; i++) {
+        float dt = min(next, b - t1), t = t1 + dt * fract(jitter + float(i) * 0.618034);
+        t1 += dt;
         vec3 pb = toBody * (ro + rd * t);
         float r = length(pb);
         vec4 o = oroAt(pb / r);
-        if (o.a < 0.01) continue;
         float depth = o.b - (r - uAtmR); // under its top
-        if (depth < -60.0) continue;
+        float steep = abs(dot(toBody * rd, pb / r)), hurry = 1.0 + 0.12 * max(float(i) - 28.0, 0.0);
+        next = min(clamp(14.0 / max(steep, 0.02), 30.0, 350.0) + 0.008 * t, 20.0 + 0.35 * t) * hurry;
+        if (o.a < 0.01) {
+            next = max(next, (200.0 + 0.05 * t) * hurry);
+            continue;
+        }
+        if (depth < -60.0) {
+            next = clamp((-60.0 - depth) / (steep + 0.2) - (t1 - t), next, 4000.0 * hurry);
+            continue;
+        }
         // A ragged top, in slow heaps.
         float n = textureLod(uCloudNoise, (pb + gWind * 0.2) / 3000.0, max(log2(t * uPxAngle * 2.0 / 23.0), 0.0)).g;
         float d = o.a * smoothstep(-25.0, 45.0, depth + (n - 0.45) * 90.0);

@@ -128,6 +128,8 @@ void PlanetRenderer::updateOrography(const StarSystem& sys, int index, const dve
         oroBody_ = 0;
         return;
     }
+    // (Fog shows up with the map: no fading in from pictures without it.)
+    if (oroBody_ != b.id) cloudPrev_ = CloudHistory();
     oroBody_ = b.id;
     if (oroFrame_ && frame_ - oroFrame_ < 8 && std::abs(simTime - oroTime_) < 120.0) return;
     oroFrame_ = frame_;
@@ -140,7 +142,9 @@ void PlanetRenderer::updateOrography(const StarSystem& sys, int index, const dve
     bool morning = glm::dot(n, later) > e;
     double night = morning ? 1.0 - smoothstepd(0.1, 0.36, e) : smoothstepd(-0.1, -0.55, e);
     bool water = b.surf.liquid == 1 && (b.type == BodyType::Terrestrial || b.type == BodyType::Ocean);
-    double calm = 1.0 - smoothstepd(3.0, 7.5, wx.windSpeed);
+    // (Without the gusts at the camera: they would make the fog of the whole country pulse.)
+    double wind = glm::length(wx.windMeanB);
+    double calm = 1.0 - smoothstepd(3.0, 7.5, wind);
     double land = !water ? 0.0 : night * calm * smoothstepd(0.62, 0.86, wx.humidity) * (1.0 - 0.6 * wx.w.x) * (1.0 - 0.7 * std::min(wx.w.z * 2.0f, 1.0f));
     double sea = !water ? 0.0 : smoothstepd(0.35, 1.7, wx.chill) * smoothstepd(0.78, 0.95, wx.humidity);
     // Sea smoke: vapour off water much warmer than still, cold air.
@@ -152,7 +156,7 @@ void PlanetRenderer::updateOrography(const StarSystem& sys, int index, const dve
     double a = PI / 4.0;
     dvec3 lag(pg.sunB.x * std::cos(a) - pg.sunB.y * std::sin(a), pg.sunB.x * std::sin(a) + pg.sunB.y * std::cos(a), pg.sunB.z);
     double warm = smoothstepd(2.0, 18.0, wx.airC), sunny = glm::dot(n, lag);
-    double breeze = warm * (sunny > 0.0 ? smoothstepd(0.25, 0.8, sunny) : -0.6 * smoothstepd(0.1, 0.6, -sunny)) * (1.0 - smoothstepd(8.0, 18.0, wx.windSpeed));
+    double breeze = warm * (sunny > 0.0 ? smoothstepd(0.25, 0.8, sunny) : -0.6 * smoothstepd(0.1, 0.6, -sunny)) * (1.0 - smoothstepd(8.0, 18.0, wind));
     dvec3 w = weather::wind(b, n, simTime, 1.0);
     vec2 dir((float)glm::dot(w, relief_->e1), (float)glm::dot(w, relief_->e2));
     float U = glm::length(dir);
