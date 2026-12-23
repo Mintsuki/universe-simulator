@@ -100,4 +100,7 @@ struct Framebuffer {
 };
 
 void glCheck(const char* where);
+// Frame profiler (PROFILE=1 in the environment): waits for the GPU and charges the
+// time since the last call to a named pass; averages are logged every 2 seconds.
+void gpuProfile(const char* pass);
 GLuint makeFullscreenVAO();

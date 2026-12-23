@@ -19,7 +19,8 @@ uniform float uFall;     // fall speed (m/s)
 uniform float uBox;      // box size (m)
 uniform float uTime;     // seconds (wall clock, wrapped)
 uniform float uStreak;   // rain: streak duration (s)
-uniform int uSnow;
+uniform int uSnow;       // 0 rain, 1 snow, 2 hail, 3 blowing sand
+uniform float uSize;     // hailstone diameter (m)
 
 out vec2 vUV;
 out float vFade;
@@ -87,7 +88,8 @@ void main() {
         float len = length(d);
         vec2 dir = len > 1e-3 ? d / len : vec2(0.0, 1.0);
         vec2 n = vec2(-dir.y, dir.x);
-        float widthPx = clamp(0.004 / (dist * 2.0 * uCamInfo.y) * uViewport.y, 0.8, 3.0);
+        float widthPx = uSnow == 2 ? clamp(uSize / (dist * 2.0 * uCamInfo.y) * uViewport.y, 1.6, 40.0)
+                                   : clamp(0.004 / (dist * 2.0 * uCamInfo.y) * uViewport.y, 0.8, 3.0);
         centre = end == 0 ? sa : sb;
         offset = n * sgn * widthPx * 0.5 * px;
         vUV = vec2(sgn * 0.5 + 0.5, float(end));

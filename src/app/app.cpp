@@ -855,8 +855,31 @@ void App::drawUi() {
                                       : wx.w.x > 0.75f ? "overcast"
                                       : wx.w.x > 0.3f  ? "cloudy"
                                                        : "clear";
-                    ImGui::Text("Weather: %s, %.0f C, wind %.0f m/s from %s", sky, wx.groundTempC, wx.windSpeed,
+                    if (b.type == BodyType::Desert)
+                        sky = wx.w.z > 0.6f ? "dust storm" : wx.w.z > 0.25f ? "blowing dust" : wx.w.x > 0.3f || wx.high.x > 0.4f ? "thin cloud" : "clear";
+                    const char* fluid = b.type == BodyType::Titan && wx.w.z > 0.08f && !wx.snow ? "methane " : "";
+                    ImGui::Text("Weather: %s%s, %.0f C, wind %.0f m/s from %s", fluid, sky, wx.groundTempC, wx.windSpeed,
                                 compass[(int)std::lround(wx.windFromDeg / 45.0) % 8]);
+                    std::string names = systemRenderer_->planets()->cloudNames(b);
+                    if (!names.empty()) ImGui::Text("Clouds: %s", names.c_str());
+                    if (wx.hail > 0.05f) ImGui::Text("Hail, stones of %.0f mm", wx.hailMm);
+                    const char* what[] = {"", "Tornado", "Waterspout", "Dust devil"};
+                    for (auto& t : systemRenderer_->planets()->twisters()) {
+                        if (t.distance > 60000.0 || t.grow < 0.05) continue;
+                        // Which way, from the camera.
+                        dvec3 camB = glm::normalize(glm::inverse(b.orientation(world_->simTime)) * (cam_.pos - sys.bodyPos(bi)));
+                        dvec3 north = glm::normalize(dvec3(0, 0, 1) - camB * camB.z), east = glm::cross(north, camB), d = t.dirB - camB;
+                        double az = std::fmod(std::atan2(glm::dot(d, east), glm::dot(d, north)) * 180.0 / PI + 360.0, 360.0);
+                        if (t.kind == weather::Vortex::DustDevil)
+                            ImGui::Text("Dust devil %s to the %s", formatDistance(t.distance).c_str(), compass[(int)std::lround(az / 45.0) % 8]);
+                        else
+                            ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "%s EF%d, winds %.0f km/h, %s to the %s", what[(int)t.kind], (int)std::min(t.ef, 5.0),
+                                               t.wind * 3.6, formatDistance(t.distance).c_str(), compass[(int)std::lround(az / 45.0) % 8]);
+                    }
+                    if (wx.spoutPerHour > 0.01) ImGui::Text("Waterspouts possible: %.0f%% an hour nearby", std::max(wx.spoutPerHour * 100.0, 1.0));
+                    if (wx.tornadoPerHour > 0.004)
+                        ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.4f, 1.0f), "Tornado risk %s: %.0f%% an hour nearby",
+                                           wx.tornadoPerHour > 0.25 ? "high" : wx.tornadoPerHour > 0.08 ? "moderate" : "low", std::max(wx.tornadoPerHour * 100.0, 1.0));
                 }
             }
         }
@@ -1111,6 +1134,8 @@ void App::drawUi() {
         ImGui::Checkbox("Mountain shadows", &systemRenderer_->planets()->terrainShadows);
         ImGui::SameLine();
         ImGui::Checkbox("Cloud shadows", &systemRenderer_->planets()->cloudShadows);
+        ImGui::SameLine();
+        ImGui::Checkbox("High clouds", &systemRenderer_->planets()->highClouds);
         float fov = (float)(cam_.fovY * 180.0 / PI);
         if (ImGui::SliderFloat("Field of view", &fov, 5, 120)) cam_.fovY = fov * PI / 180.0;
         ImGui::End();
@@ -1193,6 +1218,15 @@ void App::runScript() {
             int u;
             ss >> u;
             showUi_ = u != 0;
+        } else if (cmd == "ready") {
+            // ready <body> [tries]: wait until the maps of the planet and its weather are made (go near it first)
+            int i, tries = 200;
+            ss >> i >> tries;
+            bool ok = world_->system && i >= 0 && i < (int)world_->system->bodies.size() && systemRenderer_->planets()->ready(world_->system->bodies[i]);
+            if (!ok && tries > 0) {
+                script_.push_front("ready " + std::to_string(i) + " " + std::to_string(tries - 1));
+                scriptWait_ = 15;
+            } else if (!ok) LOGW("ready: gave up on body %d", i);
         } else if (cmd == "warp") ss >> world_->timeWarp;
         else if (cmd == "pause") world_->paused = true;
         else if (cmd == "advance") {
@@ -1285,7 +1319,8 @@ void App::runScript() {
                 attachToBody(i);
             }
         } else if (cmd == "cloudview") {
-            // cloudview <body> <cloud|overcast|rain|snow|storm> <distance m> <altitude m> <pitch>: find the
+            // cloudview <body> <cloud|overcast|rain|snow|storm|stratus|stratocumulus|towering|anvil|altostratus|altocumulus|
+            // cirrus|veil|ripples|dust> <distance m> <altitude m> <pitch>: find the
             // strongest such weather on the day side and look at it from <distance> to its south
             int i;
             std::string kind;
@@ -1312,9 +1347,9 @@ void App::runScript() {
                         dirs.push_back(vec3(std::cos(lr) * std::cos(orr), std::cos(lr) * std::sin(orr), std::sin(lr)));
                         ll.push_back(dvec2(la, lo));
                     }
-                std::vector<vec4> w;
+                std::vector<vec4> w, hi;
                 const PlanetMacro* mac = systemRenderer_->planets()->macro(b.id);
-                if (systemRenderer_->planets()->probeWeather(b, dirs, w)) {
+                if (systemRenderer_->planets()->probeWeather(b, dirs, w, &hi)) {
                     double best = -1e9;
                     size_t bi = 0;
                     for (size_t k = 0; k < w.size(); k++) {
@@ -1331,13 +1366,25 @@ void App::runScript() {
                                    : kind == "storm"    ? w[k].w + w[k].y * 0.1
                                    : kind == "overcast" ? w[k].x * (0.6 + 0.4 * w[k].y)
                                                         : -std::abs(w[k].x - 0.6) - std::abs(w[k].y - 0.5) * 0.5;
+                        // Particular kinds, with as little as possible of the rest in the way.
+                        double low = w[k].x, hr = hi[k].x, hk = hi[k].y, mr = hi[k].z, mk = hi[k].w;
+                        if (kind == "cirrus") s = hr - std::max(hk - 0.2, 0.0) * 2.0 - low * 1.5 - mr;
+                        else if (kind == "veil") s = hr - std::abs(hk - 0.56) * 4.0 - low * 1.5 - mr;
+                        else if (kind == "ripples") s = hr + std::min(hk - 0.9, 0.0) * 3.0 - low * 1.5 - mr;
+                        else if (kind == "altocumulus") s = mr + mk - low * 1.5 - hr * 0.3;
+                        else if (kind == "altostratus") s = mr - mk * 2.0 - low * 1.5;
+                        else if (kind == "stratus") s = low - std::abs(w[k].y - 0.04) * 6.0;
+                        else if (kind == "stratocumulus") s = -std::abs(low - 0.75) - std::abs(w[k].y - 0.22) * 6.0;
+                        else if (kind == "towering") s = -std::abs(low - 0.6) - std::abs(w[k].y - 0.74) * 5.0;
+                        else if (kind == "anvil") s = w[k].y * 2.0 + w[k].w - std::abs(low - 0.8);
+                        else if (kind == "dust") s = w[k].z;
                         s -= std::abs(ll[k].x - slat) * 0.002;
                         if (s > best) { best = s; bi = k; }
                     }
                     LOGI("cloudview %s at lat %.2f lon %.2f: cover %.2f type %.2f rain %.2f storm %.2f", kind.c_str(), ll[bi].x, ll[bi].y,
                          w[bi].x, w[bi].y, w[bi].z, w[bi].w);
-                    if (kind == "shafts") {
-                        // Watch the rain from the nearest clear air 30-250 km away.
+                    if (kind == "shafts" || kind == "anvil") {
+                        // Watch the storm from the nearest clear air 30-250 km away.
                         dvec3 target(dirs[bi]);
                         // A fine grid of probes within 250 km of the storm.
                         dvec3 e1 = glm::normalize(glm::cross(dvec3(0, 0, 1), target)), e2 = glm::cross(target, e1);
@@ -1345,13 +1392,13 @@ void App::runScript() {
                         for (int y = -24; y <= 24; y++)
                             for (int x = -24; x <= 24; x++)
                                 near.push_back(vec3(glm::normalize(target + (e1 * (double)x + e2 * (double)y) * (250000.0 / 24.0 / b.radius))));
-                        std::vector<vec4> nw;
-                        systemRenderer_->planets()->probeWeather(b, near, nw);
+                        std::vector<vec4> nw, nh;
+                        systemRenderer_->planets()->probeWeather(b, near, nw, &nh);
                         double bestS = 1e30, bestD = 0;
                         dvec3 posB = target;
                         for (size_t k = 0; k < nw.size(); k++) {
                             double dd = std::acos(std::clamp(glm::dot(dvec3(near[k]), target), -1.0, 1.0)) * b.radius;
-                            double sc = nw[k].x + nw[k].z * 3.0 + dd / 1e6; // least cloud and rain, then nearest
+                            double sc = nw[k].x + nw[k].z * 3.0 + (kind == "anvil" ? nh[k].x + nh[k].z : 0.0f) + dd / 1e6; // least cloud and rain, then nearest
                             if (dd > 30000.0 && sc < bestS) { bestS = sc; bestD = dd; posB = dvec3(near[k]); }
                         }
                         double ground = std::max(systemRenderer_->surfaceHeight(*world_, i, posB), 0.0);
@@ -1796,6 +1843,10 @@ void App::runScript() {
             ss >> u;
             systemRenderer_->planets()->terrainShadows = (u & 1) != 0;
             systemRenderer_->planets()->cloudShadows = (u & 2) != 0;
+        } else if (cmd == "highclouds") {
+            int u;
+            ss >> u;
+            systemRenderer_->planets()->highClouds = u != 0;
         } else if (cmd == "compact") {
             // compact <bh|ns|centre> <k> [disk]: jump to the k-th nearest black hole or neutron star
             // (of those with "disk", "jet" or "bare"), or to the heart of the galaxy
@@ -1827,6 +1878,135 @@ void App::runScript() {
                 select(sl);
                 compactView(0, 60.0, 12.0, 0.0);
             } else LOGW("compact: none found");
+        } else if (cmd == "twister") {
+            // twister <tornado|spout|devil|none> <distance m> <EF>: one ahead of the camera (testing)
+            std::string kind;
+            double d = 3000, ef = 3;
+            ss >> kind >> d >> ef;
+            auto k = kind == "spout" ? weather::Vortex::Waterspout : kind == "devil" ? weather::Vortex::DustDevil : weather::Vortex::Tornado;
+            systemRenderer_->planets()->forceTwister(k, d, kind == "none" ? -1.0 : ef);
+        } else if (cmd == "findtwister") {
+            // findtwister <body> <tornado|spout|devil> <distance m> <altitude m> [tries]: let the weather move on, two
+            // hours at a time, until the dice bring one in daylight, and stand that far from the strongest
+            int i, tries = 40;
+            std::string kind;
+            double dist, alt;
+            ss >> i >> kind >> dist >> alt >> tries;
+            auto k = kind == "spout" ? weather::Vortex::Waterspout : kind == "devil" ? weather::Vortex::DustDevil : weather::Vortex::Tornado;
+            StarSystem& sys = *world_->system;
+            const Body& b = sys.bodies[i];
+            dvec3 sun;
+            sys.irradiance(b.pos, &sun);
+            bool found = false;
+            // (The weather map holds for the next half an hour or so.)
+            for (double t = 0; t < 1800.0 && !found; t += 300.0) {
+                dvec3 sunB = glm::normalize(glm::inverse(b.orientation(world_->simTime + t)) * sun);
+                auto list = systemRenderer_->planets()->findTwisters(b, sunB, world_->simTime + t, k, nullptr);
+                for (auto& w : list) {
+                    if (w.grow < 0.6) continue;
+                    world_->simTime += t;
+                    systemRenderer_->planets()->holdTwister(b, w);
+                    LOGI("findtwister: EF%.1f on day %.2f, lat %.2f lon %.2f, %.0f m across, %.0f m tall", w.ef, world_->simTime / 86400.0,
+                         std::asin(w.dirB.z) * 180.0 / PI, std::atan2(w.dirB.y, w.dirB.x) * 180.0 / PI, w.r0 * 2.0, w.height);
+                    // From the side of the sun, so that it is lit.
+                    dvec3 s = glm::normalize(sunB - w.dirB * glm::dot(sunB, w.dirB));
+                    dvec3 at = glm::normalize(w.dirB + s * (dist / b.radius));
+                    dquat q = b.orientation(world_->simTime);
+                    double h = std::max(systemRenderer_->surfaceHeight(*world_, i, at), 0.0);
+                    dvec3 up = q * at;
+                    cam_.pos = sys.bodyPos(i) + up * (b.radius + h + alt);
+                    dvec3 look = q * (w.dirB * (w.foot + w.height * 0.4)) - up * (b.radius + h + alt);
+                    lookAt(look, &up);
+                    attachToBody(i);
+                    found = true;
+                    break;
+                }
+            }
+            if (!found && tries > 0) {
+                std::ostringstream o;
+                o << "findtwister " << i << " " << kind << " " << dist << " " << alt << " " << tries - 1;
+                script_.push_front(o.str());
+                script_.push_front("wait 14"); // for the new weather map
+                script_.push_front("advance 7200");
+            } else if (!found) LOGW("findtwister: none");
+        } else if (cmd == "findsnow") {
+            // findsnow <body> <altitude m> <pitch> [tries]: let the weather move on, 4 hours at a time, until
+            // it snows on frozen land in daylight, and stand there
+            int i, tries = 60;
+            double alt, pitch;
+            ss >> i >> alt >> pitch >> tries;
+            StarSystem& sys = *world_->system;
+            const Body& b = sys.bodies[i];
+            const PlanetMacro* mac = systemRenderer_->planets()->macro(b.id);
+            dvec3 sun;
+            sys.irradiance(b.pos, &sun);
+            dvec3 sunB = glm::normalize(glm::inverse(b.orientation(world_->simTime)) * sun);
+            std::vector<vec3> dirs;
+            for (int y = 0; y < 90; y++)
+                for (int x = 0; x < 180; x++) {
+                    double la = (-88.0 + 176.0 * y / 89.0) * PI / 180.0, lo = 2.0 * PI * x / 180.0;
+                    dvec3 d(std::cos(la) * std::cos(lo), std::cos(la) * std::sin(lo), std::sin(la));
+                    if (glm::dot(d, sunB) > 0.12) dirs.push_back(vec3(d));
+                }
+            std::vector<vec4> w;
+            double best = 0;
+            dvec3 at(0, 0, 1);
+            if (mac && systemRenderer_->planets()->probeWeather(b, dirs, w))
+                for (size_t k = 0; k < w.size(); k++) {
+                    vec4 m0, m1;
+                    mac->sample(dvec3(dirs[k]), m0, m1);
+                    if (m0.x < 30.0f || m1.x > -1.5f) continue;
+                    double s = w[k].z + m1.z * 0.3; // hills make a better view
+                    if (w[k].z > 0.4 && s > best) { best = s; at = dvec3(dirs[k]); }
+                }
+            if (best > 0) {
+                double la = std::asin(at.z) * 180.0 / PI, lo = std::atan2(at.y, at.x) * 180.0 / PI;
+                LOGI("findsnow: at lat %.1f lon %.1f after %.1f days", la, lo, world_->simTime / 86400.0);
+                std::ostringstream o;
+                o << "surface " << i << " " << alt << " " << la << " " << lo << " " << pitch;
+                script_.push_front(o.str());
+            } else if (tries > 0) {
+                std::ostringstream o;
+                o << "findsnow " << i << " " << alt << " " << pitch << " " << tries - 1;
+                script_.push_front(o.str());
+                script_.push_front("wait 14"); // for the new weather map
+                script_.push_front("advance 14400");
+            } else LOGW("findsnow: none");
+        } else if (cmd == "findworld") {
+            // findworld <titan|venus|desert|ice|lava|volcanic|icegiant|gasgiant|ocean> <k>: jump to the k-th nearest
+            // system that has one (the body's index is logged)
+            std::string kind;
+            int k = 0;
+            ss >> kind >> k;
+            BodyType want = kind == "titan" ? BodyType::Titan : kind == "venus" ? BodyType::Venusian : kind == "desert" ? BodyType::Desert
+                          : kind == "ice" ? BodyType::Ice : kind == "lava" ? BodyType::Lava : kind == "volcanic" ? BodyType::Volcanic
+                          : kind == "icegiant" ? BodyType::IceGiant : kind == "ocean" ? BodyType::Ocean : BodyType::GasGiant;
+            dvec3 camLy = world_->host->toLocalLy(cam_.pos);
+            std::vector<std::pair<double, const StarDesc*>> list;
+            for (auto& sec : world_->stars.sectors())
+                for (auto& st : sec->stars)
+                    if (st.lum > 0.05f && glm::length(st.posLy - camLy) < 60.0) list.push_back({glm::length(st.posLy - camLy), &st});
+            std::sort(list.begin(), list.end(), [](auto& a, auto& b) { return a.first < b.first; });
+            for (auto& [d, st] : list) {
+                auto sys = StarSystem::generate(*st, world_->host->fromLocalLy(st->posLy), world_->simTime);
+                int at = -1;
+                for (size_t j = 0; j < sys->bodies.size(); j++)
+                    if (sys->bodies[j].type == want && (want != BodyType::Desert || sys->bodies[j].surf.meanTempC < 30.0f)) { at = (int)j; break; }
+                if (at < 0 || k-- > 0) continue;
+                StarDesc s = *st;
+                cam_.pos = world_->host->fromLocalLy(s.posLy) + dvec3(2e11, 0, 0);
+                world_->activateSystem(s);
+                foundWorld_ = at;
+                LOGI("findworld %s: body %d, %s, %.1f ly away, %.2g bar, %.0f K", kind.c_str(), at, world_->system->bodies[at].name.c_str(), d,
+                     world_->system->bodies[at].atm.pressure, world_->system->bodies[at].temperature);
+                break;
+            }
+        } else if (cmd == "found") {
+            // found <command...>: the command with every @ replaced by the body findworld came upon
+            std::string rest;
+            std::getline(ss, rest);
+            for (size_t p; (p = rest.find('@')) != std::string::npos;) rest.replace(p, 1, std::to_string(foundWorld_));
+            script_.push_front(rest.substr(rest.find_first_not_of(' ')));
         } else if (cmd == "compactview") {
             // compactview <body> <distance in GM/c^2> <angle above the disk deg> <azimuth deg>
             int i;
@@ -1966,8 +2146,10 @@ int App::run() {
                 renderer_.whiteBalance = glm::dot(white, lum) / white;
             }
         }
+        gpuProfile("cpu");
         renderer_.beginScene(v);
         galaxyRenderer_.render(renderer_, v, world_->universe, world_->host ? &*world_->host : nullptr);
+        gpuProfile("sky");
         // Stars fade when the eye adapts to bright surroundings, but some stay visible.
         float adapt = (float)std::clamp(std::pow(renderer_.exposure() / 1e-3, 0.25), 0.03, 1.0);
         // And they drown in a daylit sky.
@@ -1991,7 +2173,9 @@ int App::run() {
         systemRenderer_->render(renderer_, v, *world_, sel_.kind == Selection::BodyK && world_->system ? world_->system->findById(sel_.id) : -1, galaxyRenderer_,
                                 starBrightness_ * adapt);
         systemRenderer_->renderPost(renderer_, v, *world_);
+        gpuProfile("rain etc");
         renderer_.endScene();
+        gpuProfile("post");
 
         drawUi();
         ImGui::Render();
@@ -2000,7 +2184,9 @@ int App::run() {
             saveScreenshot(pendingShot_);
             pendingShot_.clear();
         }
+        gpuProfile("ui");
         SDL_GL_SwapWindow(window_);
+        gpuProfile("present");
         glCheck("frame");
         frame_++;
     }

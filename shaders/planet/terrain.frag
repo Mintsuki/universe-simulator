@@ -47,6 +47,10 @@ uniform float uLavaRadiance;
 uniform int uDebug;
 uniform int uFlashCount;  // lightning lighting up the landscape
 uniform vec4 uFlashes[8]; // xyz body-frame position (m), w irradiance right below (scene units)
+uniform float uRain;       // rain or hail on the water around the camera, 0..1
+uniform vec3 uRipE1, uRipE2; // axes of the water surface there
+uniform float uDropScale;  // size of the rings (1: raindrops)
+uniform float uHailCover;  // hailstones lying around the camera, 0..1
 
 // Pixel footprint on the ground (m): picks the noise mip level, so detail fades
 // into its average with distance instead of turning into static.
@@ -104,6 +108,27 @@ vec3 strataColor(float h, vec3 np, float coarse, float mid) {
     c *= 0.74 + 0.36 * hard + (thin - 0.5) * 0.5;
     c *= 1.0 - 0.45 * smoothstep(0.64, 0.7, beds) * smoothstep(0.6, 0.4, thick); // the odd dark seam
     return c;
+}
+
+// Rings spreading from drops on water: slope of the surface at uv (m). Each cell of
+// a grid takes a hit now and then; the ring runs out and dies away.
+vec2 rainRings(vec2 uv, float rate) {
+    vec2 g = vec2(0.0);
+    for (int layer = 0; layer < 3; layer++) {
+        float s = (layer == 0 ? 0.22 : layer == 1 ? 0.37 : 0.61) * uDropScale;
+        vec2 p = uv / s + float(layer) * 7.31;
+        vec2 id = floor(p), f = fract(p);
+        float tt = uTime * (layer == 0 ? 2.1 : layer == 1 ? 1.5 : 1.1) + hash12(id + float(layer) * 13.7) * 9.0;
+        float cyc = floor(tt), age = fract(tt);
+        if (hash12(id * 1.31 + cyc * 0.619 + float(layer)) > rate) continue;
+        vec2 c = 0.3 + 0.4 * vec2(hash12(id + cyc * 0.37), hash12(id.yx + cyc * 0.71 + 3.0));
+        vec2 d = f - c;
+        float r = length(d), R = age * 0.42;
+        float w = 0.035 + 0.03 * age;
+        float ring = sin((r - R) / w * 2.4) * exp(-pow((r - R) / (w * 1.6), 2.0)) * (1.0 - age) * (1.0 - age);
+        g += d / max(r, 1e-3) * ring;
+    }
+    return g;
 }
 
 vec3 landAlbedo(float temp, float moist, float extra, float crater, float wet, float sand, float slope, float h,
@@ -278,7 +303,7 @@ void main() {
         shadow = mix(shadow, 0.08 + 0.92 * cs.x, cs.y);
         // Ground wet from the rain falling on it now.
         vec4 wx = textureLod(uClouds, up, max(log2(dist * 0.0013 / (uAtmR * 0.00153)), 0.0));
-        rainWet = smoothstep(0.05, 0.4, wx.b);
+        rainWet = uType == 5 ? 0.0 : smoothstep(0.05, 0.4, wx.b); // (deserts: that is dust)
         overcast = smoothstep(0.45, 0.95, wx.r);
     }
     // Mountains between here and the sun, and moons.
@@ -349,6 +374,12 @@ void main() {
             }
             Nw = normalize(up + (w - up * dot(w, up)) * 0.25 * wf * (1.0 + 2.0 * riverFoam));
         }
+        // Rain pocks the water: rings close by, a matt grey sheen farther off.
+        float pocked = uLiquid == 3 ? 0.0 : max(rainWet * step(0.0, temp), 0.0);
+        if (uRain > 0.0 && uLiquid != 3 && dist < 70.0) {
+            vec2 g = rainRings(vec2(dot(np, uRipE1), dot(np, uRipE2)), 0.25 + 0.7 * uRain) * (1.0 - smoothstep(25.0, 70.0, dist)) * min(uRain * 2.0, 1.0);
+            Nw = normalize(Nw + (uRipE1 * g.x + uRipE2 * g.y) * 0.55);
+        }
         float cosV = max(dot(Nw, V), 0.0);
         float fres = 0.02 + 0.98 * pow(1.0 - cosV, 5.0);
         vec3 deep = uLiquidColor;
@@ -382,7 +413,8 @@ void main() {
         vec3 diffuse = base / PI * E * ndl + base * amb;
         vec3 Rr = reflect(-V, Nw);
         // Unresolved waves widen the glint with distance (normalised Phong lobe).
-        float shin = mix(800.0, 40.0, smoothstep(2e3, 1.5e6, dist));
+        float shin = mix(mix(800.0, 40.0, smoothstep(2e3, 1.5e6, dist)), 25.0, pocked * 0.8);
+        fres = mix(fres, min(fres, 0.45) * 0.85 + 0.02, pocked * smoothstep(20.0, 150.0, dist)); // rough water mirrors less
         float spec = pow(max(dot(Rr, L), 0.0), shin) * (shin + 2.0) / (2.0 * PI) * 0.6;
         // Mirrored sky: paler and brighter low down, plain grey under cloud.
         float low = pow(1.0 - clamp(dot(Rr, up), 0.0, 1.0), 3.0);
@@ -399,6 +431,17 @@ void main() {
         vec3 alb = landAlbedo(temp, moist, extra, crater, wet, sand, slope, h, rough, np, dist, up, posAbs, steep, volc, cls, zn);
         // Wet soil near rivers, and anything rained on, is darker.
         alb *= (1.0 - 0.25 * wet * float(uLiquid == 1)) * (1.0 - 0.35 * rainWet);
+        if (rainWet > 0.0 && temp < 1.5 && uType != 11) {
+            // Fresh snow: settles first in hollows and on the level.
+            float fresh = smoothstep(1.5, -1.5, temp) * smoothstep(0.15, 0.75, rainWet + (dnoise(np, 4.0) - 0.5) * 0.5 + (dnoise(np, 32.0) - 0.5) * 0.4) * (1.0 - smoothstep(0.25, 0.6, slope));
+            alb = mix(alb, uIce * 0.95, fresh * 0.92);
+        }
+        if (uHailCover > 0.0 && dist < 3000.0) {
+            // Drifts and scatterings of hailstones.
+            float hs = dnoise(np, 0.0625) * 0.6 + dnoise(np, 1.0) * 0.4;
+            float lie = smoothstep(0.8 - 0.35 * uHailCover, 0.9 - 0.35 * uHailCover, hs) * (1.0 - smoothstep(0.3, 0.6, slope));
+            alb = mix(alb, vec3(0.82, 0.85, 0.88), lie * min(uHailCover * 1.6, 1.0) * (1.0 - smoothstep(800.0, 3000.0, dist)) * 0.85);
+        }
         float ndl = max(dot(N, L), 0.0) * smoothstep(-0.05, 0.05, muSun);
         vec3 flash = vec3(0.0);
         for (int f = 0; f < uFlashCount; f++) {

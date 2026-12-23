@@ -1,3 +1,4 @@
+#include <chrono>
 #include "gl/gl.h"
 #include "core/log.h"
 
@@ -242,4 +243,34 @@ GLuint makeFullscreenVAO() {
     GLuint vao;
     glGenVertexArrays(1, &vao);
     return vao;
+}
+
+void gpuProfile(const char* pass) {
+    static const bool on = getenv("PROFILE") != nullptr;
+    if (!on) return;
+    using clock = std::chrono::steady_clock;
+    static clock::time_point last = clock::now(), report = last;
+    static std::vector<std::pair<std::string, double>> sums;
+    static int frames = 0;
+    glFinish();
+    auto now = clock::now();
+    double ms = std::chrono::duration<double, std::milli>(now - last).count();
+    last = now;
+    bool found = false;
+    for (auto& [n, t] : sums)
+        if (n == pass) { t += ms; found = true; }
+    if (!found) sums.push_back({pass, ms});
+    if (std::string(pass) == "present") frames++;
+    if (std::chrono::duration<double>(now - report).count() > 2.0 && frames) {
+        std::string s;
+        for (auto& [n, t] : sums) {
+            char buf[64];
+            snprintf(buf, sizeof buf, "%s %.1f  ", n.c_str(), t / frames);
+            s += buf;
+            t = 0;
+        }
+        LOGI("profile (ms): %s", s.c_str());
+        frames = 0;
+        report = now;
+    }
 }

@@ -4,10 +4,12 @@ layout(local_size_x = 64) in;
 layout(std430, binding = 0) readonly buffer Dirs { vec4 dirs[]; };
 layout(std430, binding = 1) writeonly buffer Result { vec4 result[]; };
 uniform samplerCube uWeather;
+uniform samplerCube uHigh; // high and middle cloud
 uniform int uCount;
 
 void main() {
     uint i = gl_GlobalInvocationID.x;
     if (i >= uint(uCount)) return;
-    result[i] = textureLod(uWeather, normalize(dirs[i].xyz), 0.0);
+    result[i * 2u] = textureLod(uWeather, normalize(dirs[i].xyz), 0.0);
+    result[i * 2u + 1u] = textureLod(uHigh, normalize(dirs[i].xyz), 0.0);
 }

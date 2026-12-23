@@ -110,6 +110,7 @@ private:
 
     Selection sel_;
     bool showUi_ = true;
+    int foundWorld_ = 0; // body found by the script command findworld
     bool showSettings_ = false;
     bool showHelp_ = false;
     char seedBuf_[128] = {0};

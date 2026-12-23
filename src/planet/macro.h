@@ -108,6 +108,11 @@ public:
     // Surface height (m above the datum) as the chunk generator makes it. rivers:
     // include channels and valleys (slower; off for coarse bounds).
     // surfClass: + salt or pale sediment, - marsh (as the shading gets it).
+    bool overSea(const dvec3& dir) const {
+        vec4 a, b;
+        sample(dir, a, b);
+        return hasSea && a.x < 0.0f;
+    }
     double height(const dvec3& dir, double* water = nullptr, float texelM = 0.0f, int kLimit = 99, bool rivers = true,
                   float* surfClass = nullptr) const;
     // River sub-segments relevant to a chunk, as offsets from centerDir.

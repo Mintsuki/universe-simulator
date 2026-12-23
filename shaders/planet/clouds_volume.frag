@@ -71,7 +71,7 @@ float precipDensity(vec3 pb, float r) {
     float p = W.b;
     if (p < 0.03) return 0.0;
     // It rains from the cloud masses themselves: shafts hang under dense cloud.
-    vec3 inCloud = src + up * (uCloudThick * 0.25);
+    vec3 inCloud = src + up * (uCloudThick * 0.45 * cloudTop(W.g));
     float cd = cloudShape(inCloud, length(inCloud), W, base, 0.0);
     if (cd < 0.03) return 0.0;
     vec4 n = textureLod(uCloudNoise, (src + gWind) / 4000.0, max(log2(gFoot / 31.0), 0.0));
@@ -83,6 +83,8 @@ float precipDensity(vec3 pb, float r) {
     d *= smoothstep(0.0, 250.0, below) * mix(0.7, 1.0, clamp((r - uAtmR) / max(base - uAtmR, 1.0), 0.0, 1.0));
     return d;
 }
+
+#include "planet/tornado.glsl"
 
 void main() {
     ivec2 hp = ivec2(gl_FragCoord.xy);
@@ -158,8 +160,9 @@ void main() {
             // (a volume would only alias at that distance).
             float d = cloudDensity(pb, r, detail) * (1.0 - smoothstep(80000.0, 300000.0, t));
             if (d < 0.002) {
+                // Longer strides still where the weather has no cloud to run into.
+                t += dt * (walk == 0 && gClear > 0.5 ? 2.4 : 1.0);
                 walk = max(walk - 1, 0);
-                t += dt;
                 continue;
             }
             if (walk == 0) {
@@ -175,7 +178,7 @@ void main() {
             // weather taken as constant over those few kilometres).
             float od = 0.0;
             bool brief = t > 40000.0 || T < 0.25; // far away or deep inside: fewer, longer steps
-            float ls = uCloudThick * (brief ? 0.09 : 0.04), grow = brief ? 2.4 : 1.8;
+            float ls = mix(4000.0, uCloudThick, smoothstep(0.6, 0.95, gW.g)) * (brief ? 0.09 : 0.04), grow = brief ? 2.4 : 1.8;
             int NL = brief ? 3 : 5;
             vec3 q = pb;
             vec4 Ws = gW;
@@ -194,7 +197,7 @@ void main() {
             float direct = ph0 * exp(-od) + 0.5 * ph1 * exp(-od * 0.35) + 0.25 * ph2 * exp(-od * 0.12);
             // Powder: dark edges facing the sun where little light has scattered in yet.
             float powder = 1.0 - exp(-sigma * 400.0);
-            float hf = (r - Bs) / uCloudThick;
+            float hf = clamp((r - Bs) / uCloudThick / cloudTop(Ws.g), 0.0, 1.0);
             // Sky light on the tops; inside and underneath, light that has scattered
             // many times is grey.
             vec3 amb = (mix(overcastAmbient(r, mu), skyAmbient(r, mu), 0.25 + 0.5 * hf) * mix(0.55, 1.0, hf) + vec3(0.002) * smoothstep(-0.1, 0.1, mu)) *
@@ -219,6 +222,13 @@ void main() {
     // through the clouds above, reducing visibility with distance.
     vec3 Lp = vec3(0.0);
     float Tp = 1.0, wp = 0.0, tp = 0.0;
+    // A tornado stands somewhere in the rain: note what lies in front of it.
+    float tTw = 1e30;
+    vec4 tw = vec4(0.0, 0.0, 0.0, 1.0);
+    if (uTwCount > 0) tw = marchTornadoes(ro, rd, tStop, toBody, jitter, tTw);
+    vec3 LpAt = vec3(0.0);
+    float TpAt = 1.0;
+    bool twDone = false;
     if (precip) {
         const int NP = 22;
         float seg = p1 - p0;
@@ -230,6 +240,7 @@ void main() {
             float tn = p0 + seg * s1 * s1;
             float dt = tn - tPrev;
             tPrev = tn;
+            if (!twDone && t > tTw) { LpAt = Lp; TpAt = Tp; twDone = true; }
             vec3 p = ro + rd * t;
             float r = length(p);
             vec3 pb = toBody * p;
@@ -253,6 +264,17 @@ void main() {
             Tp *= stepT;
             if (Tp < 0.02) break;
         }
+    }
+    if (tw.a < 0.999) {
+        if (!twDone) { LpAt = Lp; TpAt = Tp; }
+        // Rain in front, the funnel, the rest of the rain behind it.
+        vec3 behind = (Lp - LpAt) / max(TpAt, 1e-4);
+        float Tbehind = Tp / max(TpAt, 1e-4);
+        Lp = LpAt + TpAt * (tw.rgb + tw.a * behind);
+        Tp = TpAt * tw.a * Tbehind;
+        float wt = 1.0 - tw.a;
+        wp += wt;
+        tp += wt * tTw;
     }
     // Combine in viewing order: below the base the shafts are in front of the
     // clouds, from above they are behind them.
@@ -295,6 +317,7 @@ void main() {
                 bool same = !both || abs(hd - expect) < expect * 0.15 + 300.0;
                 float motion = length((puv - vUV) * uViewport.xy);
                 float keep = same ? 0.88 : mix(0.88, 0.4, smoothstep(1.0, 8.0, motion));
+                if (tw.a < 0.98) keep = min(keep, 0.55); // it turns too fast for a long memory
                 outCloud = mix(outCloud, hc, keep);
                 if (both) outDist = mix(outDist, hd, same ? 0.5 : 0.5 * keep);
                 else outDist = min(outDist, hd);

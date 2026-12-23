@@ -27,6 +27,7 @@ uniform float uWallTime;         // seconds, for lightning
 uniform sampler3D uNoise3D;
 // Ring shadow
 uniform int uHasRings;
+uniform int uIceGiant;
 uniform vec2 uRingRadii;     // inner, outer (m)
 
 float tn(vec3 p) { return texture(uNoise3D, p * 0.0625).r * 2.0 - 1.0; }
@@ -84,6 +85,49 @@ vec3 giantAlbedo(vec3 d) {
         vec3 sCol = uBand[3] * vec3(1.05, 0.78, 0.68) * (0.8 + 0.25 * sw);
         col = mix(col, sCol, smoothstep(1.0, 0.55, r) * 0.85);
         col *= 1.0 - 0.15 * smoothstep(1.25, 1.0, r) * smoothstep(0.85, 1.0, r); // dark collar
+        // Air pushed up over the storm freezes into bright companion clouds.
+        if (uIceGiant == 1) {
+            float rim = exp(-pow((r - 1.02) / 0.1, 2.0)) * smoothstep(0.1, 0.9, l.y) * smoothstep(0.35, 0.6, 0.5 + 0.5 * tn(vec3(l * 5.0, uSeed)));
+            col = mix(col, vec3(0.97), rim * 0.8);
+        }
+    }
+    float colat = acos(clamp(abs(d.z), 0.0, 1.0));
+    if (uIceGiant == 1) {
+        // Streaks of methane ice drawn out along the winds.
+        float lat = asin(clamp(d.z, -1.0, 1.0));
+        float belt = smoothstep(0.35, 0.75, sin(lat * 5.0 + uSeed * 2.0) * 0.5 + 0.5);
+        float n = tfbm(vec3(d.xy * 5.0, d.z * 34.0) + uSeed + uEpoch0) * uPhaseW + tfbm(vec3(d.xy * 5.0, d.z * 34.0) + uSeed + uEpoch1) * (1.0 - uPhaseW);
+        col = mix(col, vec3(0.96, 0.98, 1.0), smoothstep(0.22, 0.5, n) * belt * 0.7);
+    } else if (colat < 0.62) {
+        // The poles: no bands, a bluish murk of small swirls, and either a ring of
+        // cyclones round one in the middle, or a six-sided jet.
+        float lon = atan(d.y, d.x), pole = d.z > 0.0 ? 1.0 : -1.0;
+        float k = smoothstep(0.6, 0.38, colat);
+        vec3 murk = mix(uBand[1], uBand[2], 0.5) * vec3(0.72, 0.82, 1.0) * (0.75 + 0.35 * tfbm(d * 22.0 + uSeed));
+        col = mix(col, murk, k * 0.75);
+        bool hexagon = fract(uSeed * 3.77 + 0.25 * pole) > 0.5;
+        float turn = uTime * 1.1e-5 * pole;
+        if (hexagon) {
+            const float S = PI / 3.0;
+            float a = mod(lon + turn * 0.05, S) - 0.5 * S;
+            float edge = 0.3 * cos(0.5 * S) / cos(a) * mix(1.0, 0.98, 0.5);
+            float jet = exp(-pow((colat - edge) / 0.012, 2.0)) + 0.5 * exp(-pow((colat - edge * 0.88) / 0.008, 2.0));
+            col = mix(col, uBand[2] * 1.15, jet * 0.65);
+            float eye = exp(-pow(colat / 0.035, 2.0));
+            col *= 1.0 - 0.5 * eye;
+        } else {
+            int n = 5 + int(fract(uSeed * 7.31) * 4.0);
+            for (int i = 0; i <= n; i++) {
+                float az = 6.28318 * float(i) / float(n) + turn * 0.02, ring = i == n ? 0.0 : 0.155;
+                vec2 c = vec2(cos(az), sin(az)) * ring, p = vec2(cos(lon), sin(lon)) * colat - c;
+                float r = length(p) / (i == n ? 0.07 : 0.062);
+                if (r > 1.25) continue;
+                float a = atan(p.y, p.x) * pole + turn * (1.0 + 0.2 * float(i));
+                float arms = sin(a * 3.0 + log(r + 0.06) * 5.5) * 0.5 + 0.5;
+                vec3 cy = mix(uBand[2] * vec3(1.0, 0.98, 0.95), uBand[0] * vec3(0.55, 0.6, 0.75), arms) * (1.0 - 0.6 * exp(-r * r * 40.0));
+                col = mix(col, cy, smoothstep(1.2, 0.8, r) * 0.85);
+            }
+        }
     }
     return col;
 }

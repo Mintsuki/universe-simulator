@@ -95,6 +95,27 @@ and ice giant worlds. The system is then integrated with a 4th-order symplectic
 (Yoshida) N-body integrator. Every body attracts every other. Collisions merge
 bodies, conserving momentum.
 
+**Black holes and neutron stars.** Some massive stars have left a remnant
+behind, and most galaxies hold a supermassive black hole at the centre. The
+settings window (F2) has buttons that fly to the nearest of each. Close to one,
+every pixel's light ray is integrated through the curved spacetime of a
+spinning (Kerr) black hole, so all of these come out of the geometry rather
+than being painted on:
+
+- the shadow, flattened on one side by the spin, and the photon ring around it
+- the sky behind, bent, magnified, mirrored and repeated in Einstein rings
+- the far side of the accretion disk, lifted into view above and below the hole
+
+The disk follows the relativistic thin-disk model (Page and Thorne): its inner
+edge lies at the last stable orbit, its temperature comes from the mass, spin
+and feeding rate, and its gas orbits at the right speed, shearing hot spots and
+spiral streaks as time runs. Its light is shifted and beamed by its motion and
+by gravity, so the approaching side is brighter and bluer. Many remnants wander
+alone, bare and dark. Others feed on a companion star that fills its Roche
+lobe, and some of those launch jets. Neutron stars bend light too, so that more
+than half of the surface shows at once, and the faster ones are pulsars with
+sweeping beams.
+
 **Planets.** For each rocky body a background job builds a planet-scale cube
 map from tectonic plates (mountain belts at convergent boundaries, rifts at
 divergent ones), continents and craters. The water level is set from the
@@ -153,14 +174,36 @@ covers:
 - sea ice
 - water with Fresnel reflection and sun glint
 - glowing lava
-- cloud shadows
+- shadows of mountains and clouds, with soft edges that widen with distance
 
 **Atmospheres and weather.** Rayleigh, Mie and ozone-like absorption are
 computed per planet from composition, pressure and gravity. A precomputed
-transmittance table drives sunsets and aerial perspective. Clouds come from a
-weather simulation evolving over time: zonal wind bands, mid-latitude cyclones
-and tropical storms. They are rendered as a layer inside the atmosphere pass
-and cast shadows on the ground.
+transmittance table drives sunsets and aerial perspective. Weather evolves over
+time from zonal wind bands, mid-latitude cyclones and tropical storms, and the
+window at the top left names what is overhead.
+
+- *Clouds* are volumes one can fly through: stratus, stratocumulus, fair
+  weather and towering cumulus, nimbostratus, and cumulonimbus with anvils and
+  mammatus. Above them float altostratus and altocumulus, lens-shaped clouds
+  in the lee of mountains, and cirrus, cirrocumulus and cirrostratus, whose ice
+  crystals draw a 22° halo and sundogs around the sun.
+- *Rain, snow and hail* fall on the wind and hang below their clouds as shafts.
+  Drops splash on the ground and throw up crowns, rings and spray on water,
+  snow settles where it is cold enough, and hailstones bounce on land and
+  plunge into water. Thunderstorms flash and throw bolts.
+- *Tornadoes* come from the strongest thunderstorms over warm, fairly flat
+  land, *waterspouts* from towering clouds over warm water, and *dust devils*
+  rise from hot, dry ground in the sun. Each has a likelihood that follows from
+  the weather of the place, which the interface shows as an hourly risk. Most
+  tornadoes are weak, few are violent, and each lasts some 10 to 20 minutes.
+- *Shadows* are cast by mountains, crater walls and clouds, in the air as well
+  as on the ground, so that hazy air shows shafts of light. Moons and planets
+  eclipse each other's sun.
+
+Other worlds have weather of their own: dust storms on deserts, now and then
+around the whole planet; methane rain on hydrocarbon worlds, in fat, slow
+drops; a racing cloud deck with dark markings on greenhouse worlds; and on
+giants, storms, lightning, aurorae, and polar hexagons or rings of cyclones.
 
 **Rendering.** All positions use 64-bit integer cells plus double offsets, so
 precision holds from intergalactic distances to standing on a planet. Rendering
@@ -189,6 +232,20 @@ riverend I KIND RANK ALT PITCH [BACK]
           (KIND: estuary, delta, birdsfoot, cuspate, tidal, lakedelta, saltlake,
            saltpan, inland, dry, sinkhole; largest first, in daylight if any)
 fly X Y Z FRAMES          (hold movement keys: x right, y up, z back)
+advance SECONDS           (jump ahead in time)
+ready I                   (wait until the maps of a nearby planet are made)
+lowsun I ELEV ALT PITCH HEADING                     shadows 0..3
+cloudview I KIND DIST ALT PITCH
+          (KIND: cloud, overcast, rain, snow, storm, shafts, stratus, stratocumulus,
+           towering, anvil, altostratus, altocumulus, cirrus, veil, ripples, dust)
+highclouds 0|1            findsnow I ALT PITCH [TRIES]
+twister tornado|spout|devil|none DIST EF            (one ahead of the camera)
+findtwister I tornado|spout|devil DIST ALT [TRIES]  (one the weather brought)
+compact bh|ns|centre K [disk|jet|bare]              (K-th nearest remnant)
+compactview I DIST ELEV AZIMUTH                     (DIST in units of GM/c²)
+findworld KIND K          (KIND: titan, venus, desert, ice, lava, volcanic, ocean,
+                           gasgiant, icegiant)
+found COMMAND             (every @ becomes the body findworld came upon)
 ```
 
 `shot` writes PNG, or uncompressed PPM when the name ends in `.ppm` (handy for
@@ -197,14 +254,20 @@ and rotation in a body's rotating frame, to reproduce a view.
 
 Body indices are those printed by `info`.
 
+A few environment variables help with testing: `PROFILE=1` logs the GPU time of
+each pass, `FORCE_PRECIP=rain|snow` and `FORCE_HAIL=MM` bring on precipitation
+anywhere, and `NO_HAZE_GRID=1` marches the haze per pixel instead of through the
+grid.
+
 ## Layout
 
 ```
 src/core       math (BigPos), RNG, noise, thread pool
 src/universe   galaxies, universe cells, star sectors, names
-src/system     bodies, system generation, N-body integration
-src/planet     macro (climate/hydrology) generation, shared noise bindings
-src/render     renderer, galaxies, stars, system bodies, planet terrain/atmosphere
+src/system     bodies, system generation, N-body integration, compact remnants
+src/planet     macro (climate/hydrology) generation, weather, shared noise bindings
+src/render     renderer, galaxies, stars, system bodies, black holes, planet
+               terrain/atmosphere
 src/app        window, camera, navigation, UI, scripting
 shaders        GLSL (shaders/common/*.glsl are also compiled as C++)
 ```

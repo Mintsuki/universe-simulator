@@ -25,6 +25,8 @@ bool PlanetRenderer::init(Renderer& r) {
     ok &= probe_.loadCompute("planet/weather_probe.comp");
     ok &= precip_.loadGraphics("planet/precip.vert", "planet/precip.frag");
     ok &= bolt_.loadGraphics("planet/bolt.vert", "planet/bolt.frag");
+    ok &= haze_.loadCompute("planet/haze_grid.comp");
+    ok &= splash_.loadGraphics("planet/splash.vert", "planet/splash.frag");
     ok &= depth_.loadGraphics("planet/terrain_depth.vert", "planet/terrain_depth.frag");
     ok &= cloudShadow_.loadCompute("planet/cloud_shadow.comp");
     shadowTex_.create2DArray(SHADOW_SIZE, SHADOW_SIZE, CASCADES, GL_DEPTH_COMPONENT32F);
@@ -113,6 +115,8 @@ void PlanetRenderer::reload() {
     probe_.reload();
     precip_.reload();
     bolt_.reload();
+    splash_.reload();
+    haze_.reload();
     depth_.reload();
     cloudShadow_.reload();
     for (auto& c : cascades_) c.valid = false;
@@ -434,7 +438,7 @@ void PlanetRenderer::ensureLut(PlanetGpu& pg, const Body& b) {
 void PlanetRenderer::updateClouds(Renderer& r, PlanetGpu& pg, const Body& b, double simTime, bool full) {
     if (!b.atm.clouds) return;
     const int SIZE = 1024;
-    auto renderFace = [&](Texture& tex, int face, double t) {
+    auto renderFace = [&](Texture& tex, Texture& high, int face, double t) {
         cloudGen_.use();
         cloudGen_.set("uSize", SIZE);
         cloudGen_.set("uTime", (float)std::fmod(t, 1.0e7));
@@ -443,6 +447,7 @@ void PlanetRenderer::updateClouds(Renderer& r, PlanetGpu& pg, const Body& b, dou
         cloudGen_.set("uWind", b.atm.windSpeed);
         cloudGen_.set("uSeed", (float)(b.surf.seed % 977) * 0.37f);
         cloudGen_.set("uOpaque", b.atm.opaqueDeck ? 1 : 0);
+        cloudGen_.set("uWorld", b.type == BodyType::Desert ? (b.surf.meanTempC < 40.0f ? 1 : 2) : b.type == BodyType::Titan ? 3 : 0);
         cloudGen_.set("uNoise3D", 5);
         cloudGen_.set("uFace", face);
         // Storms and epoch blend from the shared wind model.
@@ -467,12 +472,16 @@ void PlanetRenderer::updateClouds(Renderer& r, PlanetGpu& pg, const Body& b, dou
         cloudGen_.set("uWa", (float)wa);
         r.noise3D().bind(5);
         glBindImageTexture(0, tex.id, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_RGBA8);
+        glBindImageTexture(1, high.id, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_RGBA8);
         glDispatchCompute(SIZE / 8, SIZE / 8, 1);
     };
     if (!pg.cloudsReady) {
         for (auto& t : pg.clouds) t.createCube(SIZE, GL_RGBA8, 11);
-        for (int f = 0; f < 6; f++) renderFace(pg.clouds[pg.cloudFront], f, simTime);
+        for (auto& t : pg.high) t.createCube(SIZE, GL_RGBA8, 11);
+        for (int f = 0; f < 6; f++) renderFace(pg.clouds[pg.cloudFront], pg.high[pg.cloudFront], f, simTime);
         glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
+        pg.high[pg.cloudFront].bind(6);
+        glGenerateMipmap(GL_TEXTURE_CUBE_MAP);
         pg.clouds[pg.cloudFront].bind(6);
         glGenerateMipmap(GL_TEXTURE_CUBE_MAP);
         pg.cloudTime = simTime;
@@ -492,9 +501,12 @@ void PlanetRenderer::updateClouds(Renderer& r, PlanetGpu& pg, const Body& b, dou
         }
     } else if (pg.cloudFace < 6) {
         // Continue building the back map; all its faces share one time.
-        renderFace(pg.clouds[1 - pg.cloudFront], pg.cloudFace++, pg.cloudBuildTime);
+        renderFace(pg.clouds[1 - pg.cloudFront], pg.high[1 - pg.cloudFront], pg.cloudFace, pg.cloudBuildTime);
+        pg.cloudFace++;
         if (pg.cloudFace == 6) {
             glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
+            pg.high[1 - pg.cloudFront].bind(6);
+            glGenerateMipmap(GL_TEXTURE_CUBE_MAP);
             pg.clouds[1 - pg.cloudFront].bind(6);
             glGenerateMipmap(GL_TEXTURE_CUBE_MAP);
             pg.cloudFront = 1 - pg.cloudFront;
@@ -716,6 +728,8 @@ void PlanetRenderer::updateCloudShadow(PlanetGpu& pg, const Body& b, const dvec3
     setAtmoUniforms(cloudShadow_, b);
     cloudShadow_.set("uWeather", 6);
     pg.cloudTex().bind(6);
+    cloudShadow_.set("uHigh", 13);
+    pg.highTex().bind(13);
     cloudShadow_.set("uCloudNoise", 4);
     cloudNoise_.bind(4);
     cloudShadow_.set("uElevCube", 10);
@@ -972,8 +986,11 @@ void PlanetRenderer::renderBody(Renderer& r, const FrameView& v, const StarSyste
             if (a < best) { best = a; nearest = o.id; }
         }
         if (nearest == b.id) {
+            gpuProfile("terrain gen");
             updateShadows(r, v, pg, b, camBody, cf, sunB);
+            gpuProfile("shadow maps");
             updateCloudShadow(pg, b, camBody, sunB, simTime);
+            gpuProfile("cloud shadow");
             r.bindSceneFbo();
         }
     }
@@ -1039,6 +1056,23 @@ void PlanetRenderer::renderBody(Renderer& r, const FrameView& v, const StarSyste
     terrain_.set("uLavaRadiance", (float)((b.type == BodyType::Lava ? 1.0e5 : 3.0e4) * W_TO_SCENE));
     terrain_.set("uDebug", debugMode);
     terrain_.set("uCloudThick", b.atm.cloudThickness);
+    {
+        bool here = localWx_.body == b.id && localWx_.belowBase && b.type != BodyType::Desert;
+        float rain = here && !localWx_.snow ? std::max(localWx_.w.z, localWx_.hail) : 0.0f;
+        if (getenv("FORCE_PRECIP") && here && !localWx_.snow) rain = 0.8f;
+        if (rain < 0.04f) rain = 0.0f;
+        dvec3 up = glm::normalize(camBody), e1 = glm::normalize(glm::cross(up, dvec3(0.37, 0.61, 0.7)));
+        terrain_.set("uRain", rain);
+        terrain_.set("uRipE1", vec3(e1));
+        terrain_.set("uRipE2", vec3(glm::cross(up, e1)));
+        terrain_.set("uDropScale", b.type == BodyType::Titan ? 2.0f : localWx_.hail > 0.1f ? 1.6f : 1.0f);
+        // Hailstones pile up while it hails and melt within a quarter of an hour.
+        double dt = lastHail_ < 0 ? 0.0 : std::clamp(simTime - lastHail_, 0.0, 600.0);
+        lastHail_ = simTime;
+        hailCover_ = here ? (float)std::clamp(hailCover_ + (localWx_.hail > 0.05f ? localWx_.hail * dt / 60.0 : -dt / 900.0), 0.0, 1.0) : 0.0f;
+        if (getenv("FORCE_HAIL") && here) hailCover_ = std::max(hailCover_, 0.6f);
+        terrain_.set("uHailCover", hailCover_);
+    }
     setShadowUniforms(terrain_, b.id, camBody, sunAngularRadius(sys, b));
     setCloudShadowUniforms(terrain_, b.id);
     setEclipses(terrain_, sys, index, simTime);
@@ -1060,9 +1094,10 @@ void PlanetRenderer::renderBody(Renderer& r, const FrameView& v, const StarSyste
     glBindVertexArray(gridVao_);
     glDrawElementsInstanced(GL_TRIANGLES, gridIndexCount_, GL_UNSIGNED_SHORT, nullptr, (GLsizei)inst.size());
     glBindVertexArray(0);
+    gpuProfile("terrain");
 }
 
-bool PlanetRenderer::probeWeather(const Body& b, const std::vector<vec3>& dirs, std::vector<vec4>& out) {
+bool PlanetRenderer::probeWeather(const Body& b, const std::vector<vec3>& dirs, std::vector<vec4>& out, std::vector<vec4>* high) {
     out.clear();
     auto it = planets_.find(b.id);
     if (it == planets_.end() || !it->second->cloudsReady || dirs.empty()) return false;
@@ -1077,7 +1112,7 @@ bool PlanetRenderer::probeWeather(const Body& b, const std::vector<vec3>& dirs, 
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, probeIn_);
         glBufferData(GL_SHADER_STORAGE_BUFFER, probeCap_ * sizeof(vec4), nullptr, GL_DYNAMIC_DRAW);
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, probeOut_);
-        glBufferData(GL_SHADER_STORAGE_BUFFER, probeCap_ * sizeof(vec4), nullptr, GL_DYNAMIC_READ);
+        glBufferData(GL_SHADER_STORAGE_BUFFER, probeCap_ * 2 * sizeof(vec4), nullptr, GL_DYNAMIC_READ);
     }
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, probeIn_);
     glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, in.size() * sizeof(vec4), in.data());
@@ -1087,11 +1122,19 @@ bool PlanetRenderer::probeWeather(const Body& b, const std::vector<vec3>& dirs, 
     probe_.set("uCount", (int)dirs.size());
     probe_.set("uWeather", 6);
     it->second->cloudTex().bind(6);
+    probe_.set("uHigh", 13);
+    it->second->highTex().bind(13);
     glDispatchCompute((GLuint)((dirs.size() + 63) / 64), 1, 1);
     glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
-    out.resize(dirs.size());
+    std::vector<vec4> both(dirs.size() * 2);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, probeOut_);
-    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, out.size() * sizeof(vec4), out.data());
+    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, both.size() * sizeof(vec4), both.data());
+    out.resize(dirs.size());
+    if (high) high->resize(dirs.size());
+    for (size_t i = 0; i < dirs.size(); i++) {
+        out[i] = both[i * 2];
+        if (high) (*high)[i] = both[i * 2 + 1];
+    }
     return true;
 }
 
@@ -1117,20 +1160,43 @@ void PlanetRenderer::updateLocalWeather(const FrameView& v, const StarSystem& sy
     double camR = glm::length(camB);
     dvec3 dirB = camB / camR;
     if (localWx_.body != b.id || frame_ % 8 == 0) {
-        std::vector<vec4> w;
-        if (probeWeather(b, {vec3(dirB)}, w)) localWx_.w = w[0];
+        std::vector<vec4> w, hi;
+        if (probeWeather(b, {vec3(dirB)}, w, &hi)) localWx_.w = w[0], localWx_.high = hi[0];
         localWx_.body = b.id;
         vec4 m0, m1;
         pg.macro->sample(dirB, m0, m1);
-        double ground = pg.macro->height(dirB);
+        double water, ground = pg.macro->height(dirB, &water);
+        localWx_.ground = (float)ground;
+        localWx_.water = water > ground ? water : -1e9;
+        localWx_.fall = weather::fallScale(b);
         localWx_.groundTempC = (float)(m1.x - 6.5e-3 * (std::max(ground, 0.0) - std::max((double)m0.x, 0.0)));
         localWx_.belowBase = camR < pg.macro->cloudBaseR(dirB, b.radius, b.atm.cloudHeight);
-        localWx_.snow = localWx_.groundTempC < 0.5f;
+        localWx_.snow = localWx_.groundTempC < 0.5f && b.type != BodyType::Titan;
+        {
+            // Hail falls in streaks from the core of a storm, passing in minutes.
+            dvec3 sun;
+            sys.irradiance(b.pos, &sun);
+            double odds = weather::hailOdds(b, siteAt(b, *pg.macro, dirB, localWx_.w, glm::normalize(glm::inverse(q) * sun)));
+            dvec3 m = dirB * b.radius;
+            double a = std::sin(glm::dot(m, dvec3(0.61, 0.33, 0.72)) / 1900.0 + simTime / 260.0) * std::sin(glm::dot(m, dvec3(-0.42, 0.81, 0.4)) / 2700.0 - simTime / 330.0);
+            localWx_.hail = (float)(odds * smoothstepd(0.1, 0.6, a));
+            localWx_.hailMm = (float)(6.0 + 45.0 * odds * std::pow(weather::chance01(b.surf.seed, (int64_t)(m.x / 40000.0), (int64_t)(m.y / 40000.0), (int64_t)(simTime / 3600.0), 5), 2.0));
+            if (const char* f = getenv("FORCE_HAIL")) { // testing: size in mm
+                localWx_.hail = 0.8f;
+                localWx_.hailMm = (float)atof(f);
+            }
+        }
         if (const char* f = getenv("FORCE_PRECIP")) localWx_.snow = std::string(f) == "snow"; // testing
     }
     // The shared wind model near the ground, stronger under storms. Gusts build
     // and veer over tens of seconds, more so in storms.
     dvec3 mean = weather::wind(b, dirB, simTime, 0.2) * (1.0 + 0.8 * localWx_.w.w);
+    if (b.type == BodyType::Desert) {
+        // It takes a gale to raise a dust storm.
+        double gale = 26.0 * smoothstepd(0.15, 0.9, localWx_.w.z), sp = glm::length(mean);
+        dvec3 along = sp > 0.1 ? mean / sp : glm::normalize(glm::cross(dvec3(0, 0, 1), dirB) + dvec3(1e-9));
+        mean = along * std::hypot(sp, gale);
+    }
     double t = v.time, storm = localWx_.w.w;
     double g = 1.0 + (0.18 * std::sin(t * 0.21 + 1.3) + 0.12 * std::sin(t * 0.53 + 0.7)) * (1.0 + storm);
     double veer = (0.15 + 0.2 * storm) * std::sin(t * 0.13 + 2.0);
@@ -1142,6 +1208,273 @@ void PlanetRenderer::updateLocalWeather(const FrameView& v, const StarSystem& sy
     double we = glm::dot(localWx_.windB, east), wn = glm::dot(localWx_.windB, north);
     localWx_.windSpeed = std::sqrt(we * we + wn * wn);
     localWx_.windFromDeg = std::fmod(std::atan2(-we, -wn) * 180.0 / PI + 360.0, 360.0);
+}
+
+std::string PlanetRenderer::cloudNames(const Body& b) const {
+    const LocalWeather& x = localWx_;
+    std::vector<std::string> n;
+    float cov = x.w.x, type = x.w.y;
+    if (b.atm.opaqueDeck) return "Unbroken sulfuric acid deck";
+    if (cov > 0.12f && b.type != BodyType::Desert) {
+        const char* low = x.w.z > 0.25f && cov > 0.75f && type < 0.6f ? "nimbostratus"
+                          : type < 0.1f  ? "stratus"
+                          : type < 0.36f ? "stratocumulus"
+                          : type < 0.62f ? "cumulus"
+                          : type < 0.82f ? "towering cumulus"
+                                         : "cumulonimbus";
+        n.push_back(low);
+    }
+    if (x.ground > 900.0f && x.windSpeed > 6.0) n.push_back("lenticular clouds");
+    if (x.high.z > 0.25f) n.push_back(x.high.w < 0.45f ? "altostratus" : "altocumulus");
+    if (x.high.x > 0.22f) n.push_back(x.high.y < 0.4f ? "cirrus" : x.high.y < 0.72f ? "cirrostratus" : "cirrocumulus");
+    if (n.empty()) return "";
+    std::string s;
+    for (size_t i = 0; i < n.size(); i++) s += (i ? ", " : "") + n[i];
+    if (b.type == BodyType::Titan) s = "methane " + s;
+    if (b.type == BodyType::Desert) s = "ice " + s;
+    s[0] = (char)std::toupper(s[0]);
+    return s;
+}
+
+weather::Site PlanetRenderer::siteAt(const Body& b, const PlanetMacro& m, const dvec3& dir, const vec4& w, const dvec3& sunB) const {
+    weather::Site s;
+    vec4 m0, m1;
+    m.sample(dir, m0, m1);
+    s.cover = w.x;
+    s.type = w.y;
+    s.precip = w.z;
+    s.storm = w.w;
+    s.tempC = m1.x;
+    s.rough = m1.z;
+    s.latitude = std::asin(std::clamp(dir.z, -1.0, 1.0));
+    s.sunUp = glm::dot(dir, sunB);
+    s.water = m.hasSea && m0.x < 0.0f;
+    return s;
+}
+
+// The vortex of one cell, if the dice fall that way. Everything about it follows
+// from the seed, the place and the time.
+bool PlanetRenderer::makeTwister(const Body& b, const PlanetMacro& m, const TwisterCell& c, double simTime, Twister& t) const {
+    uint32_t sd = b.surf.seed;
+    auto h = [&](int k) { return weather::chance01(sd, c.x, c.y, c.slot, k); };
+    if (c.odds.kind == weather::Vortex::None || h(0) >= c.odds.chance) return false;
+    double life = c.odds.kind == weather::Vortex::DustDevil ? 200.0 + 700.0 * h(1) : 500.0 + 900.0 * h(1);
+    double start = c.slot * weather::TORNADO_SLOT + h(2) * std::max(weather::TORNADO_SLOT - life, 0.0);
+    double age = simTime - start;
+    if (age < 0.0 || age > life) return false;
+    t.cell = c;
+    t.kind = c.odds.kind;
+    // Most are weak; only the best storms breed violent ones.
+    double v = std::pow(h(3), 2.2);
+    t.ef = c.odds.kind == weather::Vortex::DustDevil ? 0.0 : std::min(5.4 * v * c.odds.power + 0.4 * h(4), 5.4);
+    t.wind = 32.0 + 13.0 * t.ef;
+    if (t.kind == weather::Vortex::Tornado) t.r0 = 20.0 + 30.0 * h(5) + 62.0 * t.ef * (0.4 + h(5));
+    else if (t.kind == weather::Vortex::Waterspout) t.r0 = 8.0 + 22.0 * h(5);
+    else {
+        // Thin air under weak gravity raises them kilometres high.
+        double big = std::clamp(9.8 / (b.gm() / (b.radius * b.radius)), 0.5, 4.0) * (b.atm.pressure < 0.1 ? 2.5 : 1.0);
+        t.r0 = (4.0 + 14.0 * h(5)) * big;
+        t.height = (150.0 + 900.0 * h(6) * h(6)) * big;
+        t.wind = 14.0 + 14.0 * h(3);
+    }
+    // Travels with its storm.
+    dvec3 e1 = glm::normalize(glm::cross(std::abs(c.dir.z) < 0.9 ? dvec3(0, 0, 1) : dvec3(1, 0, 0), c.dir)), e2 = glm::cross(c.dir, e1);
+    dvec3 jitter = (e1 * (h(7) - 0.5) + e2 * (h(8) - 0.5)) * (weather::TORNADO_CELL * 0.7);
+    double sp = glm::length(c.drift);
+    dvec3 go = sp > 0.5 ? c.drift / sp : e1;
+    double pace = t.kind == weather::Vortex::DustDevil ? 4.0 : 9.0 + 8.0 * h(9);
+    dvec3 side = glm::cross(c.dir, go);
+    t.dirB = glm::normalize(c.dir * b.radius + jitter + go * (pace * (age - life * 0.5)) + side * (std::sin(age / 90.0) * 120.0));
+    double water;
+    double ground = m.height(t.dirB, &water);
+    t.foot = b.radius + std::max(ground, water);
+    if (t.kind == weather::Vortex::Waterspout && water < ground) return false; // ran ashore
+    if (t.kind != weather::Vortex::DustDevil) {
+        t.height = std::max(m.cloudBaseR(t.dirB, b.radius, b.atm.cloudHeight) - t.foot + 80.0, 300.0);
+        t.rTop = t.r0 * 2.0 + t.height * (t.kind == weather::Vortex::Waterspout ? 0.05 : 0.11 + 0.05 * t.ef);
+        t.lean = (go * (0.10 + 0.25 * h(10)) + side * (0.2 * (h(11) - 0.5))) * t.height * -1.0;
+    } else {
+        t.rTop = t.r0 * 2.6;
+        t.lean = go * (0.12 * t.height);
+    }
+    double fade = std::min(life * 0.2, 110.0);
+    t.grow = std::min(smoothstepd(0.0, fade, age), smoothstepd(0.0, fade * 0.8, life - age));
+    // The wind at the edge of the core sets how fast it seems to turn (cyclonic).
+    t.turns = std::fmod(simTime * t.wind / std::max(t.r0 * 1.6, 20.0), 2.0 * PI * 1000.0) * (t.dirB.z >= 0 ? 1.0 : -1.0);
+    return true;
+}
+
+void PlanetRenderer::updateTwisters(const FrameView& v, const StarSystem& sys, double simTime) {
+    twisters_.clear();
+    localWx_.tornadoPerHour = localWx_.spoutPerHour = 0;
+    int bi = -1;
+    for (size_t i = 0; i < sys.bodies.size(); i++)
+        if (localWx_.body && sys.bodies[i].id == localWx_.body) bi = (int)i;
+    if (bi < 0) { twisterCells_.clear(); return; }
+    const Body& b = sys.bodies[bi];
+    PlanetGpu& pg = get(b);
+    if (!pg.macro || !pg.cloudsReady) return;
+    dquat q = b.orientation(simTime);
+    dvec3 camB = glm::inverse(q) * (v.camPos - sys.bodyPos(bi));
+    dvec3 dirB = glm::normalize(camB), sun;
+    sys.irradiance(b.pos, &sun);
+    dvec3 sunB = glm::normalize(glm::inverse(q) * sun);
+    const double R = b.radius, cellA = weather::TORNADO_CELL / R;
+    int64_t slot = (int64_t)std::floor(simTime / weather::TORNADO_SLOT);
+    // The weather of the cells around, every second or so (or when time leaps).
+    bool leap = std::abs(simTime - twisterSim_) > 120.0;
+    if (v.time - twisterScan_ > 1.0 || leap) {
+        twisterScan_ = v.time;
+        twisterSim_ = simTime;
+        twisterCells_.clear();
+        double lat = std::asin(std::clamp(dirB.z, -1.0, 1.0)), lon = std::atan2(dirB.y, dirB.x);
+        int64_t row0 = (int64_t)std::floor(lat / cellA);
+        std::vector<vec3> dirs;
+        for (int64_t y = row0 - 3; y <= row0 + 3; y++) {
+            double la = (y + 0.5) * cellA;
+            if (std::abs(la) > 1.5) continue;
+            double w = cellA / std::cos(la);
+            int64_t col0 = (int64_t)std::floor(lon / w);
+            for (int64_t x = col0 - 3; x <= col0 + 3; x++) {
+                double lo = (x + 0.5) * w;
+                TwisterCell c;
+                c.x = x;
+                c.y = y;
+                c.slot = slot;
+                c.dir = dvec3(std::cos(la) * std::cos(lo), std::cos(la) * std::sin(lo), std::sin(la));
+                twisterCells_.push_back(c);
+                dirs.push_back(vec3(c.dir));
+            }
+        }
+        std::vector<vec4> w;
+        if (!probeWeather(b, dirs, w)) { twisterCells_.clear(); return; }
+        for (size_t k = 0; k < twisterCells_.size(); k++) {
+            TwisterCell& c = twisterCells_[k];
+            c.odds = weather::vortexOdds(b, siteAt(b, *pg.macro, c.dir, w[k], sunB));
+            c.drift = weather::wind(b, c.dir, simTime, 0.8);
+        }
+    }
+    if (twisterBody_ != b.id) twisterStanding_.clear();
+    twisterBody_ = b.id;
+    std::erase_if(twisterStanding_, [&](const TwisterCell& c) { return c.slot != slot; });
+    for (TwisterCell& c : twisterCells_) {
+        c.slot = slot;
+        // Chance within ~30 km in an hour, dust devils aside.
+        if (c.odds.kind != weather::Vortex::DustDevil && glm::length(c.dir * R - dirB * R) < 45000.0) {
+            double& p = c.odds.kind == weather::Vortex::Tornado ? localWx_.tornadoPerHour : localWx_.spoutPerHour;
+            p = 1.0 - (1.0 - p) * std::pow(1.0 - c.odds.chance, 3600.0 / weather::TORNADO_SLOT);
+        }
+        TwisterCell* held = nullptr;
+        for (TwisterCell& s : twisterStanding_)
+            if (s.x == c.x && s.y == c.y) held = &s;
+        Twister t;
+        if (!makeTwister(b, *pg.macro, held ? *held : c, simTime, t)) continue;
+        if (!held) {
+            // (One already under way when first seen fades in, rather than popping up.)
+            c.seen = leap ? -1e9 : v.time;
+            twisterStanding_.push_back(c);
+            held = &twisterStanding_.back();
+        }
+        t.grow *= smoothstepd(0.0, 12.0, v.time - held->seen);
+        twisters_.push_back(t);
+    }
+    if (forced_.kind != weather::Vortex::None && forced_.ef >= 0) {
+        if (forced_.fresh) {
+            forced_.fresh = false;
+            dvec3 f = glm::inverse(q) * (-v.camRot[2]);
+            f = glm::normalize(f - dirB * glm::dot(f, dirB) + dvec3(1e-9));
+            TwisterCell c{};
+            c.dir = glm::normalize(dirB + f * (forced_.distance / R));
+            c.odds = {forced_.kind, 2.0, 1.0};
+            c.slot = slot;
+            Twister t;
+            for (int k = 0; k < 4000; k++) { // any dice that make one now
+                c.x = k;
+                if (makeTwister(b, *pg.macro, c, simTime, t) && t.grow > 0.95) break;
+            }
+            // ... then set down where asked.
+            t.dirB = c.dir;
+            double water, ground = pg.macro->height(t.dirB, &water);
+            t.foot = R + std::max(ground, water);
+            if (forced_.kind != weather::Vortex::DustDevil) {
+                t.height = std::max(pg.macro->cloudBaseR(t.dirB, R, b.atm.cloudHeight) - t.foot + 80.0, 300.0);
+                t.ef = forced_.ef;
+                t.wind = 32.0 + 13.0 * t.ef;
+                t.r0 = forced_.kind == weather::Vortex::Waterspout ? 16.0 : 35.0 + 62.0 * t.ef * 0.7;
+                t.rTop = t.r0 * 2.0 + t.height * (forced_.kind == weather::Vortex::Waterspout ? 0.05 : 0.11 + 0.05 * t.ef);
+            }
+            t.grow = 1.0;
+            forcedAt_ = t;
+        }
+        forcedAt_.turns = std::fmod(simTime * forcedAt_.wind / std::max(forcedAt_.r0 * 1.6, 20.0), 2.0 * PI * 1000.0) * (dirB.z >= 0 ? 1.0 : -1.0);
+        twisters_.push_back(forcedAt_);
+    }
+    for (Twister& t : twisters_) t.distance = glm::length(t.dirB * t.foot - camB);
+    std::sort(twisters_.begin(), twisters_.end(), [](const Twister& a, const Twister& c) { return a.distance < c.distance; });
+    // The wind around the nearest: rising towards the core, falling off outside it.
+    if (!twisters_.empty()) {
+        const Twister& t = twisters_[0];
+        dvec3 d = dirB - t.dirB * glm::dot(dirB, t.dirB);
+        double rho = std::max(glm::length(d) * R, 1.0), rc = t.r0 * 1.4;
+        double w = t.wind * (rho < rc ? rho / rc : rc / rho) * t.grow;
+        if (w > 1.0) {
+            dvec3 out = glm::normalize(d);
+            dvec3 round = glm::cross(t.dirB, out) * (dirB.z >= 0 ? 1.0 : -1.0);
+            localWx_.windB += round * w - out * (w * 0.35);
+            localWx_.windSpeed = glm::length(localWx_.windB);
+            dvec3 north = glm::normalize(dvec3(0, 0, 1) - dirB * dirB.z), east = glm::cross(north, dirB);
+            localWx_.windFromDeg = std::fmod(std::atan2(-glm::dot(localWx_.windB, east), -glm::dot(localWx_.windB, north)) * 180.0 / PI + 360.0, 360.0);
+        }
+    }
+}
+
+void PlanetRenderer::holdTwister(const Body& b, const Twister& t) {
+    if (twisterBody_ != b.id) twisterStanding_.clear();
+    twisterBody_ = b.id;
+    twisterStanding_.push_back(t.cell);
+}
+
+std::vector<PlanetRenderer::Twister> PlanetRenderer::findTwisters(const Body& b, const dvec3& sunB, double simTime, weather::Vortex kind, int* cells) {
+    std::vector<Twister> out;
+    if (cells) *cells = 0;
+    PlanetGpu& pg = get(b);
+    if (!pg.macro || !pg.cloudsReady) return out;
+    const double cellA = weather::TORNADO_CELL / b.radius;
+    int64_t slot = (int64_t)std::floor(simTime / weather::TORNADO_SLOT);
+    std::vector<TwisterCell> cs;
+    std::vector<vec3> dirs;
+    int rows = (int)(1.3 / cellA);
+    for (int64_t y = -rows; y <= rows; y++) {
+        double la = (y + 0.5) * cellA, w = cellA / std::cos(la);
+        for (int64_t x = (int64_t)(-PI / w); x <= (int64_t)(PI / w); x++) {
+            double lo = (x + 0.5) * w;
+            TwisterCell c;
+            c.x = x;
+            c.y = y;
+            c.slot = slot;
+            c.dir = dvec3(std::cos(la) * std::cos(lo), std::cos(la) * std::sin(lo), std::sin(la));
+            if (glm::dot(c.dir, sunB) < 0.15) continue;
+            cs.push_back(c);
+            dirs.push_back(vec3(c.dir));
+        }
+    }
+    std::vector<vec4> w;
+    if (!probeWeather(b, dirs, w)) return out;
+    double expected = 0;
+    for (size_t k = 0; k < cs.size(); k++) {
+        TwisterCell& c = cs[k];
+        c.odds = weather::vortexOdds(b, siteAt(b, *pg.macro, c.dir, w[k], sunB));
+        if (c.odds.kind != kind || c.odds.chance < 1e-3) continue;
+        if (cells) (*cells)++;
+        expected += c.odds.chance;
+        c.drift = weather::wind(b, c.dir, simTime, 0.8);
+        Twister t;
+        if (makeTwister(b, *pg.macro, c, simTime, t)) out.push_back(t);
+    }
+    LOGI("vortices of kind %d on %s: %zu cells looked at, %d with a chance, %.2f expected per %.0f min, %zu standing now", (int)kind, b.name.c_str(), cs.size(),
+         cells ? *cells : -1, expected, weather::TORNADO_SLOT / 60.0, out.size());
+    std::sort(out.begin(), out.end(), [](const Twister& a, const Twister& c) { return a.ef * 10 + a.grow > c.ef * 10 + c.grow; });
+    return out;
 }
 
 double PlanetRenderer::rnd() {
@@ -1376,6 +1709,8 @@ void PlanetRenderer::renderPrecipitation(Renderer& r, const FrameView& v, const 
     dvec3 dirB = glm::normalize(camB);
     float precip = localWx_.w.z;
     bool snow = localWx_.snow;
+    bool sand = b.type == BodyType::Desert; // blowing sand, in the thick of a dust storm
+    if (sand) precip = (float)smoothstepd(0.45, 0.95, precip);
     if (getenv("FORCE_PRECIP")) precip = 0.8f; // testing
     if (precip < 0.04f || !localWx_.belowBase || getenv("NO_PRECIP")) return;
 
@@ -1387,7 +1722,7 @@ void PlanetRenderer::renderPrecipitation(Renderer& r, const FrameView& v, const 
     double direct = E * std::max(mu, 0.0) * (1.0 - 0.9 * cover);
     double amb = E * 0.12 * (1.0 - 0.5 * cover) * std::clamp(mu * 4.0 + 0.5, 0.0, 1.0);
     // Drops refract the bright sky above, so they show brighter than the background.
-    vec3 light = snow ? vec3((float)(0.8 * (direct / PI + amb))) : vec3((float)(1.6 * amb + 0.08 * direct / PI));
+    vec3 light = sand ? b.surf.sandColor * (float)(direct / PI + amb) : snow ? vec3((float)(0.8 * (direct / PI + amb))) : vec3((float)(1.6 * amb + 0.08 * direct / PI));
 
     if (!emptyVao_) glGenVertexArrays(1, &emptyVao_);
     r.bindSceneFbo();
@@ -1396,7 +1731,6 @@ void PlanetRenderer::renderPrecipitation(Renderer& r, const FrameView& v, const 
     glDepthMask(GL_FALSE);
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    precip_.use();
     const float box = 40.0f;
     // Integrate the common drift with a smoothed wind, so changes of wind change
     // the particles' speed and slant, never their positions.
@@ -1404,23 +1738,61 @@ void PlanetRenderer::renderPrecipitation(Renderer& r, const FrameView& v, const 
     if (lastPrecipTime_ < 0.0) windSmooth_ = localWx_.windB;
     lastPrecipTime_ = v.time;
     windSmooth_ += (localWx_.windB - windSmooth_) * (1.0 - std::exp(-dtw / 1.5));
-    double fall = snow ? 1.2 : 9.0;
-    precipDrift_ = glm::mod(precipDrift_ + (-dirB * fall + windSmooth_) * dtw, dvec3(box));
-    precip_.set("uBodyRot", mat3(glm::mat3_cast(q)));
-    precip_.set("uCamMod", vec3(glm::mod(camB, dvec3(box))));
-    precip_.set("uDrift", vec3(precipDrift_));
-    precip_.set("uUpB", vec3(dirB));
-    precip_.set("uWindB", vec3(windSmooth_));
-    precip_.set("uFall", (float)fall);
-    precip_.set("uBox", box);
-    precip_.set("uTime", (float)std::fmod(v.time, 1000.0));
-    precip_.set("uStreak", 0.05f);
-    precip_.set("uSnow", snow ? 1 : 0);
-    precip_.set("uLight", light);
-    precip_.set("uAlpha", snow ? 0.9f : 0.6f);
-    int count = (int)(std::min(precip, 1.0f) * (snow ? 9000.0f : 14000.0f));
     glBindVertexArray(emptyVao_);
-    glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, count);
+    float hail = localWx_.hail > 0.05f ? localWx_.hail : 0.0f, stone = localWx_.hailMm * 0.001f;
+    auto draw = [&](int kind, double fall, float streak, float alpha, const vec3& col, int count, dvec3& drift) {
+        drift = glm::mod(drift + (-dirB * fall + windSmooth_ * (kind == 2 ? 0.6 : 1.0)) * dtw, dvec3(box));
+        precip_.use();
+        precip_.set("uBodyRot", mat3(glm::mat3_cast(q)));
+        precip_.set("uCamMod", vec3(glm::mod(camB, dvec3(box))));
+        precip_.set("uDrift", vec3(drift));
+        precip_.set("uUpB", vec3(dirB));
+        precip_.set("uWindB", vec3(windSmooth_));
+        precip_.set("uFall", (float)fall);
+        precip_.set("uBox", box);
+        precip_.set("uTime", (float)std::fmod(v.time, 1000.0));
+        precip_.set("uStreak", streak);
+        precip_.set("uSnow", kind);
+        precip_.set("uSize", stone);
+        precip_.set("uLight", col);
+        precip_.set("uAlpha", alpha);
+        glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, count);
+    };
+    if (sand) draw(3, 0.4, 0.03f, 0.35f, light, (int)(std::min(precip, 1.0f) * 9000.0f), precipDrift_);
+    else {
+        double fall = (snow ? 1.2 : 9.0) * localWx_.fall;
+        // (Slow, fat drops of methane leave short streaks.)
+        draw(snow ? 1 : 0, fall, b.type == BodyType::Titan ? 0.06f : 0.05f, snow ? 0.9f : 0.6f, light, (int)(std::min(precip, 1.0f) * (snow ? 26000.0f : 14000.0f)), precipDrift_);
+        if (hail > 0) {
+            // Terminal speed of a stone, about 14 m/s for a centimetre.
+            double vt = 14.0 * std::sqrt(stone / 0.01) * localWx_.fall;
+            vec3 ice = vec3((float)(0.85 * (direct / PI + amb)) * 1.2f);
+            draw(2, vt, std::max(stone / (float)vt * 2.5f, 0.006f), 1.0f, ice, (int)(hail * 2600.0f), hailDrift_);
+        }
+    }
+    // Where they land.
+    double surf = std::max((double)localWx_.ground, localWx_.water), camAlt = glm::length(camB) - b.radius - surf;
+    if (!snow && !sand && camAlt < 60.0) {
+        splash_.use();
+        splash_.set("uDepth", 0);
+        r.depthCopy().bind(0);
+        splash_.set("uBodyRot", mat3(glm::mat3_cast(q)));
+        splash_.set("uUpB", vec3(dirB));
+        splash_.set("uGround", (float)-camAlt);
+        splash_.set("uWaterRel", localWx_.water > -1e8 ? (float)-camAlt : -1e9f);
+        splash_.set("uTime", (float)std::fmod(v.time, 500.0));
+        splash_.set("uGravity", (float)(b.gm() / (b.radius * b.radius)));
+        auto hits = [&](bool ice, float side, float size, int count, const vec3& col) {
+            splash_.set("uBox", side);
+            splash_.set("uCamMod", vec3(glm::mod(camB, dvec3((double)side))));
+            splash_.set("uHail", ice ? 1 : 0);
+            splash_.set("uSize", size);
+            splash_.set("uLight", col);
+            glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, count);
+        };
+        hits(false, 36.0f, b.type == BodyType::Titan ? 0.009f : 0.003f, (int)(std::min(precip, 1.0f) * 5000.0f), light * (0.9f * std::min(0.3f + 0.7f * (float)localWx_.fall, 1.0f)));
+        if (hail > 0) hits(true, 44.0f, stone, (int)(hail * 2600.0f), vec3((float)(0.85 * (direct / PI + amb))));
+    }
     glBindVertexArray(0);
     glDisable(GL_BLEND);
     glDepthMask(GL_TRUE);
@@ -1451,7 +1823,9 @@ void PlanetRenderer::ensureCloudTargets(int w, int h) {
 void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const StarSystem& sys, double simTime) {
     scheduleMacros();
     updateLocalWeather(v, sys, simTime);
+    updateTwisters(v, sys, simTime);
     updateLightning(v, sys, simTime);
+    gpuProfile("weather");
     struct Item {
         int idx;
         double dist;
@@ -1494,17 +1868,6 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
                     lightColor = blackbodyColor(s.temperature);
                 }
             }
-        atmo_.use();
-        setAtmoUniforms(atmo_, b);
-        atmo_.set("uTransLUT", 7);
-        pg.lut.bind(7);
-        atmo_.set("uDepth", 0);
-        r.depthCopy().bind(0);
-        atmo_.set("uCenterRel", vec3(sys.bodyPos(it.idx) - v.camPos));
-        atmo_.set("uSunDir", vec3(lightDir));
-        atmo_.set("uSunColor", lightColor);
-        atmo_.set("uSunIrr", (float)(E * W_TO_SCENE));
-        atmo_.set("uBodyRot", mat3(glm::mat3_cast(b.orientation(simTime))));
         bool clouds = b.atm.clouds && pg.cloudsReady && !getenv("NO_CLOUDS");
         // Volumetric clouds when near enough for them to matter; far away (and for
         // opaque decks) the cover map is drawn as a layer.
@@ -1587,12 +1950,32 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
                 cloudVol_.set("uCloudOffset", vec3(pg.cloudOffset));
                 cloudVol_.set("uOffsetDelta", vec3(delta));
             }
-            bool shafts = localWx_.body == b.id && !getenv("NO_PRECIP");
+            bool shafts = localWx_.body == b.id && b.type != BodyType::Desert && !getenv("NO_PRECIP");
+            {
+                int nt = 0;
+                vec4 A[4], B[4], C[4];
+                if (localWx_.body == b.id)
+                    for (const Twister& t : twisters_) {
+                        if (nt == 4 || t.distance > 70000.0) break;
+                        A[nt] = vec4(vec3(t.dirB * t.foot), (float)t.r0);
+                        B[nt] = vec4((float)t.rTop, (float)t.height, (float)t.turns, (float)t.grow);
+                        C[nt++] = vec4(vec3(t.lean), t.kind == weather::Vortex::DustDevil ? 2.0f
+                                                    : t.kind == weather::Vortex::Waterspout || pg.macro->overSea(t.dirB) ? 1.0f : 0.0f);
+                    }
+                cloudVol_.set("uTwCount", nt);
+                if (nt) {
+                    cloudVol_.setArr("uTwA", A, nt);
+                    cloudVol_.setArr("uTwB", B, nt);
+                    cloudVol_.setArr("uTwC", C, nt);
+                    cloudVol_.set("uTwDust", b.type == BodyType::Desert ? b.surf.sandColor : b.surf.rockColor * 0.7f);
+                }
+            }
             cloudVol_.set("uPrecip", shafts ? 1 : 0);
             cloudVol_.set("uSnowShafts", localWx_.snow ? 1 : 0);
             cloudVol_.set("uRainWindB", vec3(localWx_.windMeanB)); // gusts would make whole shafts sway
-            cloudVol_.set("uRainFall", localWx_.snow ? 1.5f : 8.0f);
+            cloudVol_.set("uRainFall", (float)((localWx_.snow ? 1.5 : 8.0) * localWx_.fall));
             r.drawFullscreen();
+            gpuProfile("clouds");
             cloudPrev_.body = b.id;
             cloudPrev_.frame = frame_;
             cloudPrev_.viewProj = v.viewProj;
@@ -1601,48 +1984,114 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
             r.bindColorOnlyFbo();
             glEnable(GL_BLEND);
             glBlendFunc(GL_ONE, GL_SRC1_COLOR);
-            atmo_.use();
         }
-        atmo_.set("uVolClouds", vol ? 1 : 0);
-        {
-            dvec3 camBody = glm::inverse(b.orientation(simTime)) * (v.camPos - sys.bodyPos(it.idx));
-            setShadowUniforms(atmo_, b.id, camBody, sunAngularRadius(sys, b));
-            setCloudShadowUniforms(atmo_, b.id);
-            setEclipses(atmo_, sys, it.idx, simTime);
-        }
-        {
-            vec4 fl[8];
-            int nf = 0;
-            for (const Flash& f : flashes_) {
-                float I = flashIntensity(f, v.time);
-                if (f.body != b.id || I < 0.01f || nf == 8) continue;
-                fl[nf++] = vec4(vec3(f.posB), I * 0.03f); // ~3% of a sunlit cloud
+        // The haze grid takes the same uniforms as the pass itself.
+        auto setAll = [&](Shader& atmo_) {
+            setAtmoUniforms(atmo_, b);
+            atmo_.set("uTransLUT", 7);
+            pg.lut.bind(7);
+            atmo_.set("uDepth", 0);
+            r.depthCopy().bind(0);
+            atmo_.set("uCenterRel", vec3(sys.bodyPos(it.idx) - v.camPos));
+            atmo_.set("uSunDir", vec3(lightDir));
+            atmo_.set("uSunColor", lightColor);
+            atmo_.set("uSunIrr", (float)(E * W_TO_SCENE));
+            atmo_.set("uBodyRot", mat3(glm::mat3_cast(b.orientation(simTime))));
+            atmo_.set("uVolClouds", vol ? 1 : 0);
+            {
+                // The clouds above the main layer, and dust.
+                bool high = highClouds && clouds && !b.atm.opaqueDeck && isRocky(b.type) && pg.high[pg.cloudFront].id;
+                atmo_.set("uHasHigh", high ? 1 : 0);
+                atmo_.set("uHigh", 13);
+                pg.high[pg.cloudFront].bind(13);
+                double base = b.radius + b.atm.cloudHeight, thick = b.atm.cloudThickness;
+                atmo_.set("uHighR", vec2((float)(base + std::min(thick * 0.42, 6000.0)), (float)(base + thick * 1.04)));
+                dvec3 dirB = glm::normalize(glm::inverse(b.orientation(simTime)) * (v.camPos - sys.bodyPos(it.idx)));
+                dvec3 w = weather::wind(b, dirB, simTime, 1.0);
+                double ws = glm::length(w);
+                atmo_.set("uHighDrift", vec3(pg.cloudOffset));
+                atmo_.set("uWindStrong", (float)smoothstepd(5.0, 13.0, ws));
+                bool dusty = b.type == BodyType::Desert && clouds;
+                atmo_.set("uDusty", dusty ? 1.1e-3f : 0.0f);
+                atmo_.set("uDustCol", glm::min(b.surf.sandColor * 1.25f, vec3(0.95f)));
+                atmo_.set("uDustH", (float)std::clamp(b.atm.scaleHeightR * 0.35, 1500.0, 9000.0));
             }
-            atmo_.set("uFlashCount", nf);
-            if (nf) glUniform4fv(atmo_.loc("uFlashes"), nf, &fl[0].x);
+            {
+                dvec3 camBody = glm::inverse(b.orientation(simTime)) * (v.camPos - sys.bodyPos(it.idx));
+                setShadowUniforms(atmo_, b.id, camBody, sunAngularRadius(sys, b));
+                setCloudShadowUniforms(atmo_, b.id);
+                setEclipses(atmo_, sys, it.idx, simTime);
+            }
+            {
+                vec4 fl[8];
+                int nf = 0;
+                for (const Flash& f : flashes_) {
+                    float I = flashIntensity(f, v.time);
+                    if (f.body != b.id || I < 0.01f || nf == 8) continue;
+                    fl[nf++] = vec4(vec3(f.posB), I * 0.03f); // ~3% of a sunlit cloud
+                }
+                atmo_.set("uFlashCount", nf);
+                if (nf) glUniform4fv(atmo_.loc("uFlashes"), nf, &fl[0].x);
+            }
+            atmo_.set("uCloudVol", 8);
+            atmo_.set("uCloudDist", 9);
+            if (vol) {
+                cloudCol_[cloudCur_].bind(8);
+                cloudDist_[cloudCur_].bind(9);
+            }
+            atmo_.set("uHasClouds", clouds ? 1 : 0);
+            atmo_.set("uCloudR", (float)(b.radius + b.atm.cloudHeight));
+            atmo_.set("uElevCube", 10);
+            atmo_.set("uHasElev", pg.macro && pg.uploaded ? 1 : 0);
+            if (pg.macro && pg.uploaded) pg.elevCube.bind(10);
+            atmo_.set("uCloudThick", b.atm.cloudThickness);
+            atmo_.set("uCloudColor", b.atm.cloudColor);
+            atmo_.set("uOpaqueDeck", b.atm.opaqueDeck ? 1 : 0);
+            atmo_.set("uClouds", 6);
+            if (clouds) pg.cloudTex().bind(6);
+            atmo_.set("uNoise3D", 5);
+            r.noise3DMip().bind(5);
+            atmo_.set("uTime", (float)std::fmod(simTime, 10000.0));
+            atmo_.set("uSteps", getenv("ATMO_STEPS") ? atoi(getenv("ATMO_STEPS")) : 32);
+            atmo_.set("uAtmoDebug", getenv("ATMO_ONLY") ? 1 : 0);
+        };
+        // Inside the air: haze once on a coarse grid instead of for every pixel.
+        const ivec3 G(200, 112, 40);
+        bool grid = camR < b.radius + b.atm.height && !getenv("NO_HAZE_GRID");
+        float hazeFar = (float)(std::sqrt(2.0 * b.radius * b.atm.height + b.atm.height * b.atm.height) * 2.0);
+        if (grid) {
+            if (!hazeL_.id) {
+                hazeL_.create3D(G.x, G.y, G.z, GL_RGBA16F);
+                hazeT_.create3D(G.x, G.y, G.z, GL_RGBA16F);
+                for (Texture* t : {&hazeL_, &hazeT_}) {
+                    t->filter(GL_LINEAR, GL_LINEAR);
+                    t->wrap(GL_CLAMP_TO_EDGE);
+                }
+            }
+            haze_.use();
+            setAll(haze_);
+            haze_.set("uHazeFar", hazeFar);
+            haze_.set("uHazeSoft", (float)(2.0 * std::tan(v.fovY * 0.5) / G.y * 1.6));
+            haze_.set("uGrid", G);
+            glBindImageTexture(0, hazeL_.id, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_RGBA16F);
+            glBindImageTexture(1, hazeT_.id, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_RGBA16F);
+            glDispatchCompute((G.x + 7) / 8, (G.y + 7) / 8, 1);
+            glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
+            gpuProfile("haze grid");
         }
-        atmo_.set("uCloudVol", 8);
-        atmo_.set("uCloudDist", 9);
-        if (vol) {
-            cloudCol_[cloudCur_].bind(8);
-            cloudDist_[cloudCur_].bind(9);
+        atmo_.use();
+        setAll(atmo_);
+        atmo_.set("uHazeSoft", 0.004f);
+        atmo_.set("uHazeOn", grid ? 1 : 0);
+        atmo_.set("uHazeL", 14);
+        atmo_.set("uHazeT", 15);
+        if (grid) {
+            hazeL_.bind(14);
+            hazeT_.bind(15);
         }
-        atmo_.set("uHasClouds", clouds ? 1 : 0);
-        atmo_.set("uCloudR", (float)(b.radius + b.atm.cloudHeight));
-        atmo_.set("uElevCube", 10);
-        atmo_.set("uHasElev", pg.macro && pg.uploaded ? 1 : 0);
-        if (pg.macro && pg.uploaded) pg.elevCube.bind(10);
-        atmo_.set("uCloudThick", b.atm.cloudThickness);
-        atmo_.set("uCloudColor", b.atm.cloudColor);
-        atmo_.set("uOpaqueDeck", b.atm.opaqueDeck ? 1 : 0);
-        atmo_.set("uClouds", 6);
-        if (clouds) pg.cloudTex().bind(6);
-        atmo_.set("uNoise3D", 5);
-        r.noise3DMip().bind(5);
-        atmo_.set("uTime", (float)std::fmod(simTime, 10000.0));
-        atmo_.set("uSteps", 32);
-        atmo_.set("uAtmoDebug", getenv("ATMO_ONLY") ? 1 : 0);
+        atmo_.set("uHazeFar", hazeFar);
         r.drawFullscreen();
+        gpuProfile("atmosphere");
     }
     glDisable(GL_BLEND);
     r.bindSceneFbo();

@@ -66,7 +66,7 @@ uniform int uAirShadow; // low sun: long shadows show in the haze
 
 // One lookup in a wide cascade, for haze: is this point of the air in the
 // shadow of the mountains?
-float terrainShadowAir(vec3 p) {
+float terrainShadowAir(vec3 p, float soft) {
     if (uShadowCount == 0 || uAirShadow == 0) return 1.0;
     int c = uShadowCount - 1;
     if (c > 0) {
@@ -77,8 +77,12 @@ float terrainShadowAir(vec3 p) {
     float R = uShadowScale[c].x, Z = uShadowScale[c].y;
     float m = max(abs(q.x), abs(q.y)) / R;
     if (m > 0.98) return 1.0;
-    float z = textureLod(uShadowMap, vec3(q.xy / R * 0.5 + 0.5, float(c)), 0.0).r;
-    float lit = step(0.5 - 0.5 * q.z / Z - 4.0 * R / SHADOW_SIZE / Z, z);
+    // Averaged over a patch about soft metres across.
+    float zr = 0.5 - 0.5 * q.z / Z - 4.0 * R / SHADOW_SIZE / Z, lit = 0.0;
+    for (int i = 0; i < 5; i++) {
+        vec2 o = i == 4 ? vec2(0.0) : vec2(i < 2 ? 0.5 : -0.5, (i & 1) == 0 ? 0.35 : -0.65) * (i < 2 ? 1.0 : -1.0);
+        lit += step(zr, textureLod(uShadowMap, vec3((q.xy + o * soft) / R * 0.5 + 0.5, float(c)), 0.0).r) * 0.2;
+    }
     return mix(lit, 1.0, smoothstep(0.85, 0.98, m));
 }
 

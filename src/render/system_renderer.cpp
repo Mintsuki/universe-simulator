@@ -262,6 +262,7 @@ void SystemRenderer::render(Renderer& r, const FrameView& v, World& w, int selec
             planets_->setEclipses(giant_, sys, (int)i, simT);
             giant_.set("uNoise3D", 5);
             giant_.set("uHasRings", b.rings ? 1 : 0);
+            giant_.set("uIceGiant", b.type == BodyType::IceGiant ? 1 : 0);
             giant_.set("uRingRadii", vec2((float)b.ringInner, (float)b.ringOuter));
             r.noise3D().bind(5);
         } else {

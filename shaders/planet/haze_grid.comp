@@ -1,0 +1,39 @@
+// Haze for a camera inside the air: in-scattered light and transmittance from the
+// camera out to each distance, on a coarse grid over the screen that every pixel
+// then looks up (haze is smooth, clouds and ground are not).
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(rgba16f, binding = 0) uniform writeonly image3D oL;
+layout(rgba16f, binding = 1) uniform writeonly image3D oT;
+
+#include "common/common.glsl"
+#include "planet/atmo_common.glsl"
+#include "planet/shadows.glsl"
+#include "planet/haze.glsl"
+
+uniform vec3 uCenterRel;
+uniform float uHazeFar;   // distance of the last slice (m); slices go with its cube root
+uniform ivec3 uGrid;
+
+void main() {
+    ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+    if (id.x >= uGrid.x || id.y >= uGrid.y) return;
+    vec3 rd = rayDirFromNdc((vec2(id) + 0.5) / vec2(uGrid.xy) * 2.0 - 1.0);
+    vec3 ro = -uCenterRel;
+    float cosT = dot(rd, uSunDir);
+    float pR = phaseRayleigh(cosT), pM = phaseMie(cosT, uMieG);
+    vec3 sunBs = transpose(uBodyRot) * uSunDir, rdB = transpose(uBodyRot) * rd;
+    vec3 L = vec3(0.0), T = vec3(1.0);
+    float lit = 1.0, open = 1.0, t0 = 0.0;
+    for (int k = 0; k < uGrid.z; k++) {
+        float s = float(k + 1) / float(uGrid.z);
+        float t1 = uHazeFar * s * s * s, dt = t1 - t0;
+        vec3 ext, scat;
+        hazeStep(ro, rd, t0 + 0.5 * dt, sunBs, rdB, cosT, pR, pM, true, lit, open, ext, scat);
+        vec3 st = exp(-ext * dt);
+        L += T * scat * (1.0 - st) / max(ext, vec3(1e-12));
+        T *= st;
+        imageStore(oL, ivec3(id, k), vec4(L, 1.0));
+        imageStore(oT, ivec3(id, k), vec4(T, 1.0));
+        t0 = t1;
+    }
+}

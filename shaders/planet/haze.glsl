@@ -1,0 +1,85 @@
+// What the air does along a ray: extinction and in-scattered light (for unit
+// sunlight) at one point. Shared by the full march (atmosphere.frag, from space)
+// and by the grid that all pixels share when the camera is inside the air
+// (haze_grid.comp). Uses the atmosphere pass's uniforms.
+#ifndef HAZE_GLSL
+#define HAZE_GLSL
+
+uniform vec3 uSunDir;         // world
+uniform float uHazeSoft;      // angular size of what one lookup stands for (rad)
+uniform mat3 uBodyRot;
+uniform int uHasClouds;
+uniform float uCloudR;
+uniform float uCloudThick;
+uniform int uOpaqueDeck;
+uniform samplerCube uClouds;
+uniform sampler3D uNoise3D;
+uniform int uVolClouds;          // 1: volumetric clouds from the half-resolution pass
+uniform float uDusty;            // desert worlds: extinction of a full dust storm at the ground (1/m)
+uniform vec3 uDustCol;
+uniform float uDustH;            // its scale height (m)
+uniform vec3 uHighDrift;     // drift with the wind (body frame, m, wrapped at 688 km)
+
+// ro, rd: camera from the planet's centre and view ray (world); t: distance;
+// sunBs, rdB: sun and ray in the body frame; pR, pM: phase functions; fresh:
+// look the shadows up again (else keep lit and open from the last call).
+void hazeStep(vec3 ro, vec3 rd, float t, vec3 sunBs, vec3 rdB, float cosT, float pR, float pM, bool fresh, inout float lit, inout float open,
+              out vec3 ext, out vec3 scat) {
+    vec3 p = ro + rd * t;
+    float r = length(p);
+    float h = max(r - uAtmR, 0.0);
+    float dR = exp(-h / uHR), dM = exp(-h / uHM), dO = ozoneProfile(h);
+    ext = uBetaR * dR + (uBetaM + uBetaMA) * dM + uBetaO * dO;
+    float mu = dot(p / r, uSunDir);
+    vec3 Ts = transmittanceToTop(r, mu);
+    vec3 pbs = transpose(uBodyRot) * p;
+    // Cloud overhead (towards the sun) shades the air under it and replaces the
+    // sunlight there with grey: overcast is not blue, and gaps let beams through.
+    // (Every other step: it changes slowly along the ray.)
+    if (r >= uCloudR) lit = 1.0;
+    else if (fresh && uHasClouds == 1 && uOpaqueDeck == 0) {
+        vec2 cs = cloudShadowTap(pbs, sunBs, uCloudR, uCloudThick, false);
+        lit = 0.06 + 0.94 * cs.x;
+        if (cs.y < 1.0) { // beyond the maps: from the weather map
+            vec3 pcs = p + uSunDir * ((uCloudR - r) / max(mu, 0.15));
+            float cov = textureLod(uClouds, transpose(uBodyRot) * pcs, max(log2(t * 0.0013 / (uAtmR * 0.00153)), 0.0)).r;
+            lit = mix(1.0 - 0.92 * smoothstep(0.2, 0.85, cov), lit, cs.y);
+        }
+    }
+    // Mountains cast their shadows through the haze, moons on all the air.
+    if (fresh) open = terrainShadowAir(rdB * t, t * uHazeSoft);
+    vec3 ecl = vec3(1.0);
+    if (uOccCount > 0) ecl = eclipse(pbs, sunBs);
+    // Direct light scattered once, plus light arriving from the whole sky (it
+    // has scattered before): that is what whitens the horizon and far haze.
+    vec3 Tj = Ts;
+    if (mu <= 0.02) Tj = transmittanceToTop(r, 0.02);
+    vec3 J = skyAmbientT(Tj, mu);
+    J = mix(vec3(dot(J, vec3(0.3, 0.5, 0.2))) * 0.8, J * 0.35, lit);
+    scat = ((uBetaR * dR * pR + uBetaM * dM * pM) * Ts * lit * open + (uBetaR * dR + uBetaM * dM) * J) * max(ecl, vec3(0.003));
+    // Rain shafts below the cloud base: grey curtains, lit mostly by the sky
+    // since the cloud above shades them.
+    if (uHasClouds == 1 && uOpaqueDeck == 0 && uVolClouds == 0 && r < uCloudR && uDusty == 0.0) {
+        vec3 pb = transpose(uBodyRot) * p;
+        vec4 Wr = textureLod(uClouds, pb / r, max(log2(t * 0.0013 / (uAtmR * 0.00153)), 0.0));
+        // Heavy rain: ~3e-4 /m, about 10 km visibility.
+        float rainExt = Wr.b * Wr.b * 3.5e-4 * smoothstep(uAtmR - 200.0, uCloudR, r + 300.0);
+        if (rainExt > 0.0) {
+            float overcast = smoothstep(0.3, 0.9, Wr.r);
+            vec3 skyL = skyAmbient(r, mu);
+            float grey = dot(skyL, vec3(0.3, 0.5, 0.2));
+            ext += vec3(rainExt);
+            scat += vec3(rainExt * 0.8) * (Ts * (1.0 - 0.9 * overcast) * 0.05 + vec3(grey) * (1.0 - 0.75 * overcast));
+        }
+    }
+    if (uDusty > 0.0 && uHasClouds == 1 && h < uDustH * 6.0) {
+        // Dust storms: a tan pall that swallows the ground.
+        float du = textureLod(uClouds, pbs / r, max(log2(t * 0.0013 / (uAtmR * 0.00153)), 0.0)).b;
+        float churn = 0.65 + 0.7 * textureLod(uNoise3D, (pbs + uHighDrift) / 21500.0, max(log2(t * 0.0013 * 128.0 / 21500.0), 0.0)).r;
+        float dext = uDusty * du * du * churn * exp(-h / uDustH);
+        ext += vec3(dext);
+        scat += dext * uDustCol * (Ts * open * (0.55 * phaseMie(cosT, 0.6) + 0.45 / (4.0 * PI)) * 1.6 + vec3(dot(J, vec3(0.3, 0.5, 0.2))) * 0.8) * max(ecl, vec3(0.003));
+    }
+}
+
+#endif

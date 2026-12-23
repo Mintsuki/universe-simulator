@@ -27,7 +27,20 @@ const char* bodyTypeName(BodyType t) {
 
 const char* bodyTypeDescription(const Body& b) {
     switch (b.type) {
-    case BodyType::Star: return starKindName(b.star.kind);
+    case BodyType::Star:
+        switch (b.star.kind) {
+        case StarKind::MainSequence: return "Fusing hydrogen in its core";
+        case StarKind::Giant:
+        case StarKind::BrightGiant: return "Swollen star that has used up the hydrogen in its core";
+        case StarKind::Supergiant: return "Massive star near the end of its life";
+        case StarKind::WhiteDwarf: return "Cooling core of a dead star";
+        case StarKind::NeutronStar: return b.diskOuter > 0 ? "Collapsed core of a massive star, feeding on a companion" : "Collapsed core of a massive star";
+        case StarKind::BlackHole:
+            return b.mass > 1e3 * units::M_SUN ? "Supermassive black hole at the heart of the galaxy"
+                   : b.diskOuter > 0           ? "Collapsed star, feeding on a companion"
+                                               : "Collapsed star, dark and alone";
+        }
+        return starKindName(b.star.kind);
     case BodyType::GasGiant: return "Hydrogen-helium giant with banded cloud decks";
     case BodyType::IceGiant: return "Ice giant with a deep methane-tinted atmosphere";
     case BodyType::Terrestrial: return b.surf.life ? "Temperate world with oceans, rivers and life" : "Temperate world with oceans and rivers";
@@ -138,7 +151,7 @@ static void configureBody(Body& b, Rng& r, double teq) {
         a.clouds = true;
         a.cloudCover = (float)(ocean ? r.range(0.55, 0.8) : r.range(0.4, 0.65));
         a.cloudHeight = (float)r.range(1500, 3500);
-        a.cloudThickness = (float)r.range(3000, 7000);
+        a.cloudThickness = 6500.0f + 0.6f * (float)r.range(3000, 7000); // to the tops of the tallest storms
         a.stormFrequency = (float)r.range(0.3, 1.0);
         a.windSpeed = (float)r.range(0.6, 1.5);
         s.liquid = 1;
@@ -228,7 +241,7 @@ static void configureBody(Body& b, Rng& r, double teq) {
         a.height = std::min(a.scaleHeightR * 10.0, b.radius * 0.3);
         a.mieG = 0.65f;
         a.clouds = true;
-        a.cloudCover = 0.15f;
+        a.cloudCover = 0.5f; // where storms break out (see cloud_gen.comp)
         a.cloudHeight = 15000;
         a.cloudThickness = 5000;
         s.liquid = 2;

@@ -4,6 +4,12 @@
 #include "common/common.glsl"
 #include "planet/atmo_common.glsl"
 #include "planet/shadows.glsl"
+#include "planet/haze.glsl"
+
+uniform int uHazeOn;             // the camera is in the air: haze from the shared grid
+uniform sampler3D uHazeL;        // light scattered in up to a distance ...
+uniform sampler3D uHazeT;        // ... and transmittance to there
+uniform float uHazeFar;
 
 in vec2 vUV;
 layout(location = 0, index = 0) out vec4 outColor;
@@ -11,27 +17,19 @@ layout(location = 0, index = 1) out vec4 outTrans;
 
 uniform sampler2D uDepth;
 uniform vec3 uCenterRel;      // planet centre relative to the camera (world, m)
-uniform vec3 uSunDir;         // world
 uniform vec3 uSunColor;
 uniform float uSunIrr;
-uniform mat3 uBodyRot;
-uniform int uHasClouds;
-uniform float uCloudR;
 uniform samplerCube uElevCube;   // ground level for the weather: cloud bases rise over highlands
 uniform int uHasElev;
-uniform float uCloudThick;
 uniform vec3 uCloudColor;
-uniform int uOpaqueDeck;
-uniform samplerCube uClouds;
-uniform sampler3D uNoise3D;
 uniform float uTime;
 uniform int uSteps;
 uniform int uAtmoDebug;
 uniform int uFlashCount;         // lightning lighting the cloud layer from inside
 uniform vec4 uFlashes[8];        // xyz body-frame position (m), w strength
-uniform int uVolClouds;          // 1: volumetric clouds from the half-resolution pass
 uniform sampler2D uCloudVol;     // rgb light (unit sun), a transmittance
 uniform sampler2D uCloudDist;    // metres to the cloud
+
 
 vec2 sphereHit(vec3 ro, vec3 rd, float R) {
     // Numerically stable: closest approach first.
@@ -110,6 +108,40 @@ vec3 cloudLight(vec3 pw, vec3 rd, float dens, float relief) {
     return uCloudColor * (direct + amb);
 }
 
+#include "planet/high_clouds.glsl"
+
+// The main cloud layer seen from afar, as a sheet: light times opacity, and opacity.
+vec4 flatCloud(vec3 pc, vec3 rd, float tc) {
+    float dens = cloudDensityAt(pc, tc);
+    float graze = abs(dot(normalize(pc), rd));
+    float alpha = clamp(dens * (uOpaqueDeck == 1 ? 1.0 : mix(1.0, 0.85, graze)), 0.0, 1.0);
+    // With volumetric clouds the layer only covers the far range they fade out in.
+    if (uVolClouds == 1) alpha *= smoothstep(80000.0, 300000.0, tc);
+    if (alpha <= 0.002) return vec4(0.0);
+    vec3 cl = cloudLight(pc, rd, dens, uOpaqueDeck == 1 ? 1.0 : cloudRelief(pc, tc));
+    vec3 pcb = transpose(uBodyRot) * pc;
+    if (uOpaqueDeck == 1) {
+        // Darker, yellower bands where something in the clouds soaks up violet.
+        float m = textureLod(uClouds, normalize(pcb), max(log2(tc * 0.0013 / (uAtmR * 0.00153)), 0.0)).r;
+        cl *= mix(vec3(0.66, 0.53, 0.34), vec3(1.1, 1.08, 1.05), smoothstep(0.15, 0.85, m));
+    }
+    // Lightning shows the cloud's own structure, lit from inside.
+    for (int f = 0; f < uFlashCount; f++)
+        cl += vec3(0.75, 0.8, 1.0) * uFlashes[f].w * exp(-length(pcb - uFlashes[f].xyz) / 9000.0) * (0.25 + 0.75 * dens * dens);
+    return vec4(cl * alpha, alpha);
+}
+
+// Haze between the camera and a distance t along this pixel's ray, from the grid.
+void hazeTo(float t, out vec3 l, out vec3 T) {
+    float n = float(textureSize(uHazeL, 0).z);
+    float s = pow(clamp(t / uHazeFar, 0.0, 1.0), 1.0 / 3.0) * n; // slices crossed
+    vec3 q = vec3(vUV, (max(s, 1.0) - 0.5) / n);
+    float near = min(s, 1.0);
+    l = textureLod(uHazeL, q, 0.0).rgb * near;
+    T = mix(vec3(1.0), textureLod(uHazeT, q, 0.0).rgb, near);
+}
+
+
 void main() {
     vec2 ndc = vUV * 2.0 - 1.0;
     vec3 rd = rayDirFromNdc(ndc);
@@ -157,13 +189,79 @@ void main() {
             if (tc > 1e29 || tc < -1e29) continue;
             vec3 db = transpose(uBodyRot) * normalize(ro + rd * tc);
             float lift = uHasElev == 1 ? max(textureLod(uElevCube, db, 0.0).r + 700.0 - (uCloudR - uAtmR), 0.0) : 0.0;
-            float top = fromAbove ? uCloudThick * mix(0.2, 1.0, textureLod(uClouds, db, 2.0).g) : 0.0;
+            float ty = textureLod(uClouds, db, 2.0).g;
+            float top = fromAbove ? uCloudThick * (uOpaqueDeck == 1 ? 0.2 : 0.1 + 0.15 * smoothstep(0.28, 0.55, ty) + 0.7 * smoothstep(0.55, 0.97, ty)) : 0.0;
             vec2 t2 = sphereHit(ro, rd, uCloudR + lift + top);
             if (c == 0) tcs.x = t2.x; else tcs.y = t2.y;
         }
         if (tcs.x > t0 && tcs.x < tEnd) tc0 = tcs.x;
         if (tcs.y > t0 && tcs.y < tEnd) tc1 = tcs.y;
         if (tc0 > 1e29 && tc1 < 1e29) { tc0 = tc1; tc1 = 1e30; }
+    }
+
+    // Everything thin enough to composite at one distance, nearest first: the
+    // volumetric clouds, and the layers above them.
+    float evT[7];
+    vec4 evC[7]; // light times opacity, opacity
+    int evN = 0;
+    if (tvol < 1e29) {
+        evT[0] = tvol;
+        evC[0] = vec4(cvol.rgb, 1.0 - cvol.a);
+        evN = 1;
+    }
+    if (uHasHigh == 1) {
+        for (int k = 0; k < 2; k++) {
+            vec2 th = sphereHit(ro, rd, k == 0 ? uHighR.x : uHighR.y);
+            for (int c = 0; c < 2; c++) {
+                float te = c == 0 ? th.x : th.y;
+                if (te <= t0 || te >= tEnd || te > 1.5e6 + length(ro)) continue;
+                if (cvol.a < 0.02 && te > tvol * 1.2) continue; // hidden
+                vec4 h = highCloud(k, ro + rd * te, te, rd);
+                if (tvol < 1e29) {
+                    // The volumetric cloud has one distance but real depth: where the
+                    // layer runs through it, ease it from in front to behind.
+                    float w = smoothstep(0.6, 1.2, te / tvol);
+                    h *= mix(1.0, cvol.a, w);
+                    te = min(te, tvol * 0.999);
+                }
+                if (h.a < 0.003 && h.r < 1e-5) continue;
+                int at = evN++;
+                while (at > 0 && evT[at - 1] > te) { evT[at] = evT[at - 1]; evC[at] = evC[at - 1]; at--; }
+                evT[at] = te;
+                evC[at] = h;
+            }
+        }
+    }
+    int ev = 0;
+
+    if (uHazeOn == 1) {
+        // Far flat clouds join the list.
+        for (int c = 0; c < 2; c++) {
+            float tc = c == 0 ? tc0 : tc1;
+            if (tc > 1e29) continue;
+            vec4 f = flatCloud(ro + rd * tc, rd, tc);
+            if (f.a < 0.002) continue;
+            int at = evN++;
+            while (at > 0 && evT[at - 1] > tc) { evT[at] = evT[at - 1]; evC[at] = evC[at - 1]; at--; }
+            evT[at] = tc;
+            evC[at] = f;
+        }
+        vec3 sum = vec3(0.0), seen = vec3(0.0), air = vec3(1.0);
+        float through = 1.0;
+        for (int k = 0; k <= evN; k++) {
+            vec3 l;
+            hazeTo(k < evN ? min(evT[k], tEnd) : tEnd, l, air);
+            sum += through * max(l - seen, vec3(0.0));
+            seen = l;
+            if (k < evN) {
+                sum += through * air * evC[k].rgb;
+                through *= 1.0 - evC[k].a;
+            }
+        }
+        sum *= 1.05; // rough multiple scattering boost
+        outColor = vec4(min(sum * uSunIrr * uSunColor * exposure(), vec3(2e4)), 1.0);
+        outTrans = vec4(uAtmoDebug == 1 ? vec3(0.0) : air * through, 1.0);
+        return;
     }
 
     float jitter = interleavedGradientNoise(gl_FragCoord.xy);
@@ -179,7 +277,7 @@ void main() {
     bool inside = length(ro) < uAtmTop;
     float tPrev = t0;
     int cloudsDone = 0;
-    float open = 1.0;
+    float open = 1.0, lit = 1.0;
     for (int i = 0; i < N; i++) {
         float s1 = (float(i) + 1.0) / float(N);
         float sm = (float(i) + jitter) / float(N);
@@ -187,63 +285,24 @@ void main() {
         float t = inside ? t0 + seg * sm * sm : t0 + seg * sm;
         float dt = tn - tPrev;
         tPrev = tn;
-        vec3 p = ro + rd * t;
-        float r = length(p);
-        float h = max(r - uAtmR, 0.0);
-        float dR = exp(-h / uHR), dM = exp(-h / uHM), dO = ozoneProfile(h);
-        vec3 ext = uBetaR * dR + (uBetaM + uBetaMA) * dM + uBetaO * dO;
-        float mu = dot(p / r, uSunDir);
-        vec3 Ts = transmittanceToTop(r, mu);
-        vec3 pbs = transpose(uBodyRot) * p;
-        // Cloud overhead (towards the sun) shades the air under it and replaces the
-        // sunlight there with grey: overcast is not blue, and gaps let beams through.
-        float lit = 1.0;
-        if (uHasClouds == 1 && uOpaqueDeck == 0 && r < uCloudR) {
-            vec2 cs = cloudShadowTap(pbs, sunBs, uCloudR, uCloudThick, false);
-            lit = 0.06 + 0.94 * cs.x;
-            if (cs.y < 1.0) { // beyond the maps: from the weather map
-                vec3 pcs = p + uSunDir * ((uCloudR - r) / max(mu, 0.15));
-                float cov = textureLod(uClouds, transpose(uBodyRot) * pcs, max(log2(t * 0.0013 / (uAtmR * 0.00153)), 0.0)).r;
-                lit = mix(1.0 - 0.92 * smoothstep(0.2, 0.85, cov), lit, cs.y);
-            }
-        }
-        // Mountains cast their shadows through the haze, moons on all the air.
-        if ((i & 1) == 0) open = terrainShadowAir(rdB * t);
-        vec3 ecl = eclipse(pbs, sunBs);
-        // Direct light scattered once, plus light arriving from the whole sky (it
-        // has scattered before): that is what whitens the horizon and far haze.
-        vec3 J = skyAmbientT(mu > 0.02 ? Ts : transmittanceToTop(r, 0.02), mu);
-        J = mix(vec3(dot(J, vec3(0.3, 0.5, 0.2))) * 0.8, J * 0.35, lit);
-        vec3 scat = ((uBetaR * dR * pR + uBetaM * dM * pM) * Ts * lit * open + (uBetaR * dR + uBetaM * dM) * J) * max(ecl, vec3(0.003));
-        // Rain shafts below the cloud base: grey curtains, lit mostly by the sky
-        // since the cloud above shades them.
-        if (uHasClouds == 1 && uOpaqueDeck == 0 && uVolClouds == 0 && r < uCloudR) {
-            vec3 pb = transpose(uBodyRot) * p;
-            vec4 Wr = textureLod(uClouds, pb / r, max(log2(t * 0.0013 / (uAtmR * 0.00153)), 0.0));
-            // Heavy rain: ~3e-4 /m, about 10 km visibility.
-            float rainExt = Wr.b * Wr.b * 3.5e-4 * smoothstep(uAtmR - 200.0, uCloudR, r + 300.0);
-            if (rainExt > 0.0) {
-                float overcast = smoothstep(0.3, 0.9, Wr.r);
-                vec3 skyL = skyAmbient(r, mu);
-                float grey = dot(skyL, vec3(0.3, 0.5, 0.2));
-                ext += vec3(rainExt);
-                scat += vec3(rainExt * 0.8) * (Ts * (1.0 - 0.9 * overcast) * 0.05 + vec3(grey) * (1.0 - 0.75 * overcast));
-            }
-        }
+        vec3 ext, scat;
+        hazeStep(ro, rd, t, sunBs, rdB, cosT, pR, pM, (i & 1) == 0, lit, open, ext, scat);
         vec3 stepT = exp(-ext * dt);
         // Integrate in-scattering analytically over the step.
         vec3 src = scat / max(ext, vec3(1e-12));
-        if (tvol <= tn) {
-            // The volumetric clouds stand inside this step: split it at their distance.
-            // (Put at its end, a cloud gained or lost a whole step of haze from one
-            // pixel to the next: speckled edges.)
-            vec3 Tf = exp(-ext * clamp(tvol - (tn - dt), 0.0, dt));
+        float from = tn - dt;
+        while (ev < evN && evT[ev] <= tn) {
+            // Clouds stand inside this step: split it at their distance. (Put at its
+            // end, a cloud gained or lost a whole step of haze from one pixel to the
+            // next: speckled edges.)
+            vec3 Tf = exp(-ext * clamp(evT[ev] - from, 0.0, dt));
             L += Tv * src * (1.0 - Tf);
             Tv *= Tf;
-            L += Tv * cvol.rgb;
-            Tv *= cvol.a;
+            L += Tv * evC[ev].rgb;
+            Tv *= 1.0 - evC[ev].a;
             stepT = min(stepT / max(Tf, vec3(1e-6)), vec3(1.0));
-            tvol = 1e30;
+            from = max(evT[ev], from);
+            ev++;
         }
         L += Tv * src * (1.0 - stepT);
         Tv *= stepT;
@@ -253,25 +312,14 @@ void main() {
             if (cloudsDone > c || tc > tn) continue;
             cloudsDone = c + 1;
             vec3 pc = ro + rd * tc;
-            float dens = cloudDensityAt(pc, tc);
-            float graze = abs(dot(normalize(pc), rd));
-            float alpha = clamp(dens * (uOpaqueDeck == 1 ? 1.0 : mix(1.0, 0.85, graze)), 0.0, 1.0);
-            // With volumetric clouds the layer only covers the far range they fade out in.
-            if (uVolClouds == 1) alpha *= smoothstep(80000.0, 300000.0, tc);
-            if (alpha > 0.002) {
-                vec3 cl = cloudLight(pc, rd, dens, uOpaqueDeck == 1 ? 1.0 : cloudRelief(pc, tc));
-                vec3 pcb = transpose(uBodyRot) * pc;
-                // Lightning shows the cloud's own structure, lit from inside.
-                for (int f = 0; f < uFlashCount; f++)
-                    cl += vec3(0.75, 0.8, 1.0) * uFlashes[f].w * exp(-length(pcb - uFlashes[f].xyz) / 9000.0) * (0.25 + 0.75 * dens * dens);
-                L += Tv * cl * alpha;
-                Tv *= 1.0 - alpha;
-            }
+            vec4 f = flatCloud(pc, rd, tc);
+            L += Tv * f.rgb;
+            Tv *= 1.0 - f.a;
         }
     }
-    if (tvol < 1e29) { // beyond the last step
-        L += Tv * cvol.rgb;
-        Tv *= cvol.a;
+    for (; ev < evN; ev++) { // beyond the last step
+        L += Tv * evC[ev].rgb;
+        Tv *= 1.0 - evC[ev].a;
     }
     // Rough multiple scattering boost.
     L *= 1.05;

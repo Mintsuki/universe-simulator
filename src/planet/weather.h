@@ -35,4 +35,28 @@ void epochs(double t, double& ea, double& eb, double& wa, double& fa, double& fb
 // (slowed by friction), 1 the cloud level.
 dvec3 wind(const Body& b, const dvec3& dirB, double t, double heightFrac);
 
+// Chance of a tornado (or its weaker kin) touching down within one cell of
+// TORNADO_CELL m and one slot of TORNADO_SLOT s, from the weather there.
+constexpr double TORNADO_CELL = 30000.0, TORNADO_SLOT = 1500.0;
+enum class Vortex { None, Tornado, Waterspout, DustDevil };
+struct VortexOdds {
+    Vortex kind = Vortex::None;
+    double chance = 0;   // per cell and slot
+    double power = 0;    // 0..1: how violent the strongest can get
+};
+struct Site {
+    float cover = 0, type = 0, precip = 0, storm = 0; // weather map
+    float tempC = 15, rough = 0.2f;
+    double latitude = 0;  // rad
+    double sunUp = 0;     // sine of the sun's elevation
+    bool water = false;
+};
+VortexOdds vortexOdds(const Body& b, const Site& s);
+// Hail reaching the ground: 0..1.
+double hailOdds(const Body& b, const Site& s);
+// Repeatable random number in 0..1 for a place, a time and a purpose.
+double chance01(uint32_t seed, int64_t x, int64_t y, int64_t slot, int salt);
+// How fast things fall there compared to the Earth at sea level.
+double fallScale(const Body& b);
+
 } // namespace weather

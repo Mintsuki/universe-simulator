@@ -5,6 +5,7 @@
 #include "render/renderer.h"
 #include "system/system.h"
 #include "planet/macro.h"
+#include "planet/weather.h"
 #include <unordered_map>
 #include <memory>
 #include <atomic>
@@ -40,6 +41,7 @@ struct PlanetGpu {
     Texture elevCube;         // ground level for the weather (PlanetMacro::elevCube)
     bool lutReady = false;
     Texture clouds[2];        // front is displayed while the back one is built face by face
+    Texture high[2];          // the clouds above (cirrus and the like)
     dvec3 cloudOffset{0.0};   // accumulated wind drift of the cloud detail (body frame, wrapped)
     double offsetTime = -1.0;
     int cloudFront = 0;
@@ -48,6 +50,7 @@ struct PlanetGpu {
     double cloudBuildTime = 0; // time of the map being built
     int cloudFace = 6;         // next face of the back map (6 = idle)
     const Texture& cloudTex() const { return clouds[cloudFront]; }
+    const Texture& highTex() const { return high[cloudFront]; }
     uint32_t lastFrame = 0;
     float priority = 0;
     Body body;  // copy used to start generation
@@ -67,15 +70,52 @@ public:
     // Weather where the camera is (updated every few frames).
     struct LocalWeather {
         uint64_t body = 0;
-        vec4 w{0.0f};       // cover, type, precipitation, storm
+        vec4 w{0.0f};       // cover, type, precipitation (dust on deserts), storm
+        vec4 high{0.0f};    // high cloud, its kind, middle cloud, its kind
+        float ground = 0;   // elevation (m)
         float groundTempC = 15.0f;
         bool belowBase = false;
         bool snow = false;
         dvec3 windB{0.0};     // wind near the ground with gusts (body frame, m/s)
         dvec3 windMeanB{0.0}; // the same without gusts
         double windSpeed = 0, windFromDeg = 0; // speed, and compass direction it blows from
+        float hail = 0, hailMm = 0; // how hard it hails (0..1), size of the stones
+        double water = -1e9;        // water level under the camera (m above datum)
+        double tornadoPerHour = 0;  // chance of a tornado touching down within ~30 km in an hour
+        double spoutPerHour = 0;    // the same for a waterspout
+        double fall = 1;            // fall speeds relative to the Earth's
     };
     void updateLocalWeather(const FrameView& v, const StarSystem& sys, double simTime);
+    // A square of land with the weather it had when last looked at.
+    struct TwisterCell { int64_t x, y, slot; dvec3 dir; weather::VortexOdds odds; dvec3 drift; double seen = -1e9; };
+    // A tornado, waterspout or dust devil near the camera.
+    struct Twister {
+        TwisterCell cell;        // where its dice were cast
+        weather::Vortex kind = weather::Vortex::Tornado;
+        dvec3 dirB{0, 0, 1};     // where it stands (body frame)
+        double foot = 0;         // radius from the centre to the ground there (m)
+        double height = 1000;    // to the cloud base (m)
+        double r0 = 50, rTop = 300; // radii (m)
+        double ef = 0;           // strength on the enhanced Fujita scale
+        double grow = 1;         // 0..1
+        double turns = 0;        // angle turned (rad)
+        double wind = 40;        // peak wind (m/s)
+        dvec3 lean{0.0};
+        double distance = 0;     // from the camera (m)
+    };
+    // Maps made, of the land and (where there are clouds) of the weather.
+    bool ready(const Body& b) const {
+        auto it = planets_.find(b.id);
+        return it != planets_.end() && it->second->macro && (!b.atm.clouds || it->second->cloudsReady);
+    }
+    const std::vector<Twister>& twisters() const { return twisters_; }
+    // Every one on the day side of a body right now (for the script and tests),
+    // and how many cells had a storm fit for one.
+    std::vector<Twister> findTwisters(const Body& b, const dvec3& sunB, double simTime, weather::Vortex kind, int* cells);
+    // Testing: one at a distance (m) ahead of the camera; ef < 0 ends it.
+    void holdTwister(const Body& b, const Twister& t);
+    void forceTwister(weather::Vortex kind, double distance, double ef) { forced_ = {kind, distance, ef, true}; }
+    void updateTwisters(const FrameView& v, const StarSystem& sys, double simTime);
     // Lightning: flashes in thunderstorm cells (lighting the clouds) and bolts
     // to the ground near the camera.
     void updateLightning(const FrameView& v, const StarSystem& sys, double simTime);
@@ -100,11 +140,13 @@ public:
     static int poolSize() { return POOL; }
     // Weather (cover, cloud type, precipitation, storms) at body-frame directions,
     // read back synchronously. False if the body has no weather map yet.
-    bool probeWeather(const Body& b, const std::vector<vec3>& dirs, std::vector<vec4>& out);
+    bool probeWeather(const Body& b, const std::vector<vec3>& dirs, std::vector<vec4>& out, std::vector<vec4>* high = nullptr);
+    // The clouds overhead by their names ("Cumulus, cirrus").
+    std::string cloudNames(const Body& b) const;
 
     float lodPixels = 640.0f; // split chunks wider than this on screen (64 cells each)
     int debugMode = 0;
-    bool terrainShadows = true, cloudShadows = true;
+    bool terrainShadows = true, cloudShadows = true, highClouds = true;
     int chunkBudget = 24;
     int chunksDrawn = 0;
     int chunksGenerated = 0;
@@ -117,7 +159,22 @@ private:
     Shader precip_;
     GLuint emptyVao_ = 0;
     LocalWeather localWx_;
-    dvec3 precipDrift_{0.0}, windSmooth_{0.0};
+    std::vector<Twister> twisters_;
+    struct Forced { weather::Vortex kind; double distance, ef; bool fresh = false; } forced_{weather::Vortex::None, 0, -1, false};
+    Twister forcedAt_;
+    double twisterScan_ = -1e9, twisterSim_ = 0;
+    std::vector<TwisterCell> twisterCells_;
+    // Those that have touched down live out their time, whatever the weather
+    // map makes of their storm meanwhile.
+    std::vector<TwisterCell> twisterStanding_;
+    uint64_t twisterBody_ = 0;
+    bool makeTwister(const Body& b, const PlanetMacro& m, const TwisterCell& c, double simTime, Twister& out) const;
+    weather::Site siteAt(const Body& b, const PlanetMacro& m, const dvec3& dir, const vec4& w, const dvec3& sunB) const;
+    Shader splash_, haze_;
+    Texture hazeL_, hazeT_;
+    float hailCover_ = 0;
+    double lastHail_ = -1;
+    dvec3 precipDrift_{0.0}, hailDrift_{0.0}, windSmooth_{0.0};
     double lastPrecipTime_ = -1.0;
     struct Flash {
         uint64_t body = 0;

@@ -42,6 +42,59 @@ void epochs(double t, double& ea, double& eb, double& wa, double& fa, double& fb
     wa = 1.0 - std::abs(fa * 2.0 - 1.0);
 }
 
+double chance01(uint32_t seed, int64_t x, int64_t y, int64_t slot, int salt) {
+    uint64_t h = hashCombine(hashCombine(seed, (uint64_t)x, (uint64_t)y), (uint64_t)slot, (uint64_t)salt + 0x70f0ull);
+    return (double)(h >> 11) * (1.0 / 9007199254740992.0);
+}
+
+static double ramp(double a, double b, double x) { return smoothstepd(a, b, x); }
+
+VortexOdds vortexOdds(const Body& b, const Site& s) {
+    VortexOdds o;
+    if (!b.atm.present || !b.atm.clouds || b.atm.opaqueDeck) return o;
+    if (b.type == BodyType::Desert || (s.precip < 0.02f && s.cover < 0.35f && !s.water)) {
+        // Dust devils: strong sun on dry, open ground under a clear sky.
+        double heat = b.type == BodyType::Desert ? ramp(-55.0, -35.0, s.tempC) : ramp(24.0, 34.0, s.tempC); // (not over frost)
+        o.kind = Vortex::DustDevil;
+        o.chance = 0.75 * ramp(0.35, 0.75, s.sunUp) * heat * (1.0 - ramp(0.4, 0.75, s.rough)) * (1.0 - ramp(0.3, 0.6, b.type == BodyType::Desert ? s.precip : 0.0f));
+        o.power = b.type == BodyType::Desert ? 0.5 : 0.2;
+        return o;
+    }
+    if (b.type != BodyType::Terrestrial && b.type != BodyType::Ocean) return o;
+    double lat = std::abs(s.latitude) * 180.0 / units::PI;
+    double cb = ramp(0.45, 0.9, s.storm) * ramp(0.75, 0.95, s.type);
+    double warm = ramp(9.0, 19.0, s.tempC) * (1.0 - ramp(36.0, 44.0, s.tempC));
+    // Winds that turn with height, the makings of a rotating storm, belong to the
+    // middle latitudes.
+    double shear = 0.12 + 0.88 * ramp(12.0, 28.0, lat) * (1.0 - ramp(52.0, 66.0, lat));
+    if (s.water) {
+        // Waterspouts: warm sea under growing cumulus, seldom strong.
+        o.kind = Vortex::Waterspout;
+        o.chance = (0.004 * ramp(0.62, 0.85, s.type) * ramp(0.4, 0.7, s.cover) + 0.01 * cb * shear) * ramp(17.0, 25.0, s.tempC);
+        o.power = 0.15 + 0.35 * cb * shear;
+        return o;
+    }
+    o.kind = Vortex::Tornado;
+    o.chance = 0.09 * cb * warm * shear * (1.0 - 0.85 * ramp(0.35, 0.7, s.rough));
+    o.power = cb * warm * shear;
+    return o;
+}
+
+double hailOdds(const Body& b, const Site& s) {
+    if (b.type != BodyType::Terrestrial && b.type != BodyType::Ocean) return 0.0;
+    // Strong updraughts; melted on the way down over hot tropical ground, snow
+    // over cold ground.
+    return ramp(0.4, 0.8, s.storm) * ramp(0.7, 0.9, s.type) * ramp(1.0, 7.0, s.tempC) * (1.0 - 0.8 * ramp(27.0, 33.0, s.tempC));
+}
+
+double fallScale(const Body& b) {
+    double g = b.gm() / (b.radius * b.radius);
+    double mu = b.type == BodyType::Titan ? 0.028 : 0.029;
+    double rho = std::max(b.atm.pressure, 0.002) * 1e5 * mu / (8.314 * std::max(b.temperature, 60.0));
+    double drop = b.type == BodyType::Titan ? 0.45 * 3.0 : 1.0; // light methane, but big drops
+    return std::sqrt(g / 9.81 * 1.225 / rho * drop);
+}
+
 static dvec3 rotZ(const dvec3& p, double a) {
     double c = std::cos(a), s = std::sin(a);
     return dvec3(c * p.x - s * p.y, s * p.x + c * p.y, p.z);
