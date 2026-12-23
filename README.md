@@ -18,6 +18,7 @@ ceiling of the weather, opens into an anvil, rains, and falls apart.*
 | ![The home planet from space](docs/planet.jpg) The home planet | ![Mountains in autumn](docs/autumn.jpg) Autumn in the lee of a mountain range |
 | ![A black hole and its accretion disk](docs/blackhole.jpg) A black hole bends the light of its own disk | ![A gas giant with rings](docs/giant.jpg) A ringed giant with cyclones round its pole |
 | ![A spiral galaxy](docs/galaxy.jpg) A spiral galaxy | ![A river delta](docs/delta.jpg) A river ends in a bird's-foot delta |
+| ![A comet with its dust and ion tails](docs/comet.jpg) A comet near its star: dust, ions, and a green coma | ![A cratered asteroid](docs/asteroid.jpg) An asteroid 330 km across |
 | ![Methane rain](docs/methane.jpg) Methane rain on a hydrocarbon world | ![A cold desert world](docs/desert.jpg) A cold desert world with seasonal frost |
 
 All of these are taken in the program with seed 1, most of them with the
@@ -64,6 +65,7 @@ universe. It can also be changed at run time in the settings window (F2).
 | Shift / Ctrl | 10× faster / slower |
 | G | Fly to the selection |
 | C | Point the camera at the selection |
+| V | System view: orbits of planets, moons, asteroids and comets |
 | M | Map of the selected or nearest rocky world |
 | H | Return home |
 | Space | Pause / resume time |
@@ -72,7 +74,7 @@ universe. It can also be changed at run time in the settings window (F2).
 | N | Newtonian ship mode: the camera becomes a spacecraft under gravity |
 | K | Enter a circular orbit around the nearest body (enables ship mode) |
 | Z / X | Zoom in / out |
-| O | Toggle orbit lines |
+| O / L | Orbit lines / names in the sky (off by default) |
 | Tab | Hide the interface |
 | F1 / F2 | Help / settings (seed, exposure, star and galaxy brightness, bloom, terrain detail, shadows, clouds, FOV) |
 | F3 | Cycle terrain debug views (moisture, temperature, albedo, normals, height, LOD) |
@@ -83,6 +85,18 @@ the ground lands the craft, which then rotates with the planet.
 
 The selection panel's *Gravity sandbox* lets you change a body's mass or speed,
 or throw a rogue giant through the system and watch the orbits respond.
+
+## The system view
+
+V opens a map of the whole star system. Drag to turn it, right drag to shift it,
+zoom with the wheel; a click puts a body in the middle, a double click (or G)
+takes you there. It shows the orbits of planets, moons, asteroids and comets, each
+brightest where the body has just been, the belts, and where you are, all of it
+moving with time. *Even spacing* squeezes the distances so that near and far
+planets both show; without it everything is to scale. Beside it stands the list of
+all there is, small bodies by families.
+
+![The system view](docs/system.jpg)
 
 ## Maps
 
@@ -110,7 +124,7 @@ a mark where it stands overhead, afternoons warm up, clouds and rain move on, an
 the snow line comes and goes with the seasons, at any speed of time, on worlds
 far away as well. Pointing at a place also tells its local time and its weather.
 
-![A map of drainage basins](docs/map.jpg)
+![The map of a world, half of it in the night](docs/map.jpg)
 
 ## What is simulated
 
@@ -140,6 +154,27 @@ ocean, desert, ice, barren, volcanic, lava, greenhouse, hydrocarbon, gas giant
 and ice giant worlds. The system is then integrated with a 4th-order symplectic
 (Yoshida) N-body integrator. Every body attracts every other. Collisions merge
 bodies, conserving momentum.
+
+**Asteroids, small moons and comets.** Giants have caught swarms of irregular
+moons, on far, tilted orbits that mostly go the wrong way round, in families that
+were one body once; small moons herd their rings. Where a giant kept a planet from
+forming there is a belt, with gaps at the orbits in step with the giant, others
+share its orbit sixty degrees ahead of it and behind, and beyond the last planet
+lies a belt of ice. The larger members, a few strays among the planets, and the
+comets are bodies like all others: they feel the gravity of everything heavy, can be
+thrown out of the system or hit a planet, and can be visited and walked on. They
+do not pull back. The dots of the belts are too many for that and follow plain
+ellipses. Below some 300 km across gravity cannot round a body: they are stretched,
+dented by great craters, sometimes two lumps stuck together, and some tumble.
+
+A comet sleeps until sunlight boils off its ice. Then jets rise from weak spots of
+its crust where the sun shines on them, a coma spreads around it, dust first and the
+green glow of gas beyond, and two tails grow. The dust tail is made of some two
+thousand puffs, each of grains of one size let go at one time: light pushes on them
+the harder the smaller they are, so each follows an orbit of its own, and together
+they bend away behind the comet. The ion tail blows straight away from the star
+with the stellar wind, in rays and waves. Both can be seen in the night sky of a
+planet when a comet comes by.
 
 **Black holes and neutron stars.** Some massive stars have left a remnant
 behind, and most galaxies hold a supermassive black hole at the centre. The
@@ -333,6 +368,13 @@ noon I LAT LON            (go on to when the sun stands highest there)
 flicker FRAMES LABEL [MAP.png]                      (does the picture hold still? see below)
 seams I [N]               (do the terrain chunks on screen meet along their edges?)
 riverlevels I [SAMPLES]   (does the water of the rivers stand above the land beside it?)
+system on|off|whole|true|even                       (the system view; even spacing or to scale)
+system focus I [SPAN] | system tilt YAW PITCH
+findsmall KIND K          (KIND: moon, inner, belt, trojan, stray, distant, comet, longcomet;
+                           the K-th largest here; `found COMMAND` then puts its index for every @)
+cometview I KM ANGLE ROLL (look at a comet from so far; 0: from the star's side, 90: from the side)
+skyview I TARGET ALT [ELEV]                         (stand where the target is up in the night)
+labels 0|1                orbits 0|1
 map I VIEW [ZOOM LAT LON] | map off                 (VIEW: 0 physical, 1 elevation, 2 basins,
                            3 rivers, 4 temperature, 5 moisture, 6 climate, 7 plates, 8 weather)
 cursor X Y [click|double] (point at something in the interface)
@@ -375,7 +417,8 @@ even where the clouds hide it.
 ```
 src/core       math (BigPos), RNG, noise, thread pool
 src/universe   galaxies, universe cells, star sectors, names
-src/system     bodies, system generation, N-body integration, compact remnants
+src/system     bodies, system generation, N-body integration, small bodies, compact
+               remnants
 src/planet     macro (climate/hydrology) generation, weather, shared noise bindings
 src/render     renderer, galaxies, stars, system bodies, black holes, planet
                terrain/atmosphere

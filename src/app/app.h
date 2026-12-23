@@ -1,5 +1,6 @@
 #pragma once
 
+#include "app/system_map.h"
 #include "app/world_map.h"
 #include "core/math.h"
 #include "render/renderer.h"
@@ -156,6 +157,11 @@ private:
     void pick(float x, float y);
     void drawUi();
     void drawLabels(const FrameView& v);
+    void drawBodyList(bool onMap);
+    void drawSystemMap();
+    void drawSystemSide();
+    SystemMap systemMap_;
+    bool showLabels_ = false;
     void runScript();
     void saveScreenshot(const std::string& path);
     BigPos selectionPos() const;

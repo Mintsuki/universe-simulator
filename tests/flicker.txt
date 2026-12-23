@@ -18,3 +18,5 @@ d valley      | noon 6 -18.3180 -51.3290; surface 6 300 -18.3180 -51.3290 -12
 d desert      | dayview 2 3; ready 2; landview 2 400 -5
 d moon        | dayview 8 3; ready 8; landview 8 400 -5
 d giant       | dayview 3 3
+d asteroid    | findsmall belt 0; found dayview @ 3; found ready @ 60
+d comet       | cometview 35 9000000 80 20

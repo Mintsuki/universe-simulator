@@ -1,4 +1,5 @@
 #include "app/app.h"
+#include "system/small_bodies.h"
 #include "system/compact.h"
 #include "render/compact_renderer.h"
 #include "world/world.h"
@@ -20,6 +21,9 @@
 #include <numeric>
 
 using namespace units;
+
+// What people call it: small bodies going round a planet are moons, whatever they are made of.
+static const char* kindName(const Body& b) { return b.small && b.level == 2 ? "Small moon" : bodyTypeName(b.type); }
 
 App::App(const AppOptions& o) : opt_(o) {}
 
@@ -304,10 +308,11 @@ void App::computeScaleDistance() {
             const Body& b = sys.bodies[i];
             if (!b.alive) continue;
             double d = glm::length(sys.bodyPos((int)i) - cam_.pos) - b.radius;
+            if (b.small && d > 3e9) continue; // (nothing to slow down for)
             if (b.type != BodyType::Star && systemRenderer_) {
                 // Altitude above the actual terrain when close.
                 dvec3 rel = cam_.pos - sys.bodyPos((int)i);
-                if (glm::length(rel) < b.radius * 1.5) {
+                if (glm::length(rel) < b.radius * (b.small ? 4.0 : 1.5)) {
                     dvec3 dirBody = glm::inverse(b.orientation(world_->simTime)) * glm::normalize(rel);
                     d -= systemRenderer_->surfaceHeight(*world_, (int)i, dirBody);
                 }
@@ -424,11 +429,11 @@ void App::updateCamera(double dt) {
             if (!b.alive || b.type == BodyType::Star) continue;
             dvec3 rel = cam_.pos - sys->bodyPos((int)i);
             double r = glm::length(rel);
-            if (r > b.radius * 1.2) continue;
+            if (r > b.radius * b.reach()) continue;
             double ground = b.radius;
             if (isRocky(b.type) && systemRenderer_) {
                 dvec3 dirBody = glm::inverse(b.orientation(world_->simTime)) * (rel / r);
-                ground += std::max(systemRenderer_->surfaceHeight(*world_, (int)i, dirBody), 0.0);
+                ground += systemRenderer_->surfaceHeight(*world_, (int)i, dirBody);
                 ground = std::max(ground, b.radius + systemRenderer_->surfaceHeight(*world_, (int)i, dirBody));
             }
             double minR = ground + 1.8;
@@ -513,7 +518,11 @@ void App::handleEvent(const SDL_Event& e) {
     case SDL_EVENT_KEY_DOWN: {
         if (io.WantCaptureKeyboard) break;
         SDL_Keycode k = e.key.key;
-        if (k == SDLK_G) startGoto();
+        if (k == SDLK_G) {
+            startGoto();
+            systemMap_.visible = false;
+        } else if (k == SDLK_V) systemMap_.visible = !systemMap_.visible && world_->system;
+        else if (k == SDLK_L) showLabels_ = !showLabels_;
         else if (k == SDLK_H) gotoHome();
         else if (k == SDLK_SPACE) world_->paused = !world_->paused;
         else if (k == SDLK_PERIOD) world_->timeWarp = std::min(world_->timeWarp * 10.0, 1e10);
@@ -531,6 +540,7 @@ void App::handleEvent(const SDL_Event& e) {
         else if (k == SDLK_M) toggleMap();
         else if (k == SDLK_ESCAPE) {
             if (map_.visible) map_.visible = false;
+            else if (systemMap_.visible) systemMap_.visible = false;
             else sel_ = Selection();
         }
         else if (k == SDLK_F5) {
@@ -577,7 +587,7 @@ void App::pick(float x, float y) {
             if (!b.alive) continue;
             dvec3 rel = sys.bodyPos((int)i) - cam_.pos;
             double pr = b.radius / glm::length(rel) / pxAngle;
-            consider(rel, pr, 2.0 + (b.level == 1 ? 0.3 : 0.0), [&] {
+            consider(rel, pr, b.small ? (glm::length(rel) < 3e10 || pr > 0.05 || b.type == BodyType::Comet ? 1.6 : 0.9) : 2.0 + (b.level == 1 ? 0.3 : 0.0), [&] {
                 Selection s;
                 s.kind = Selection::BodyK;
                 s.id = b.id;
@@ -682,10 +692,15 @@ void App::drawLabels(const FrameView& v) {
             const Body& b = sys.bodies[si.index];
             if (!si.visible) continue;
             bool show = b.level <= 1;
-            if (b.level == 2) {
+            if (b.small) {
+                // Comets show themselves; the rest only from near by.
+                bool lively = b.type == BodyType::Comet && cometActivity(sys.irradiance(b.pos)) > 0.004;
+                show = lively || si.distance < std::max(b.radius * 4e4, 3e8);
+            } else if (b.level == 2) {
                 double dp = glm::length(sys.bodyPos(b.parent) - cam_.pos);
                 show = dp < sys.bodies[b.parent].radius * 400.0;
             }
+            show &= showLabels_;
             if (si.pixelRadius > height_ * 0.6f) show = false;
             // Behind the ground (or another body in front of it)?
             dvec3 to = sys.bodyPos(si.index) - cam_.pos;
@@ -696,9 +711,9 @@ void App::drawLabels(const FrameView& v) {
                 double along = glm::dot(c, to) / toLen, rr = sys.bodies[o.index].radius * 0.999;
                 if (along > 0.0 && glm::length2(c) - along * along < rr * rr) show = false;
             }
-            if (sel_.kind == Selection::BodyK && sel_.id == b.id) show = true;
+            if (sel_.kind == Selection::BodyK && sel_.id == b.id && (showLabels_ || si.pixelRadius < 6.0f)) show = true;
             if (!show) continue;
-            ImU32 col = b.type == BodyType::Star ? IM_COL32(255, 230, 160, 230) : (b.level == 1 ? IM_COL32(170, 210, 255, 220) : IM_COL32(200, 200, 200, 200));
+            ImU32 col = b.type == BodyType::Star ? IM_COL32(255, 230, 160, 230) : b.type == BodyType::Comet ? IM_COL32(150, 235, 215, 210) : b.small ? IM_COL32(205, 190, 165, 190) : (b.level == 1 ? IM_COL32(170, 210, 255, 220) : IM_COL32(200, 200, 200, 200));
             if (sel_.kind == Selection::BodyK && sel_.id == b.id) col = IM_COL32(255, 220, 80, 255);
             label(selectionPosFor(si.index) - cam_.pos, si.pixelRadius, b.name, col);
         }
@@ -818,10 +833,10 @@ void App::updateShip(double dt) {
         if (!b.alive) continue;
         dvec3 rel = cam_.pos - sys.bodyPos((int)i);
         double r = glm::length(rel);
-        if (r > b.radius * 1.3) continue;
+        if (r > b.radius * b.reach()) continue;
         dquat q = b.orientation(world_->simTime);
         dvec3 dirB = glm::inverse(q) * (rel / r);
-        double ground = b.radius + (isRocky(b.type) ? std::max(systemRenderer_->surfaceHeight(*world_, (int)i, dirB), 0.0) : 0.0) + 2.0;
+        double ground = b.radius + (isRocky(b.type) ? systemRenderer_->surfaceHeight(*world_, (int)i, dirB) : 0.0) + 2.0;
         if (r < ground) {
             landed_ = true;
             landedBody_ = (int)i;
@@ -848,7 +863,9 @@ void App::drawUi() {
     else ImGui::TextUnformatted("Intergalactic space");
     if (world_->system) {
         StarSystem& sys = *world_->system;
-        ImGui::Text("System: %s (%d bodies)", sys.star.name().c_str(), (int)sys.bodies.size());
+        int big = 0, little = 0;
+        for (const Body& b : sys.bodies) (b.small ? little : big) += b.alive;
+        ImGui::Text("System: %s (%d bodies, %d small ones)", sys.star.name().c_str(), big, little);
         if (camFrameId_) {
             int bi = sys.findById(camFrameId_);
             if (bi >= 0) {
@@ -988,7 +1005,7 @@ void App::drawUi() {
                 StarSystem& sys = *world_->system;
                 const Body& b = sys.bodies[i];
                 ImGui::TextColored(ImVec4(1, 0.86f, 0.4f, 1), "%s", b.name.c_str());
-                ImGui::Text("%s", b.type == BodyType::Star ? starKindName(b.star.kind) : bodyTypeName(b.type));
+                ImGui::Text("%s", b.type == BodyType::Star ? starKindName(b.star.kind) : kindName(b));
                 ImGui::TextWrapped("%s", bodyTypeDescription(b));
                 ImGui::Separator();
                 if (isCompactBody(b)) {
@@ -1019,6 +1036,22 @@ void App::drawUi() {
                     ImGui::Text("Class %s, %.0f K", b.star.spectralClass().c_str(), b.temperature);
                     ImGui::Text("Mass %.3g M_sun, radius %.3g R_sun", b.mass / M_SUN, b.radius / R_SUN);
                     ImGui::Text("Luminosity %.3g L_sun", b.luminosity / L_SUN);
+                } else if (b.small) {
+                    dvec3 ax = dvec3(b.shapeAxes) * (2.0 * b.radius / 1e3);
+                    if (b.lobe > 0) ImGui::Text("%.3g km across, two lobes", 2.0 * b.radius / 1e3 * 1.5);
+                    else ImGui::Text("%.3g x %.3g x %.3g km", ax.x, ax.y, ax.z);
+                    ImGui::TextUnformatted(b.stuff.c_str());
+                    if (!b.group.empty()) ImGui::TextUnformatted(b.group.c_str());
+                    double g = b.gm() / (b.radius * b.radius), vEsc = std::sqrt(2.0 * b.gm() / b.radius);
+                    ImGui::Text("Surface gravity %.2g g", g / 9.80665);
+                    ImGui::Text("Escape velocity %.3g m/s%s", vEsc, vEsc < 6.0 ? " (a jump would do)" : "");
+                    ImGui::Text("Sunlit ground %.0f K", 1.3 * 278.6 * std::pow(sys.irradiance(b.pos) / 1361.0, 0.25));
+                    ImGui::Text("%s once in %.1f h", b.tumblePeriod != 0 ? "Tumbles, turning" : "Turns", std::abs(b.rotPeriod) / 3600.0);
+                    if (b.type == BodyType::Comet) {
+                        double act = cometActivity(sys.irradiance(b.pos)), dSun = glm::length(b.pos - sys.bodies[0].pos);
+                        ImGui::Text("%s from the star, %s", formatDistance(dSun).c_str(), glm::dot(b.pos - sys.bodies[0].pos, b.vel - sys.bodies[0].vel) < 0 ? "coming in" : "going out");
+                        ImGui::TextUnformatted(act > 0.5 ? "Very active: long tails" : act > 0.05 ? "Active" : act > 0.002 ? "Waking up: faint coma" : "Asleep: too cold for its ice to boil off");
+                    }
                 } else {
                     if (b.mass > 0.1 * M_JUPITER) ImGui::Text("Mass %.3g M_jup, radius %.3g R_jup", b.mass / M_JUPITER, b.radius / R_JUPITER);
                     else ImGui::Text("Mass %.3g M_earth, radius %.0f km", b.mass / M_EARTH, b.radius / 1e3);
@@ -1040,7 +1073,8 @@ void App::drawUi() {
                         double M = (b.parent >= 0 ? sys.bodies[b.parent].mass : sys.bodies[0].mass) + b.mass;
                         double P = TAU * std::sqrt(a * a * a / (G * M));
                         ImGui::Text("Orbit: a = %s, e = %.4f", formatDistance(a).c_str(), e);
-                        if (P > 2 * DAY) ImGui::Text("Period %.2f days", P / DAY);
+                        if (P > 1000 * DAY) ImGui::Text("Period %.4g years", P / YEAR);
+                        else if (P > 2 * DAY) ImGui::Text("Period %.2f days", P / DAY);
                         else ImGui::Text("Period %.2f hours", P / 3600);
                     } else ImGui::TextColored(ImVec4(1, 0.5f, 0.4f, 1), "Unbound trajectory");
                 }
@@ -1110,24 +1144,8 @@ void App::drawUi() {
         ImGui::SetNextWindowSize(ImVec2(300, 260), ImGuiCond_Once);
         ImGui::SetNextWindowBgAlpha(0.55f);
         if (ImGui::Begin("System")) {
-            StarSystem& sys = *world_->system;
-            for (size_t i = 0; i < sys.bodies.size(); i++) {
-                const Body& b = sys.bodies[i];
-                if (!b.alive) continue;
-                ImGui::Indent(b.level * 12.0f);
-                bool selected = sel_.kind == Selection::BodyK && sel_.id == b.id;
-                char buf[160];
-                snprintf(buf, sizeof buf, "%s  (%s)##%zu", b.name.c_str(), b.type == BodyType::Star ? b.star.spectralClass().c_str() : bodyTypeName(b.type), i);
-                if (ImGui::Selectable(buf, selected)) {
-                    Selection s;
-                    s.kind = Selection::BodyK;
-                    s.id = b.id;
-                    s.body = (int)i;
-                    select(s);
-                }
-                if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0)) startGoto();
-                ImGui::Unindent(b.level * 12.0f);
-            }
+            if (ImGui::Button("System view (V)")) systemMap_.visible = true;
+            drawBodyList(false);
         }
         ImGui::End();
     }
@@ -1169,6 +1187,9 @@ void App::drawUi() {
                 systemRenderer_->planets()->lodPixels = 1000.0f / detail;
         }
         ImGui::Checkbox("Orbits (O)", &systemRenderer_->showOrbits);
+        ImGui::SameLine();
+        ImGui::Checkbox("Labels (L)", &showLabels_);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Names in the sky. The system view (V) has both");
         // Dead stars, near and far.
         auto jump = [&](const StarDesc& s) {
             Selection sl;
@@ -1199,6 +1220,7 @@ void App::drawUi() {
         ImGui::End();
     }
     drawMap();
+    drawSystemMap();
 
     if (showHelp_) {
         ImGui::Begin("Controls", &showHelp_, ImGuiWindowFlags_AlwaysAutoResize);
@@ -1220,10 +1242,123 @@ void App::drawUi() {
             "O                     toggle orbits\n"
             "N                     Newtonian ship mode (gravity, thrust, landing)\n"
             "K                     enter a circular orbit around the nearest body\n"
+            "V                     system view: orbits, moons, asteroids, comets\n"
             "M                     map of the selected (or nearest) world\n"
+            "L                     names of what is in the sky\n"
             "Tab                   hide UI, F12 screenshot, F5 reload shaders");
         ImGui::End();
     }
+}
+
+// Everything in the system by families. onMap: in the system view, which puts what is picked in its middle.
+void App::drawBodyList(bool onMap) {
+    StarSystem& sys = *world_->system;
+    auto row = [&](size_t i, float indent) {
+        const Body& b = sys.bodies[i];
+        ImGui::Indent(indent);
+        bool selected = sel_.kind == Selection::BodyK && sel_.id == b.id;
+        char buf[160];
+        snprintf(buf, sizeof buf, "%s  (%s)##%zu", b.name.c_str(), b.type == BodyType::Star ? b.star.spectralClass().c_str() : kindName(b), i);
+        if (ImGui::Selectable(buf, selected)) {
+            Selection s;
+            s.kind = Selection::BodyK;
+            s.id = b.id;
+            s.body = (int)i;
+            select(s);
+        }
+        if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0)) {
+            startGoto();
+            systemMap_.visible = false;
+        } else if (onMap && ImGui::IsItemClicked()) systemMap_.focus(b.id);
+        ImGui::Unindent(indent);
+    };
+    for (size_t i = 0; i < sys.bodies.size(); i++)
+        if (sys.bodies[i].alive && !sys.bodies[i].small) row(i, sys.bodies[i].level * 12.0f);
+    // The small ones by families, folded away.
+    std::vector<std::string> groups;
+    for (const Body& b : sys.bodies)
+        if (b.alive && b.small && std::find(groups.begin(), groups.end(), b.group) == groups.end()) groups.push_back(b.group);
+    std::stable_partition(groups.begin(), groups.end(), [](const std::string& g) { return g == "Comets"; });
+    if (!groups.empty()) ImGui::Separator();
+    for (const std::string& g : groups) {
+        int n = 0;
+        for (const Body& b : sys.bodies) n += b.alive && b.small && b.group == g;
+        std::string head = g.rfind("Moon of ", 0) == 0 ? "Small moons of " + g.substr(8) : g;
+        if (!ImGui::TreeNodeEx(g.c_str(), ImGuiTreeNodeFlags_SpanAvailWidth, "%s (%d)", head.c_str(), n)) continue;
+        for (size_t i = 0; i < sys.bodies.size(); i++)
+            if (sys.bodies[i].alive && sys.bodies[i].small && sys.bodies[i].group == g) row(i, 4.0f);
+        ImGui::TreePop();
+    }
+}
+
+void App::drawSystemMap() {
+if (!systemMap_.visible || !world_->system) return;
+    const StarSystem& sys = *world_->system;
+    SystemMap::Context c{&sys, world_->simTime, cam_.pos - sys.origin, sel_.kind == Selection::BodyK ? sel_.id : 0, formatTime(world_->simTime),
+                         [&] {
+                             if (ImGui::SmallButton("<<")) world_->timeWarp = std::max(world_->timeWarp / 10.0, 1e-6);
+                             ImGui::SameLine();
+                             if (ImGui::SmallButton(world_->paused ? "Play##t" : "Pause##t")) world_->paused = !world_->paused;
+                             ImGui::SameLine();
+                             if (ImGui::SmallButton(">>")) world_->timeWarp = std::min(world_->timeWarp * 10.0, 1e10);
+                             ImGui::SameLine();
+                             if (ImGui::SmallButton("1x")) world_->timeWarp = 1;
+                             ImGui::SameLine();
+                             ImGui::TextUnformatted(formatWarp(world_->timeWarp).c_str());
+                         },
+                         [&] { drawSystemSide(); }, [](double m) { return formatDistance(m); }};
+    SystemMap::Result res = systemMap_.draw(c);
+    if (res.select) {
+        int i = sys.findById(res.select);
+        if (i >= 0) {
+            Selection s;
+            s.kind = Selection::BodyK;
+            s.id = res.select;
+            s.body = i;
+            select(s);
+            if (res.visit) {
+                startGoto();
+                systemMap_.visible = false;
+            }
+        }
+    }
+}
+
+// Beside the system view: what is selected, and the list to select from.
+void App::drawSystemSide() {
+    const StarSystem& sys = *world_->system;
+    int i = sel_.kind == Selection::BodyK ? sys.findById(sel_.id) : -1;
+    if (i >= 0) {
+        const Body& b = sys.bodies[i];
+        ImGui::TextColored(ImVec4(1, 0.86f, 0.4f, 1), "%s", b.name.c_str());
+        ImGui::TextWrapped("%s", bodyTypeDescription(b));
+        if (b.small) ImGui::Text("%.3g km across", 2.0 * b.radius / 1e3);
+        else ImGui::Text("Radius %s", formatDistance(b.radius).c_str());
+        double a, e;
+        dvec3 peri, nrm;
+        if (i > 0 && sys.osculating(i, a, e, peri, nrm)) {
+            double M = (b.parent >= 0 ? sys.bodies[b.parent].mass : sys.bodies[0].mass) + b.mass, P = TAU * std::sqrt(a * a * a / (G * M));
+            ImGui::Text("Between %s and %s", formatDistance(a * (1 - e)).c_str(), formatDistance(a * (1 + e)).c_str());
+            if (P > 1000 * DAY) ImGui::Text("Once round in %.4g years", P / YEAR);
+            else if (P > 2 * DAY) ImGui::Text("Once round in %.4g days", P / DAY);
+            else ImGui::Text("Once round in %.3g hours", P / 3600);
+        } else if (i > 0) ImGui::TextUnformatted("On its way out: not bound");
+        if (ImGui::Button("Go there (G)")) {
+            startGoto();
+            systemMap_.visible = false;
+        }
+        if (WorldMap::mappable(b)) {
+            ImGui::SameLine();
+            if (ImGui::Button("Its map (M)")) {
+                toggleMap();
+                systemMap_.visible = false;
+            }
+        }
+        ImGui::Separator();
+    }
+    ImGui::BeginChild("##list");
+    drawBodyList(true);
+    ImGui::EndChild();
 }
 
 // The map of the selected world, or of the nearest one that has a surface.
@@ -1723,7 +1858,7 @@ void App::runScript() {
                             double sc = nw[k].x + nw[k].z * 3.0 + (kind == "anvil" ? nh[k].x + nh[k].z : 0.0f) + dd / 1e6; // least cloud and rain, then nearest
                             if (dd > 30000.0 && sc < bestS) { bestS = sc; bestD = dd; posB = dvec3(near[k]); }
                         }
-                        double ground = std::max(systemRenderer_->surfaceHeight(*world_, i, posB), 0.0);
+                        double ground = systemRenderer_->surfaceHeight(*world_, i, posB);
                         dquat q = b.orientation(world_->simTime);
                         dvec3 posW = q * posB;
                         cam_.pos = sys.bodyPos(i) + posW * (b.radius + ground + alt);
@@ -1847,7 +1982,7 @@ void App::runScript() {
                     if (score > best) { best = score; bd = d; }
                 }
                 dvec3 up = q * bd;
-                double h = std::max(systemRenderer_->surfaceHeight(*world_, i, bd), 0.0);
+                double h = systemRenderer_->surfaceHeight(*world_, i, bd);
                 cam_.pos = sys.bodyPos(i) + up * (b.radius + h + alt);
                 dvec3 toSun = glm::normalize(sunDir - up * glm::dot(sunDir, up));
                 dvec3 side = glm::cross(toSun, up);
@@ -2137,6 +2272,31 @@ void App::runScript() {
                 ss >> map_.view;
                 if (ss >> zoom >> lat >> lon) mapLook_ = {zoom, lat, lon}, mapLookIn_ = 2;
             }
+        } else if (cmd == "system") {
+            // system <on|off|whole|true|even> | system focus <body> [span AU] | system tilt <yaw> <pitch>: the system view
+            std::string what;
+            ss >> what;
+            if (what == "off") systemMap_.visible = false;
+            else if (world_->system) {
+                systemMap_.visible = true;
+                double x = 0, y = 0;
+                if (what == "whole") systemMap_.whole();
+                else if (what == "true" || what == "even") systemMap_.even = what == "even", systemMap_.whole();
+                else if (what == "focus" && ss >> x) {
+                    int i = std::clamp((int)x, 0, (int)world_->system->bodies.size() - 1);
+                    ss >> y;
+                    Selection s;
+                    s.kind = Selection::BodyK;
+                    s.id = world_->system->bodies[i].id;
+                    s.body = i;
+                    select(s);
+                    systemMap_.focus(s.id, y * AU);
+                } else if (what == "tilt" && ss >> x >> y) systemMap_.tilt(x, y);
+            }
+        } else if (cmd == "labels") {
+            int u;
+            ss >> u;
+            showLabels_ = u != 0;
         } else if (cmd == "cursor") {
             // cursor <x> <y> [click|double]: point at a place of the window's interface (for tests;
             // the real mouse is left alone, but takes over when it moves)
@@ -2453,7 +2613,7 @@ void App::runScript() {
                 }
                 LOGI("stormaim: %s storm, age %.2f, power %.2f, tower %.1f km across, lat %.2f lon %.2f", best->stage(world_->simTime), best->age(world_->simTime), best->power,
                      2.0 * best->look(world_->simTime).radius / 1000.0, std::asin(at.z) * 180.0 / PI, std::atan2(at.y, at.x) * 180.0 / PI);
-                double ground = std::max(systemRenderer_->surfaceHeight(*world_, bi, pos), 0.0), p = pitch * PI / 180.0;
+                double ground = systemRenderer_->surfaceHeight(*world_, bi, pos), p = pitch * PI / 180.0;
                 dvec3 up = q * pos, look = q * glm::normalize(at - pos * glm::dot(at, pos));
                 cam_.pos = world_->system->bodyPos(bi) + up * (b.radius + ground + alt);
                 lookAt(look * std::cos(p) + up * std::sin(p), &up);
@@ -2486,7 +2646,7 @@ void App::runScript() {
                     dvec3 s = glm::normalize(sunB - w.dirB * glm::dot(sunB, w.dirB));
                     dvec3 at = glm::normalize(w.dirB + s * (dist / b.radius));
                     dquat q = b.orientation(world_->simTime);
-                    double h = std::max(systemRenderer_->surfaceHeight(*world_, i, at), 0.0);
+                    double h = systemRenderer_->surfaceHeight(*world_, i, at);
                     dvec3 up = q * at;
                     cam_.pos = sys.bodyPos(i) + up * (b.radius + h + alt);
                     dvec3 look = q * (w.dirB * (w.foot + w.height * 0.4)) - up * (b.radius + h + alt);
@@ -2673,7 +2833,7 @@ void App::runScript() {
                 } else if (kind == "windward" || kind == "peak") side = -side;
                 dvec3 pos = glm::normalize(top + side * (dist / b.radius)), look = glm::normalize(top - pos * glm::dot(top, pos));
                 if (dist < 1.0) look = side;
-                double ground = std::max(systemRenderer_->surfaceHeight(*world_, i, pos), 0.0);
+                double ground = systemRenderer_->surfaceHeight(*world_, i, pos);
                 LOGI("oroview %s: summit or valley at %.0f m, camera ground at %.0f m, cloud base %.0f m, air risen %.0f sunk %.0f m, humidity %.0f%%, cover %.2f, wind %.0f m/s", kind.c_str(),
                      std::abs(hTop), ground, mac->cloudBaseR(top, b.radius, b.atm.cloudHeight) - b.radius, air[at].past.x, air[at].past.y, air[at].air.y * 100.0, w[at].x, glm::length(wd));
                 dvec3 up = q * pos;
@@ -2767,6 +2927,73 @@ void App::runScript() {
                 script_.clear();
                 script_.push_back("quit");
             }
+        } else if (cmd == "cometview") {
+            // cometview <body> <distance km> <angle from the star deg> <roll deg>: look at a comet from so far
+            // away; 0: from the star's side, 90: from the side, 180: against the light
+            int i;
+            double km, ang, roll;
+            ss >> i >> km >> ang >> roll;
+            if (world_->system && i >= 0 && i < (int)world_->system->bodies.size()) {
+                StarSystem& sys = *world_->system;
+                const Body& b = sys.bodies[i];
+                dvec3 sun(1, 0, 0);
+                sys.irradiance(b.pos, &sun);
+                // (Seen from above its orbit when the roll is 0.)
+                dvec3 n = glm::cross(b.pos - sys.bodies[0].pos, b.vel - sys.bodies[0].vel);
+                n = glm::normalize(n - sun * glm::dot(n, sun));
+                dvec3 e = glm::cross(sun, n), side = n * std::cos(roll * PI / 180.0) + e * std::sin(roll * PI / 180.0);
+                dvec3 from = sun * std::cos(ang * PI / 180.0) + side * std::sin(ang * PI / 180.0);
+                cam_.pos = sys.bodyPos(i) + from * km * 1000.0;
+                // The tail to the right.
+                dvec3 up = glm::cross(-sun, from);
+                if (glm::length(up) < 0.05) up = n;
+                lookAt(-from, &up);
+                attachToBody(i);
+                LOGI("cometview %s: %.3f AU from the star, activity %.3f", b.name.c_str(), glm::length(b.pos - sys.bodies[0].pos) / AU, cometActivity(sys.irradiance(b.pos)) * b.active);
+            }
+        } else if (cmd == "skyview") {
+            // skyview <body> <target body> <altitude m> [pitch deg]: stand where the target is up in the night sky, and look at it
+            int i, j;
+            double alt, above = 22.0;
+            ss >> i >> j >> alt >> above;
+            if (world_->system && std::max(i, j) < (int)world_->system->bodies.size()) {
+                StarSystem& sys = *world_->system;
+                const Body& b = sys.bodies[i];
+                dvec3 T = glm::normalize(sys.bodies[j].pos - b.pos), sun(1, 0, 0);
+                sys.irradiance(b.pos, &sun);
+                dvec3 away = -(sun - T * glm::dot(sun, T));
+                away = glm::normalize(away);
+                double h = above * PI / 180.0;
+                dvec3 up = T * std::sin(h) + away * std::cos(h);
+                double ground = systemRenderer_->surfaceHeight(*world_, i, glm::inverse(b.orientation(world_->simTime)) * up);
+                cam_.pos = sys.bodyPos(i) + up * (b.radius + ground + alt);
+                lookAt(T, &up);
+                attachToBody(i);
+                LOGI("skyview: day %.0f, target %.0f deg up, sun %.0f deg, %.2f AU away, activity %.3f", world_->simTime / DAY, above, std::asin(glm::dot(up, sun)) * 180.0 / PI, glm::length(sys.bodies[j].pos - b.pos) / AU,
+                     cometActivity(sys.irradiance(sys.bodies[j].pos)) * sys.bodies[j].active);
+            }
+        } else if (cmd == "findsmall") {
+            // findsmall <moon|inner|belt|trojan|stray|distant|comet|longcomet> <k>: the k-th largest small body
+            // of a kind in this system (then: found <command with @>)
+            std::string kind;
+            int k = 0;
+            ss >> kind >> k;
+            SmallKind want = kind == "moon" ? SmallKind::IrregularMoon : kind == "inner" ? SmallKind::InnerMoon : kind == "belt" ? SmallKind::Belt : kind == "trojan" ? SmallKind::Trojan
+                             : kind == "stray" ? SmallKind::Stray : kind == "distant" ? SmallKind::Distant : kind == "longcomet" ? SmallKind::LongComet : SmallKind::Comet;
+            std::vector<int> list;
+            if (world_->system)
+                for (size_t i = 0; i < world_->system->bodies.size(); i++)
+                    if (const Body& b = world_->system->bodies[i]; b.alive && b.smallKind == want) list.push_back((int)i);
+            std::stable_sort(list.begin(), list.end(), [&](int a, int b) { return world_->system->bodies[a].radius > world_->system->bodies[b].radius; });
+            foundWorld_ = k < (int)list.size() ? list[k] : -1;
+            if (foundWorld_ < 0) {
+                LOGE("FAIL: findsmall: only %zu of that kind here", list.size());
+                script_.clear();
+                script_.push_back("quit");
+            } else {
+                const Body& b = world_->system->bodies[foundWorld_];
+                LOGI("findsmall %s: body %d, %s, radius %.2f km, a %.3f AU, e %.3f, %s", kind.c_str(), foundWorld_, b.name.c_str(), b.radius / 1e3, b.sma / AU, b.ecc, b.stuff.c_str());
+            }
         } else if (cmd == "found") {
             // found <command...>: the command with every @ replaced by the body findworld came upon
             std::string rest;
@@ -2810,7 +3037,7 @@ void App::runScript() {
                     double oa = 0, oe = -1;
                     dvec3 pp, nn;
                     if (i > 0 && b.alive && !sys.osculating((int)i, oa, oe, pp, nn)) oe = 9;
-                    LOGI("  [%zu] %-22s %-18s r=%.0f km m=%.3g ME a0=%.3g AU now a=%.4g AU e=%.3f%s", i, b.name.c_str(), bodyTypeName(b.type),
+                    LOGI("  [%zu] %-22s %-18s r=%.0f km m=%.3g ME a0=%.3g AU now a=%.4g AU e=%.3f%s", i, b.name.c_str(), kindName(b),
                          b.radius / 1e3, b.mass / M_EARTH, b.sma / AU, oa / AU, oe, b.alive ? "" : " (merged)");
                 }
             }
