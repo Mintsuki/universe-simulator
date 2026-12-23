@@ -51,8 +51,10 @@ float cloudDensityAt(vec3 pw, float viewDist) {
     if (uOpaqueDeck == 1) return 1.0;
     float near = 1.0 - smoothstep(30000.0, 600000.0, viewDist);
     float near2 = 1.0 - smoothstep(5000.0, 60000.0, viewDist);
-    float det = texture(uNoise3D, pb / 30000.0).r * 0.55 + texture(uNoise3D, pb / 7000.0).g * 0.3 +
-                texture(uNoise3D, pb / 1800.0).b * 0.15 * near2;
+    float foot = viewDist * 0.0013 * 128.0;
+    float det = textureLod(uNoise3D, pb / 30000.0, max(log2(foot / 30000.0), 0.0)).r * 0.55 +
+                textureLod(uNoise3D, pb / 7000.0, max(log2(foot / 7000.0), 0.0)).g * 0.3 +
+                textureLod(uNoise3D, pb / 1800.0, max(log2(foot / 1800.0), 0.0)).b * 0.15 * near2;
     float c = base + (det - 0.5) * 0.6 * near;
     return smoothstep(0.32, 0.7, c);
 }

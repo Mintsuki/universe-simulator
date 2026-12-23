@@ -675,7 +675,7 @@ void PlanetRenderer::renderBody(Renderer& r, const FrameView& v, const StarSyste
     poolN_.bind(2);
     poolM_.bind(3);
     poolM2_.bind(4);
-    r.noise3D().bind(5);
+    r.noise3DMip().bind(5);
     if (pg.cloudsReady) pg.cloudTex().bind(6);
     if (pg.lutReady) pg.lut.bind(7);
     setAtmoUniforms(terrain_, b);
@@ -1315,7 +1315,7 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
         atmo_.set("uClouds", 6);
         if (clouds) pg.cloudTex().bind(6);
         atmo_.set("uNoise3D", 5);
-        r.noise3D().bind(5);
+        r.noise3DMip().bind(5);
         atmo_.set("uTime", (float)std::fmod(simTime, 10000.0));
         atmo_.set("uSteps", 32);
         atmo_.set("uAtmoDebug", getenv("ATMO_ONLY") ? 1 : 0);

@@ -31,6 +31,7 @@ bool Renderer::init() {
     ok &= upsample_.loadGraphics("post/fullscreen.vert", "post/upsample.frag");
     ok &= luminance_.loadGraphics("post/fullscreen.vert", "post/luminance.frag");
     ok &= tonemap_.loadGraphics("post/fullscreen.vert", "post/tonemap.frag");
+    ok &= fxaa_.loadGraphics("post/fullscreen.vert", "post/fxaa.frag");
     glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
     glEnable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
     glEnable(GL_PROGRAM_POINT_SIZE);
@@ -54,6 +55,7 @@ void Renderer::reloadShaders() {
     upsample_.reload();
     luminance_.reload();
     tonemap_.reload();
+    fxaa_.reload();
 }
 
 void Renderer::buildNoise3D() {
@@ -87,6 +89,9 @@ void Renderer::buildNoise3D() {
     });
     noise3D_.create3D(N, N, N, GL_RGBA8);
     glTexSubImage3D(GL_TEXTURE_3D, 0, 0, 0, 0, N, N, N, GL_RGBA, GL_UNSIGNED_BYTE, data.data());
+    noise3DMip_.create3D(N, N, N, GL_RGBA8, 8);
+    glTexSubImage3D(GL_TEXTURE_3D, 0, 0, 0, 0, N, N, N, GL_RGBA, GL_UNSIGNED_BYTE, data.data());
+    glGenerateMipmap(GL_TEXTURE_3D);
 }
 
 void Renderer::resize(int w, int h) {
@@ -109,6 +114,11 @@ void Renderer::resize(int w, int h) {
     depthCopyFbo_.attach(GL_DEPTH_ATTACHMENT, depthCopy_);
     glDrawBuffer(GL_NONE);
     depthCopyFbo_.complete();
+
+    ldr_.create2D(w, h, GL_RGBA8);
+    ldrFbo_.create();
+    ldrFbo_.attach(GL_COLOR_ATTACHMENT0, ldr_);
+    ldrFbo_.complete();
 
     bloom_.clear();
     bloomFbo_.clear();
@@ -311,15 +321,26 @@ void Renderer::endScene() {
     }
     glDisable(GL_BLEND);
 
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    ldrFbo_.bind();
     glViewport(0, 0, w_, h_);
     tonemap_.use();
+    tonemap_.set("uWhiteBalance", whiteBalance);
     tonemap_.set("uScene", 0);
     tonemap_.set("uBloom", 1);
     tonemap_.set("uBloomStrength", bloomStrength);
     tonemap_.set("uSaturation", saturation);
     hdrColor_.bind(0);
     bloom_[0].bind(1);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, w_, h_);
+    fxaa_.use();
+    fxaa_.set("uSrc", 0);
+    fxaa_.set("uDepth", 1);
+    fxaa_.set("uSharpen", sharpen);
+    ldr_.bind(0);
+    hdrDepth_.bind(1);
     glDrawArrays(GL_TRIANGLES, 0, 3);
     glActiveTexture(GL_TEXTURE0);
 }

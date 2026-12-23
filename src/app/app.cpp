@@ -1725,11 +1725,49 @@ int App::run() {
             // Incident metering only inside a system's sunlit neighbourhood.
             double E = world_->system ? world_->system->irradiance(cam_.pos - world_->system->origin) : 0.0;
             renderer_.incidentIrradiance = E > 0.05 ? E * W_TO_SCENE : 0.0;
+            // Eyes adapt to the colour of the light: mostly balance out the tint of
+            // the star lighting the scene, so an orange dwarf's overcast is grey
+            // rather than brown, but keep a hint of it.
+            renderer_.whiteBalance = vec3(1.0f);
+            if (E > 0.05) {
+                StarSystem& sys = *world_->system;
+                double best = 0.0;
+                vec3 c(1.0f);
+                for (size_t i = 0; i < sys.bodies.size(); i++) {
+                    const Body& b = sys.bodies[i];
+                    if (!b.alive || b.type != BodyType::Star) continue;
+                    double f = b.luminosity / std::max(glm::length2(sys.bodyPos((int)i) - cam_.pos), 1.0);
+                    if (f > best) {
+                        best = f;
+                        c = blackbodyColor(b.temperature);
+                    }
+                }
+                const vec3 lum(0.2126f, 0.7152f, 0.0722f);
+                vec3 white = glm::mix(vec3(1.0f), c, 0.7f * (float)smoothstepd(0.05, 5.0, E));
+                renderer_.whiteBalance = glm::dot(white, lum) / white;
+            }
         }
         renderer_.beginScene(v);
         galaxyRenderer_.render(renderer_, v, world_->universe, world_->host ? &*world_->host : nullptr);
         // Stars fade when the eye adapts to bright surroundings, but some stay visible.
         float adapt = (float)std::clamp(std::pow(renderer_.exposure() / 1e-3, 0.25), 0.03, 1.0);
+        // And they drown in a daylit sky.
+        if (world_->system) {
+            StarSystem& sys = *world_->system;
+            for (size_t i = 0; i < sys.bodies.size(); i++) {
+                const Body& b = sys.bodies[i];
+                if (!b.alive || !b.atm.present) continue;
+                dvec3 rel = cam_.pos - sys.bodyPos((int)i);
+                double alt = glm::length(rel) - b.radius;
+                if (alt > b.atm.height) continue;
+                dvec3 sun;
+                double E = sys.irradiance(b.pos, &sun) * W_TO_SCENE;
+                double thick = std::clamp((b.atm.rayleigh.b * b.atm.scaleHeightR + b.atm.mie.g * b.atm.scaleHeightM) * 4.0, 0.0, 1.0);
+                double sky = E * renderer_.exposure() * 0.1 * thick * std::exp(-std::max(alt, 0.0) / b.atm.scaleHeightR) *
+                             smoothstepd(-0.14, 0.12, glm::dot(glm::normalize(rel), sun));
+                adapt *= (float)std::exp(-40.0 * sky);
+            }
+        }
         starRenderer_.render(renderer_, v, world_->stars, starBrightness_ * adapt, world_->system ? 0.02 : 0.0);
         systemRenderer_->render(renderer_, v, *world_, sel_.kind == Selection::BodyK && world_->system ? world_->system->findById(sel_.id) : -1);
         systemRenderer_->renderPost(renderer_, v, *world_);

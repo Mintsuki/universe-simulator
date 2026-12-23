@@ -41,8 +41,12 @@ public:
     float bloomStrength = 0.06f;
     double incidentIrradiance = 0.0; // star irradiance at the camera, scene units (0 = none)
     float saturation = 1.0f;
+    vec3 whiteBalance{1.0f};     // gains adapting to the local star's colour
+    float sharpen = 0.35f;
 
     const Texture& noise3D() const { return noise3D_; }
+    // The same with mipmaps, for shaders that sample with an explicit footprint.
+    const Texture& noise3DMip() const { return noise3DMip_; }
     const Texture& sceneColor() const { return hdrColor_; }
     const Texture& sceneDepth() const { return hdrDepth_; }
     GLuint sceneFbo() const { return hdrFbo_.id; }
@@ -68,8 +72,10 @@ private:
     Framebuffer lumFbo_;
     GLuint lumPbo_[3] = {0, 0, 0};
     uint32_t lumFrame_ = 0;
-    Shader downsample_, upsample_, luminance_, tonemap_;
-    Texture noise3D_;
+    Shader downsample_, upsample_, luminance_, tonemap_, fxaa_;
+    Texture ldr_;          // tone-mapped image, luma in alpha
+    Framebuffer ldrFbo_;
+    Texture noise3D_, noise3DMip_;
     float exposure_ = 1e-2f;
     double lastTime_ = 0;
     double dt_ = 0.016;

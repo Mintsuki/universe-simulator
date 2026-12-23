@@ -46,11 +46,17 @@ uniform int uDebug;
 uniform int uFlashCount;  // lightning lighting up the landscape
 uniform vec4 uFlashes[8]; // xyz body-frame position (m), w irradiance right below (scene units)
 
-float tn(vec3 p) { return texture(uNoise3D, p).r; }
+// Pixel footprint on the ground (m): picks the noise mip level, so detail fades
+// into its average with distance instead of turning into static.
+float gFoot = 0.0;
 
-// Seamless detail noise around the camera: L metres per lattice cell.
-float dnoise(vec3 np, float L) { return texture(uNoise3D, np / (L * 16.0)).r; }
-vec3 dnoise3(vec3 np, float L) { return texture(uNoise3D, np / (L * 16.0)).rgb; }
+// Noise tiling every `period` metres (16 lattice cells).
+float tn(vec3 p, float period) { return textureLod(uNoise3D, p / period, max(log2(gFoot * 128.0 / period), 0.0)).r; }
+
+// Seamless detail noise around the camera: L metres per lattice cell. (L must be
+// a power of two up to 64: the coordinates wrap every 1024 m.)
+float dnoise(vec3 np, float L) { return textureLod(uNoise3D, np / (L * 16.0), max(log2(gFoot * 8.0 / L), 0.0)).r; }
+vec3 dnoise3(vec3 np, float L) { return textureLod(uNoise3D, np / (L * 16.0), max(log2(gFoot * 8.0 / L), 0.0)).rgb; }
 
 vec3 landAlbedo(float temp, float moist, float extra, float crater, float wet, float sand, float slope, float h,
                 float rough, vec3 np, float dist, vec3 up, vec3 pa, float steep, float volc, float cls) {
@@ -66,8 +72,8 @@ vec3 landAlbedo(float temp, float moist, float extra, float crater, float wet, f
         vec3 soil = mix(uRock * 1.05 + vec3(0.04, 0.03, 0.0), uSand, desert);
         c = mix(rock, soil, 0.6);
         // Landscape patchiness at several scales (fields, woods, bare ground).
-        float big = tn(pa / 70000.0);
-        float med = mix(tn(pa / 9000.0 + 3.1), 0.5, smoothstep(1.5e5, 1.2e6, dist));
+        float big = tn(pa, 70000.0);
+        float med = mix(tn(pa + 27900.0, 9000.0), 0.5, smoothstep(1.5e5, 1.2e6, dist));
         float patchV = (big - 0.5) * 0.9 + (med - 0.5) * 0.7 + (coarse - 0.5) * 0.6 + (mid - 0.5) * 0.4;
         c *= 0.85 + patchV * 0.4;
         if (uLife == 1) {
@@ -101,9 +107,9 @@ vec3 landAlbedo(float temp, float moist, float extra, float crater, float wet, f
         c = mix(rock, uRock2 * (0.9 + var * 0.3), extra);
         c *= 1.0 + crater * 0.25;
     } else if (uType == 8) { // volcanic
-        float sulf = smoothstep(0.35, 0.65, n1 * 0.6 + tn(pa / 90000.0) * 0.6);
+        float sulf = smoothstep(0.35, 0.65, n1 * 0.6 + tn(pa, 90000.0) * 0.6);
         c = mix(uRock, uRock2, sulf * 0.7);
-        c = mix(c, uSand, smoothstep(0.6, 0.8, tn(pa / 30000.0 + 3.0)) * 0.6);
+        c = mix(c, uSand, smoothstep(0.6, 0.8, tn(pa + 90000.0, 30000.0)) * 0.6);
         c = mix(c, vec3(0.05, 0.04, 0.035), smoothstep(0.3, 0.6, extra));
     } else if (uType == 9) { // lava world crust
         c = rock * (0.8 + var * 0.4);
@@ -162,6 +168,8 @@ vec3 landAlbedo(float temp, float moist, float extra, float crater, float wet, f
 }
 
 void main() {
+    vec3 dpx = dFdx(vBodyRel), dpy = dFdy(vBodyRel);
+    gFoot = sqrt(length(dpx) * length(dpy)); // between the long and short axes at grazing angles
     vec3 uvl = vTex;
     vec4 P = texture(uPoolP, uvl);
     float h = P.w;
@@ -256,11 +264,11 @@ void main() {
                 float ph0 = fract(uTime / T), ph1 = fract(uTime / T + 0.5);
                 float bw = 1.0 - abs(ph0 * 2.0 - 1.0);
                 vec3 o0 = flow * speed * T * ph0, o1 = flow * speed * T * ph1;
-                vec3 w0 = (dnoise3(np - o0, 4.0) - 0.5) * 0.7 + (dnoise3(np - o0 * 1.3, 1.5) - 0.5) * 0.3;
-                vec3 w1 = (dnoise3(np - o1 + 7.3, 4.0) - 0.5) * 0.7 + (dnoise3(np - o1 * 1.3 + 7.3, 1.5) - 0.5) * 0.3;
+                vec3 w0 = (dnoise3(np - o0, 4.0) - 0.5) * 0.7 + (dnoise3(np - o0 * 1.3, 1.0) - 0.5) * 0.3;
+                vec3 w1 = (dnoise3(np - o1 + 7.3, 4.0) - 0.5) * 0.7 + (dnoise3(np - o1 * 1.3 + 7.3, 1.0) - 0.5) * 0.3;
                 w = mix(w1, w0, bw);
                 // Foam streaks along the current, white water on rapids.
-                float f0 = dnoise(np - o0 * 1.1, 2.5), f1 = dnoise(np - o1 * 1.1 + 3.1, 2.5);
+                float f0 = dnoise(np - o0 * 1.1, 2.0), f1 = dnoise(np - o1 * 1.1 + 3.1, 2.0);
                 float streak = mix(f1, f0, bw);
                 float rapids = smoothstep(0.004, 0.03, slope);
                 riverFoam = smoothstep(0.62 - 0.25 * rapids, 0.9, streak) * (0.25 + 0.75 * rapids) * wf;
@@ -285,9 +293,9 @@ void main() {
         float ice = (uLiquid == 1 || uLiquid == 2) ? smoothstep(-1.0, -4.0, temp) : 0.0;
         if (uLiquid == 3) {
             // Molten rock: dark crust floating on glowing lava.
-            float crust = smoothstep(0.45, 0.6, dnoise(np, 64.0) * 0.6 + tn(posAbs / 20000.0) * 0.6);
+            float crust = smoothstep(0.45, 0.6, dnoise(np, 64.0) * 0.6 + tn(posAbs, 20000.0) * 0.6);
             crust = mix(crust, 0.55, smoothstep(4e4, 4e5, dist)); // filter sub-pixel detail
-            vec3 hot = vec3(1.0, 0.36, 0.06) * (0.6 + tn(posAbs / 3000.0 + uTime * 0.001));
+            vec3 hot = vec3(1.0, 0.36, 0.06) * (0.6 + tn(posAbs + uTime * 3.0, 3000.0));
             emissive = hot * (1.0 - crust) * uLavaRadiance;
             base = mix(vec3(0.05), vec3(0.09, 0.07, 0.06), crust);
             fres *= 0.3;
@@ -322,10 +330,10 @@ void main() {
         color = alb / PI * (E * ndl + flash) + alb * amb;
         if (uType == 8 || uType == 9) {
             // Glowing volcanic vents and lava flows.
-            float vent = uType == 8 ? smoothstep(0.55, 0.9, extra) * smoothstep(0.55, 0.75, tn(posAbs / 15000.0)) : 0.0;
+            float vent = uType == 8 ? smoothstep(0.55, 0.9, extra) * smoothstep(0.55, 0.75, tn(posAbs, 15000.0)) : 0.0;
             float cracks = 0.0;
             if (uType == 9) {
-                float n = tn(posAbs / 6000.0 + 7.0);
+                float n = tn(posAbs + 42000.0, 6000.0);
                 cracks = smoothstep(0.03, 0.0, abs(n - 0.5)) * 0.8;
                 cracks = mix(cracks, 0.08, smoothstep(2e4, 2e5, dist));
             }

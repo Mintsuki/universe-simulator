@@ -328,7 +328,15 @@ void SystemRenderer::render(Renderer& r, const FrameView& v, World& w, int selec
         std::vector<float> verts;
         struct Draw { int first, count; vec4 color; };
         std::vector<Draw> draws;
-        const int SEG = 256;
+        const int SEG = 384;
+        // Out of the way down on a surface and in low orbit.
+        float nearFade = 1.0f;
+        for (size_t i = 0; i < sys.bodies.size(); i++) {
+            const Body& b = sys.bodies[i];
+            if (!b.alive || b.type == BodyType::Star) continue;
+            double alt = glm::length(sys.bodyPos((int)i) - v.camPos) / b.radius - 1.0;
+            nearFade = std::min(nearFade, (float)smoothstepd(0.15, 0.8, alt));
+        }
         for (size_t i = 0; i < sys.bodies.size(); i++) {
             const Body& b = sys.bodies[i];
             if (!b.alive || (b.type == BodyType::Star && i == 0)) continue;
@@ -346,17 +354,22 @@ void SystemRenderer::render(Renderer& r, const FrameView& v, World& w, int selec
             }
             double dist = std::max(glm::length(center) - a, a * 0.05);
             double orbitPx = a / dist / pxAngle;
-            float fade = (float)std::clamp((orbitPx - 8.0) / 30.0, 0.0, 1.0);
+            float fade = (float)std::clamp((orbitPx - 8.0) / 30.0, 0.0, 1.0) * nearFade;
             if (fade <= 0.0f) continue;
             dvec3 q = glm::cross(nrm, peri);
             double p = a * (1.0 - e * e);
             Draw dr{(int)(verts.size() / 4), SEG + 1, vec4(0)};
+            // Points crowd towards the body (so the line really passes through it
+            // even seen from close by), and the line fades out around it.
+            dvec3 bodyRel = sys.bodyPos((int)i) - v.camPos;
+            double thB = std::atan2(glm::dot(bodyRel - center, q), glm::dot(bodyRel - center, peri));
             for (int k = 0; k <= SEG; k++) {
-                double th = TAU * k / SEG;
+                double u = 2.0 * k / SEG - 1.0;
+                double th = thB + PI * u * (0.02 + 0.98 * u * u);
                 double rr = p / (1.0 + e * std::cos(th));
                 dvec3 pt = center + (peri * std::cos(th) + q * std::sin(th)) * rr;
                 vec3 f = toF(pt);
-                verts.insert(verts.end(), {f.x, f.y, f.z, 1.0f});
+                verts.insert(verts.end(), {f.x, f.y, f.z, (float)smoothstepd(2.0, 12.0, glm::length(pt - bodyRel) / b.radius)});
             }
             bool sel = (int)i == selectedBody;
             vec3 col = sel ? vec3(1.0f, 0.85f, 0.3f) : (b.level <= 1 ? vec3(0.35f, 0.6f, 1.0f) : vec3(0.6f, 0.6f, 0.65f));
