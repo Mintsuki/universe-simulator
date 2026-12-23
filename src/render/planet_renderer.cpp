@@ -189,11 +189,13 @@ void PlanetRenderer::scheduleMacros() {
         }
     }
     // Start the most important pending ones (largest on screen).
-    while (activeJobs_ < 2) {
+    // (Small bodies are quickly done, and need not wait for two planets to finish.)
+    while (activeJobs_ < 4) {
         PlanetGpu* best = nullptr;
         for (auto& [id, pg] : planets_) {
             if (pg->macro || pg->job || !isRocky(pg->body.type)) continue;
             if (frame_ - pg->lastFrame > 2) continue;
+            if (activeJobs_ >= 2 && !pg->body.small) continue;
             if (!best || pg->priority > best->priority) best = pg.get();
         }
         if (!best) break;
@@ -601,7 +603,7 @@ void PlanetRenderer::updateShadows(Renderer& r, const FrameView& v, PlanetGpu& p
     cascadeCount_ = 0;
     if (D > R * 6.0 || !terrainShadows) return;
     dvec3 n = camBody / D;
-    double ground = std::max((double)surfaceHeight(b, n), 0.0);
+    double ground = surfaceHeight(b, n);
     double alt = std::max(D - R - ground, 0.0);
     dvec3 ahead = fwdB - n * glm::dot(fwdB, n);
     double al = glm::length(ahead);
@@ -926,7 +928,7 @@ void PlanetRenderer::renderBody(Renderer& r, const FrameView& v, const StarSyste
     double R = b.radius;
     // Horizon occluder: a sphere certainly inside the rendered surface (water
     // counts as surface), with an allowance for detail noise below the macro map.
-    const double Rocc = R + std::min((double)m.minSurf, (double)m.maxH) - 1500.0;
+    const double Rocc = R + std::min((double)m.minSurf, (double)m.maxH) - std::min(1500.0, 0.05 * R);
     double pxAngle = 2.0 * std::tan(v.fovY * 0.5) / v.height;
     int maxLevel = (int)std::ceil(std::log2(PI * R / (2.0 * 64.0 * 0.6)));
     maxLevel = std::clamp(maxLevel, 4, 22);
@@ -1117,7 +1119,8 @@ void PlanetRenderer::renderBody(Renderer& r, const FrameView& v, const StarSyste
     terrain_.set("uCamBody", vec3(camBody));
     dvec3 cm = glm::mod(camBody, dvec3(1024.0));
     terrain_.set("uCamMod", vec3(cm));
-    terrain_.set("uType", (int)b.type);
+    terrain_.set("uType", surfaceType(b.type));
+    terrain_.set("uLump", b.small ? 1 : 0);
     terrain_.set("uLiquid", b.surf.liquid != 0 && b.surf.waterFraction > 0 ? b.surf.liquid : 0);
     terrain_.set("uLife", b.surf.life ? 1 : 0);
     terrain_.set("uIceCap", b.surf.iceCap);

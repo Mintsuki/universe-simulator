@@ -1,4 +1,5 @@
 #include "system/system.h"
+#include "system/small_bodies.h"
 #include "system/compact.h"
 #include "universe/names.h"
 #include "core/rng.h"
@@ -20,6 +21,8 @@ const char* bodyTypeName(BodyType t) {
     case BodyType::Volcanic: return "Volcanic world";
     case BodyType::Lava: return "Lava world";
     case BodyType::Venusian: return "Greenhouse world";
+    case BodyType::Asteroid: return "Asteroid";
+    case BodyType::Comet: return "Comet";
     case BodyType::Titan: return "Hydrocarbon world";
     default: return "Body";
     }
@@ -48,6 +51,17 @@ const char* bodyTypeDescription(const Body& b) {
     case BodyType::Desert: return "Dry world of dust, dunes and ancient river beds";
     case BodyType::Ice: return "Frozen world with a cracked ice crust";
     case BodyType::Barren: return "Airless, heavily cratered rock";
+    case BodyType::Asteroid:
+        switch (b.smallKind) {
+        case SmallKind::IrregularMoon: return "Irregular moon, caught in passing long ago";
+        case SmallKind::InnerMoon: return "Small moon close to its planet";
+        case SmallKind::Trojan: return "Asteroid sharing the orbit of a giant planet";
+        case SmallKind::Stray: return "Asteroid on an orbit that crosses those of planets";
+        case SmallKind::Distant: return "Icy body beyond the planets, left over from their making";
+        default: return "Asteroid, a piece left over from the making of the planets";
+        }
+    case BodyType::Comet:
+        return b.smallKind == SmallKind::LongComet ? "Comet from the far edge of the system" : "Comet that comes back every few years";
     case BodyType::Volcanic: return "Tidally heated world covered in sulfur and lava flows";
     case BodyType::Lava: return "Molten surface under a scorching sun";
     case BodyType::Venusian: return "Runaway greenhouse under an opaque cloud deck";
@@ -58,7 +72,9 @@ const char* bodyTypeDescription(const Body& b) {
 
 dquat Body::orientation(double t) const {
     double ang = std::fmod(TAU * t / rotPeriod, TAU) + rotPhase;
-    return axisFrame * glm::angleAxis(ang, dvec3(0, 0, 1));
+    dquat q = axisFrame * glm::angleAxis(ang, dvec3(0, 0, 1));
+    if (tumblePeriod != 0) q = glm::angleAxis(std::fmod(TAU * t / tumblePeriod, TAU), tumbleAxis) * q;
+    return q;
 }
 
 static dquat randomQuat(Rng& r) {
@@ -740,6 +756,7 @@ std::unique_ptr<StarSystem> StarSystem::generate(const StarDesc& s, const BigPos
     for (auto& b : sys->bodies) {
         b.vel -= p / M;
     }
+    if (!super) addSmallBodies(*sys, SmallSetup{frost, totalLum, totalStarMass, circumbinary, sysRot, outer, !circumbinary && sepB > 0 ? sepB / AU / 4.0 : 1e9, t});
     sys->recomputeTimestep();
     return sys;
 }
@@ -754,7 +771,7 @@ void StarSystem::recomputeTimestep() {
     minPeriod_ = 1e12;
     for (size_t i = 0; i < bodies.size(); i++) {
         const Body& b = bodies[i];
-        if (!b.alive || (b.parent < 0 && i == 0)) continue;
+        if (!b.alive || b.small || (b.parent < 0 && i == 0)) continue;
         double M = b.parent >= 0 ? bodies[b.parent].mass : bodies[0].mass;
         double r = b.parent >= 0 ? glm::length(b.pos - bodies[b.parent].pos) : glm::length(b.pos - bodies[0].pos);
         double P = TAU * std::sqrt(r * r * r / (units::G * (M + b.mass)));
@@ -763,28 +780,12 @@ void StarSystem::recomputeTimestep() {
     dt_ = std::clamp(minPeriod_ / 120.0, 1.0, 86400.0 * 5);
 }
 
-void StarSystem::accelerations(std::vector<dvec3>& acc) const {
-    size_t n = bodies.size();
-    acc.assign(n, dvec3(0));
-    for (size_t i = 0; i < n; i++) {
-        if (!bodies[i].alive) continue;
-        for (size_t j = i + 1; j < n; j++) {
-            if (!bodies[j].alive) continue;
-            dvec3 d = bodies[j].pos - bodies[i].pos;
-            double r2 = glm::dot(d, d) + 1.0;
-            double inv = 1.0 / (r2 * std::sqrt(r2));
-            acc[i] += d * (units::G * bodies[j].mass * inv);
-            acc[j] -= d * (units::G * bodies[i].mass * inv);
-        }
-    }
-}
-
 void StarSystem::handleCollisions() {
     size_t n = bodies.size();
     for (size_t i = 0; i < n; i++) {
-        if (!bodies[i].alive) continue;
+        if (!bodies[i].alive || bodies[i].small) continue;
         for (size_t j = i + 1; j < n; j++) {
-            if (!bodies[j].alive) continue;
+            if (!bodies[j].alive || bodies[j].small) continue;
             double rr = bodies[i].radius + bodies[j].radius;
             if (glm::length2(bodies[j].pos - bodies[i].pos) < rr * rr) {
                 size_t big = bodies[i].mass >= bodies[j].mass ? i : j, small = big == i ? j : i;
@@ -805,47 +806,6 @@ void StarSystem::handleCollisions() {
             }
         }
     }
-}
-
-int StarSystem::advance(double newTime, int maxSteps) {
-    double delta = newTime - time;
-    if (delta == 0) {
-        lastSteps = 0;
-        return 0;
-    }
-    int steps = (int)std::ceil(std::abs(delta) / dt_);
-    double h;
-    if (steps > maxSteps) {
-        steps = maxSteps;
-        h = dt_ * (delta > 0 ? 1 : -1);
-    } else {
-        h = delta / steps;
-    }
-    static const double w1 = 1.0 / (2.0 - std::cbrt(2.0));
-    static const double w0 = -std::cbrt(2.0) * w1;
-    const double c[4] = {w1 * 0.5, (w0 + w1) * 0.5, (w0 + w1) * 0.5, w1 * 0.5};
-    const double d[3] = {w1, w0, w1};
-    std::vector<dvec3> acc;
-    size_t n = bodies.size();
-    for (int s = 0; s < steps; s++) {
-        for (int k = 0; k < 4; k++) {
-            for (size_t i = 0; i < n; i++)
-                if (bodies[i].alive) bodies[i].pos += bodies[i].vel * (c[k] * h);
-            if (k < 3) {
-                accelerations(acc);
-                for (size_t i = 0; i < n; i++)
-                    if (bodies[i].alive) bodies[i].vel += acc[i] * (d[k] * h);
-            }
-        }
-        time += h;
-        if ((s & 3) == 3 || s == steps - 1) {
-            int before = collisions;
-            handleCollisions();
-            if (collisions != before) recomputeTimestep();
-        }
-    }
-    lastSteps = steps;
-    return steps;
 }
 
 int StarSystem::dominantBody(const dvec3& p) const {

@@ -21,11 +21,19 @@ enum class BodyType : int {
     Lava,
     Venusian,
     Titan,       // hydrocarbon seas under orange haze
+    Asteroid,    // small, irregular lumps of rock, metal or ice (also as moons)
+    Comet,       // nuclei of ice and dust
     Count
 };
 
+// Where a small body belongs (see system/small_bodies.h).
+enum class SmallKind : int { None = 0, IrregularMoon, InnerMoon, Belt, Trojan, Stray, Distant, Comet, LongComet };
+
 const char* bodyTypeName(BodyType t);
 inline bool isRocky(BodyType t) { return t != BodyType::Star && t != BodyType::GasGiant && t != BodyType::IceGiant; }
+
+// The kind of ground the terrain shaders know it as.
+inline int surfaceType(BodyType t) { return t == BodyType::Asteroid || t == BodyType::Comet ? (int)BodyType::Barren : (int)t; }
 
 struct Atmosphere {
     bool present = false;
@@ -90,6 +98,8 @@ struct Body {
     double mass = 0;          // kg
     double radius = 0;        // m (mean / datum)
     double gm() const { return units::G * mass; }
+    // Nothing of it sticks out farther than so many radii.
+    double reach() const { return small ? 2.6 : 1.3; }
 
     // N-body state, world axes, relative to the system origin.
     dvec3 pos{0}, vel{0};
@@ -100,6 +110,8 @@ struct Body {
     double rotPeriod = 86400; // seconds (negative: retrograde)
     double rotPhase = 0;
     bool tidallyLocked = false;
+    double tumblePeriod = 0;  // s: its axis of rotation itself goes round tumbleAxis (0: it does not)
+    dvec3 tumbleAxis{0, 0, 1};
     dquat orientation(double t) const; // body frame -> world
     dquat axisFrame;                   // maps +Z to the spin axis
 
@@ -114,6 +126,16 @@ struct Body {
     double mdot = 0, eddington = 0;          // accretion rate (kg/s; fraction of the limit)
     double magTilt = 0;                      // magnetic axis of a neutron star (rad from the spin)
     float jet = 0;                           // brightness of jets or beams
+
+    // Small bodies: feel the gravity of the others, pull on none.
+    bool small = false;
+    SmallKind smallKind = SmallKind::None;
+    std::string group;        // belt or family it belongs to
+    std::string stuff;        // what it is made of
+    vec3 shapeAxes{1.0f};     // semi-axes over the mean radius
+    float lumpy = 0;          // 0 round .. 1 any shape
+    float lobe = 0;           // size of a second lobe stuck to the first (0: none)
+    double active = 0;        // comets: how much of the surface gives off gas and dust
 
     // Initial orbital elements (for information)
     double sma = 0, ecc = 0, inc = 0;

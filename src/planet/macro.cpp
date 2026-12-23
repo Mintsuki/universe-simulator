@@ -23,7 +23,7 @@ sh::Shape planetShape(const Body& b, int kMacro) {
     s.craterDensity = b.surf.craterDensity;
     s.volcanism = b.surf.volcanism;
     s.seed = b.surf.seed;
-    s.type = (int)b.type;
+    s.type = surfaceType(b.type);
     s.kMacro = kMacro;
     s.hills = b.surf.hills;
     s.plateaus = b.surf.plateaus;
@@ -77,6 +77,39 @@ struct Generator {
         double r, h;
     };
     std::vector<Volcano> volcanoes;
+    // Small bodies: great craters that took a bite out of the whole, and the size of it all.
+    struct Bite {
+        dvec3 c;
+        double r, depth;
+    };
+    std::vector<Bite> bites;
+    double unit = 1.0;
+
+    // Distance of the surface from the centre, in mean radii, before any relief.
+    double lump(const dvec3& d) const {
+        dvec3 ax(b.shapeAxes);
+        double rr;
+        if (b.lobe > 0) {
+            // Two balls touching, seen from where they do.
+            double r1 = 1.0, r2 = b.lobe, best = 0;
+            dvec3 e = d / dvec3(1.0, ax.y, ax.z);
+            double el = glm::length(e);
+            e /= el;
+            double t[2];
+            for (int k = 0; k < 2; k++) {
+                double rad = k ? r2 : r1, L = 0.86 * rad * (k ? -1.0 : 1.0), c = e.x * L;
+                t[k] = c + std::sqrt(std::max(c * c - L * L + rad * rad, 0.0));
+            }
+            // (Rounded a little where they meet.)
+            double k = 0.10, h = std::max(k - std::abs(t[0] - t[1]), 0.0) / k;
+            best = std::max(t[0], t[1]) + h * h * k * 0.25;
+            rr = best / el;
+        } else {
+            dvec3 e = d / ax;
+            rr = 1.0 / glm::length(e);
+        }
+        return rr;
+    }
 
     Generator(const Body& body, int n, int kMacro) : b(body), N(n), seed(body.surf.seed) {
         shape = planetShape(body, kMacro);
@@ -97,6 +130,19 @@ struct Generator {
         case BodyType::Terrestrial:
         case BodyType::Ocean: nv = r.irange(0, 3); break;
         default: break;
+        }
+        if (b.small) {
+            int n = r.irange(2, 7);
+            for (int i = 0; i < n; i++) {
+                double w = r.logUniform(0.18, 0.75) * (0.35 + 0.65 * b.lumpy);
+                bites.push_back({glm::normalize(dvec3(r.normal(), r.normal(), r.normal())), w, w * r.range(0.16, 0.30) * (0.3 + 0.7 * b.lumpy)});
+            }
+            double sum = 0;
+            for (int i = 0; i < 600; i++) {
+                double z = 1.0 - 2.0 * (i + 0.5) / 600, a = i * 2.399963, c = std::sqrt(1.0 - z * z);
+                sum += std::pow(lump(dvec3(c * std::cos(a), c * std::sin(a), z)), 3.0) / 600;
+            }
+            unit = 1.0 / std::cbrt(sum);
         }
         for (int i = 0; i < nv; i++) {
             Volcano v;
@@ -209,6 +255,20 @@ struct Generator {
             f.h += crack * 150.0f;
             f.rough = 0.25f;
             f.mtn = 0.5f;
+            break;
+        }
+        case BodyType::Asteroid:
+        case BodyType::Comet: {
+            double rr = lump(dir) * unit, odd = b.lumpy;
+            rr *= 1.0 + odd * (fbmO(ow, 1, 3, seed + 20) * 0.24 + ridgedO(o, 2, 5, seed + 21) * 0.05 - 0.02) + fbmO(o, 3, 6, seed + 22) * (0.012 + 0.03 * odd);
+            for (const Bite& q : bites) {
+                double x = std::acos(std::clamp(glm::dot(dir, q.c), -1.0, 1.0)) / (q.r * (1.0 + 0.25 * fbmO(o, 2, 4, seed + 23)));
+                if (x < 2.2) rr += q.depth * (x < 1.0 ? -(1.0 - x * x) + 0.22 * x * x : 0.22 * std::exp(-(x - 1.0) * 4.0));
+            }
+            f.h = (float)(b.radius * (rr - 1.0));
+            f.extra = 0.5f * (float)smoothstepd(0.05, 0.35, fbmO(o, 1, 4, seed + 24));
+            f.rough = b.type == BodyType::Comet ? 0.55f : 0.35f;
+            f.mtn = b.type == BodyType::Comet ? 0.6f : 0.35f;
             break;
         }
         case BodyType::Barren: {
@@ -765,10 +825,10 @@ std::shared_ptr<PlanetMacro> generatePlanetMacro(const Body& b, const std::atomi
     const SurfaceParams& sp = b.surf;
     bool liquid = sp.liquid == 1 || sp.liquid == 2;
     m->hydrology = isRocky(b.type) && (liquid || sp.erosion > 0.25f);
-    int N = m->hydrology ? 384 : 256;
+    int N = m->hydrology ? 384 : b.small ? 128 : 256;
     m->N = N;
     m->S = N + 2 * PlanetMacro::PAD;
-    m->kMacro = 7;
+    m->kMacro = b.small ? 6 : 7;
     m->hasSea = sp.liquid != 0 && sp.waterFraction > 0;
     m->shape = planetShape(b, m->kMacro);
     Generator gen(b, N, m->kMacro);
@@ -847,7 +907,7 @@ std::shared_ptr<PlanetMacro> generatePlanetMacro(const Body& b, const std::atomi
                 dvec3 d = grid.dir(f, x, y);
                 double s2 = d.z * d.z;
                 double t = sp.meanTempC + sp.tempRangeC * (0.3 - 0.9 * s2);
-                t -= 6.5e-3 * std::max(h[i], 0.0f);
+                if (!b.small) t -= 6.5e-3 * std::max(h[i], 0.0f);
                 temp[i] = (float)t + current[i];
             }
         });

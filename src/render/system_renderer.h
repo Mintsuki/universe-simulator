@@ -7,6 +7,7 @@
 #include <memory>
 
 class PlanetRenderer;
+class SmallRenderer;
 class CompactRenderer;
 class GalaxyRenderer;
 
@@ -29,11 +30,12 @@ public:
     // Atmospheres and other screen-space passes that need the depth buffer.
     void renderPost(Renderer& r, const FrameView& v, World& w);
 
-    bool showOrbits = true;
+    bool showOrbits = false; // (the system view has them)
     float orbitAlpha = 0.5f;
     const std::vector<BodyScreenInfo>& screenInfo() const { return screen_; }
     PlanetRenderer* planets() { return planets_.get(); }
     CompactRenderer* compact() { return compact_.get(); }
+    SmallRenderer* small() { return small_.get(); }
     // Surface height (m above datum) under a planet-frame direction; 0 if unknown.
     double surfaceHeight(World& w, int body, const dvec3& dirBody);
 
@@ -48,6 +50,7 @@ private:
     std::vector<BodyScreenInfo> screen_;
     std::unique_ptr<PlanetRenderer> planets_;
     std::unique_ptr<CompactRenderer> compact_;
+    std::unique_ptr<SmallRenderer> small_;
     void buildSphere();
 };
 

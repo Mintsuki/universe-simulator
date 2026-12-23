@@ -34,6 +34,7 @@ uniform vec3 uSunColor;
 uniform vec3 uCamBody;
 uniform vec3 uCamMod;
 uniform int uType;
+uniform int uLump;     // 1: far from round, so that the way out from its centre tells little of its slopes
 uniform int uLiquid;
 uniform int uLife;
 uniform float uIceCap;
@@ -209,6 +210,11 @@ vec3 landAlbedo(float temp, float tS, vec4 season, float moist, float extra, flo
         // Regolith is dark; fresh ejecta around craters is not.
         // (Thrown out in uneven splashes.)
         c *= 0.58 * (1.0 + var * 0.35) * (1.0 + 1.2 * crater * clamp(0.75 + zn.g * 0.9 + (n1 - 0.5) * 1.2, 0.0, 1.4));
+        if (uIceCap > 0.0) {
+            // A comet: clean ice where the crust has broken away, in hollows and at cliffs.
+            float bare = tn(pa + 3.0e4, uAtmR * 1.3) * 0.6 + tn(pa, uAtmR * 0.22) * 0.4 + zn.b * 0.1;
+            c = mix(c, vec3(0.34, 0.37, 0.41), smoothstep(0.66 - 0.05 * uIceCap, 0.72, bare) * 0.8);
+        }
     } else if (uType == 8) { // volcanic
         float sulf = smoothstep(0.35, 0.65, n1 * 0.6 + tn(pa, 90000.0) * 0.6);
         c = mix(uRock, uRock2, sulf * 0.7);
@@ -336,9 +342,9 @@ void main() {
         vec3 b = zn.gba * (0.25 + 0.45 * rough) * (1.0 - 0.8 * smoothGround) * pow(max(gFoot / 0.3, 1.0), -0.27);
         N = normalize(N + b - up * dot(b, up));
     }
-    float slope = geoSlope;
+    float slope = uLump == 1 ? geoSlope * 0.35 : geoSlope;
 
-    float muSun = dot(up, L);
+    float muSun = dot(uLump == 1 ? Ng : up, L);
     vec3 sunT = uHasAtm == 1 ? transmittanceToTop(max(r, uAtmR), muSun) : vec3(smoothstep(-0.02, 0.02, muSun));
     float shadow = 1.0;
     float rainWet = 0.0;

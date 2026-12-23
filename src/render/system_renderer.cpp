@@ -2,6 +2,8 @@
 #include "core/rng.h"
 #include "render/planet_renderer.h"
 #include "render/compact_renderer.h"
+#include "render/small_renderer.h"
+#include "system/small_bodies.h"
 #include "system/system.h"
 #include "core/log.h"
 #include <algorithm>
@@ -61,6 +63,8 @@ bool SystemRenderer::init(Renderer& r) {
     buildSphere();
 
     planets_ = std::make_unique<PlanetRenderer>();
+    small_ = std::make_unique<SmallRenderer>();
+    ok &= small_->init();
     ok &= planets_->init(r);
     compact_ = std::make_unique<CompactRenderer>();
     ok &= compact_->init();
@@ -76,6 +80,7 @@ void SystemRenderer::reload() {
     glare_.reload();
     ring_.reload();
     if (planets_) planets_->reload();
+    if (small_) small_->reload();
     if (compact_) compact_->reload();
 }
 
@@ -190,6 +195,11 @@ void SystemRenderer::render(Renderer& r, const FrameView& v, World& w, int selec
                 double phase = (std::sin(alpha) + (PI - alpha) * std::cos(alpha)) / PI;
                 double I = (2.0 / 3.0) * b.albedo * E * b.radius * b.radius * phase;
                 flux = I / (d * d) * W_TO_SCENE;
+                if (b.small) {
+                    // Faint among the stars: shown on the same scale as they are.
+                    double seen = std::pow(flux / 6.4e-3, 0.6) * 3.0 * starGain;
+                    flux = std::max(flux, seen * v.pixelSolidAngle / std::max(r.exposure(), 1e-30f));
+                }
                 col = bodyColor(b) * lightColor;
                 float m = std::max(col.r, std::max(col.g, col.b));
                 col /= std::max(m, 1e-3f);
@@ -273,7 +283,7 @@ void SystemRenderer::render(Renderer& r, const FrameView& v, World& w, int selec
             rocky_.use();
             rocky_.set("uCenter", toF(rel));
             rocky_.set("uRadius", (float)b.radius);
-            rocky_.set("uBodyRot", rot);
+            rocky_.set("uBodyRot", b.small ? rot * mat3(glm::scale(mat4(1.0f), b.shapeAxes)) : rot);
             rocky_.set("uLightDir", toF(lightDir));
             rocky_.set("uIrradiance", (float)(E * W_TO_SCENE));
             rocky_.set("uLightColor", lightColor);
@@ -343,6 +353,8 @@ void SystemRenderer::render(Renderer& r, const FrameView& v, World& w, int selec
         glDrawArrays(GL_POINTS, 0, (GLsizei)points.size());
     }
 
+    small_->renderComets(r, v, w, *this, starGain);
+
     // Orbits
     if (showOrbits) {
         std::vector<float> verts;
@@ -353,7 +365,7 @@ void SystemRenderer::render(Renderer& r, const FrameView& v, World& w, int selec
         float nearFade = 1.0f;
         for (size_t i = 0; i < sys.bodies.size(); i++) {
             const Body& b = sys.bodies[i];
-            if (!b.alive || b.type == BodyType::Star) continue;
+            if (!b.alive || b.type == BodyType::Star || (b.small && glm::length(sys.bodyPos((int)i) - v.camPos) > b.radius * 10.0)) continue;
             double alt = glm::length(sys.bodyPos((int)i) - v.camPos) / b.radius - 1.0;
             nearFade = std::min(nearFade, (float)smoothstepd(0.15, 0.8, alt));
         }
@@ -365,6 +377,14 @@ void SystemRenderer::render(Renderer& r, const FrameView& v, World& w, int selec
         for (size_t i = 0; i < sys.bodies.size(); i++) {
             const Body& b = sys.bodies[i];
             if (!b.alive || (b.type == BodyType::Star && i == 0)) continue;
+            // Of the small ones that would be a tangle: only the one selected, comets on a visit,
+            // and the moons of a planet close by.
+            bool visiting = false;
+            if (b.small && (int)i != selectedBody) {
+                visiting = b.type == BodyType::Comet && cometActivity(sys.irradiance(b.pos)) > 0.02;
+                bool moon = b.level == 2 && b.parent >= 0 && glm::length(sys.bodyPos(b.parent) - v.camPos) < b.sma * 6.0;
+                if (!visiting && !moon) continue;
+            }
             double a, e;
             dvec3 peri, nrm;
             if (!sys.osculating((int)i, a, e, peri, nrm)) continue;
@@ -397,8 +417,8 @@ void SystemRenderer::render(Renderer& r, const FrameView& v, World& w, int selec
                 verts.insert(verts.end(), {f.x, f.y, f.z, (float)smoothstepd(2.0, 12.0, glm::length(pt - bodyRel) / b.radius)});
             }
             bool sel = (int)i == selectedBody;
-            vec3 col = sel ? vec3(1.0f, 0.85f, 0.3f) : (b.level <= 1 ? vec3(0.35f, 0.6f, 1.0f) : vec3(0.6f, 0.6f, 0.65f));
-            dr.color = vec4(col, orbitAlpha * fade * (sel ? 1.6f : 1.0f));
+            vec3 col = sel ? vec3(1.0f, 0.85f, 0.3f) : b.type == BodyType::Comet ? vec3(0.3f, 0.75f, 0.65f) : b.small ? vec3(0.55f, 0.48f, 0.38f) : (b.level <= 1 ? vec3(0.35f, 0.6f, 1.0f) : vec3(0.6f, 0.6f, 0.65f));
+            dr.color = vec4(col, orbitAlpha * fade * (sel ? 1.6f : b.small ? 0.6f : 1.0f));
             draws.push_back(dr);
         }
         if (!draws.empty()) {
@@ -411,6 +431,7 @@ void SystemRenderer::render(Renderer& r, const FrameView& v, World& w, int selec
                 glDrawArrays(GL_LINE_STRIP, d.first, d.count);
             }
         }
+        small_->renderBelts(r, v, w, std::min(orbitAlpha * 1.4f, 1.0f) * nearFade);
     }
 
     // Star glare
