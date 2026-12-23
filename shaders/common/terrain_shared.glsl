@@ -316,6 +316,16 @@ float dolineHeight(PlanetShape P, float karst, float texelM) {
     return h * karst * res;
 }
 
+// Keeps the relief h (m, on the macro elevation elev) from flooding land, or making new land
+// in the sea. Smooth: unchanged above lo + k, easing onto lo below it. Off the coast lo
+// sinks away quickly, but not at once: the shore would be a cliff wherever a hollow meets
+// the line where the macro elevation is zero.
+float aboveSea(float h, float elev) {
+    float lo = elev > 0.0f ? -0.7f * elev : 9.0f * elev, k = 15.0f;
+    float d = h - lo;
+    return lo + (d > k ? d : k * exp(d / k - 1.0f));
+}
+
 // Everything added to the macro elevation except rivers and craters: hills,
 // tablelands, strata, volcanoes, dunes and sinkholes. elev is the macro
 // elevation (m), moist 0..1, sand 0..1, panFlat 0..1 levels salt pans, karst 0..1,
@@ -331,11 +341,13 @@ vec4 surfaceRelief(PlanetShape P, float elev, float rough, float moist, float sa
     // are only cleared close to the channel (gorges through high ground stay).
     float up = 0.5f * (d0 + sqrt(d0 * d0 + 100.0f));
     float h = up * (1.0f - 0.3f * riverland) * (1.0f - 0.85f * valley.x) + (d0 - up) * (1.0f - 0.92f * riverland) * (1.0f - 0.85f * valley.y);
+    float wild = up * (1.0f - 0.3f * riverland) + (d0 - up) * (1.0f - 0.92f * riverland); // (without the valley)
     // Tablelands only on land, away from the sea floor.
     bool liquidWorld = P.type == 3 || P.type == 4 || P.type == 11;
     float landMask = liquidWorld ? smoothstep(-30.0f, 120.0f, elev) : 1.0f;
     vec3 pl = (P.debugOff & 2) != 0 ? vec3(0.0f) : plateauHeight(P, landMask, kEnd, texelM);
     h += pl.x * (1.0f - 0.6f * valley.x);
+    wild += pl.x;
     // Strata in dry country.
     float arid = 1.0f - moist;
     float tAmt = P.terraces * smoothstep(0.45f, 0.8f, arid) * clamp(0.5f + regionNoise(P, max(P.kMacro - 1, 2), 421.0f) * 1.6f, 0.0f, 1.0f);
@@ -355,12 +367,10 @@ vec4 surfaceRelief(PlanetShape P, float elev, float rough, float moist, float sa
     // On worlds with seas, keep land above water: hollows may dip to 30% of the
     // macro elevation, so the coastlines and drainage of the macro map hold.
     if (liquidWorld && elev > -300.0f) {
-        // Smooth floor: unchanged above lo + k, easing onto lo below it. Off the coast it
-        // sinks away quickly, but not at once: the shore would be a cliff wherever a hollow
-        // meets the line where the macro elevation is zero.
-        float lo = elev > 0.0f ? -0.7f * elev : 9.0f * elev, k = 15.0f;
-        float d = h - lo;
-        h = lo + (d > k ? d : k * exp(d / k - 1.0f));
+        h = aboveSea(h, elev);
+        // Where low hills stand on ground below the sea, clearing them from a valley would
+        // let the sea in: a moat round every delta. The land stays, low and flat.
+        if (valley.x + valley.y > 0.0f) h = max(h, min(elev + aboveSea(wild, elev), 4.0f) - elev);
     }
     return vec4(h, max(pl.y, tAmt * 0.5f), v.y, pl.z);
 }
