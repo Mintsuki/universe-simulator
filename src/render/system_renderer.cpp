@@ -137,6 +137,7 @@ double SystemRenderer::surfaceHeight(World& w, int body, const dvec3& dirBody) {
 
 void SystemRenderer::render(Renderer& r, const FrameView& v, World& w, int selectedBody, GalaxyRenderer& gal, float starGain) {
     screen_.clear();
+    r.subjectWeight = 0.0;
     if (planets_) planets_->beginFrame(v.frame);
     if (!w.system) return;
     StarSystem& sys = *w.system;
@@ -145,6 +146,9 @@ void SystemRenderer::render(Renderer& r, const FrameView& v, World& w, int selec
 
     // A black hole or neutron star near enough to see its surroundings bent.
     const int cidx = compact_->prepare(r, v, w, gal);
+
+    // What the picture is of, when that is one small bright disc before a black sky.
+    double subject = 0.0, subjectE = 1.0, subjectAlbedo = 0.3, largest = 0.0;
 
     struct PointV { float x, y, z, flux, r, g, b; };
     std::vector<PointV> points;
@@ -183,6 +187,14 @@ void SystemRenderer::render(Renderer& r, const FrameView& v, World& w, int selec
             }
         }
         screen_.push_back(si);
+        if (b.type != BodyType::Star && px > 0.7) {
+            largest = std::max(largest, px);
+            const double seen = std::max(px, b.rings ? 0.7 * b.ringOuter / d / pxAngle : 0.0) * std::sqrt(0.5 + 0.5 * glm::dot(-rel / d, lightDir)); // (its sunlit part)
+            const double edge = si.visible ? std::max(std::abs(si.ndc.x), std::abs(si.ndc.y)) : 2.0;
+            const double most = b.type == BodyType::Comet ? 0.62 : 1.0; // (its haze is fainter than the dark lump in it)
+            const double weight = most * smoothstepd(0.7, 4.0, seen) * (1.0 - smoothstepd(1.0, 1.15, edge));
+            if (weight > subject) subject = weight, subjectE = E * W_TO_SCENE, subjectAlbedo = b.albedo;
+        }
         if (b.small && px < 0.7 && (!si.visible || si.shows < 0.004f)) continue;
         // Traced through curved space further down.
         if (cidx >= 0 && ((int)i == cidx || compact_->behind(w, v, (int)i))) continue;
@@ -301,6 +313,13 @@ void SystemRenderer::render(Renderer& r, const FrameView& v, World& w, int selec
     }
     glBindVertexArray(0);
     glDisable(GL_CULL_FACE);
+    // (Close to a world its ground or its night side decides, moon in the sky or not.)
+    subject *= 1.0 - smoothstepd(60.0, 140.0, largest);
+    if (cidx < 0 && subject > 0.0 && subjectE > 0.0) {
+        r.subjectWeight = subject;
+        // Mostly for the light that falls on it, partly for how bright it is.
+        r.subjectExposure = std::exp(0.78 * std::log(1.2 * PI / subjectE) + 0.22 * std::log(0.3 * PI / (std::max(subjectAlbedo, 0.02) * subjectE)));
+    }
 
     if (cidx >= 0) {
         compact_->render(r, v, w, starGain);

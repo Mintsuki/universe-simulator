@@ -265,6 +265,7 @@ void Renderer::updateExposureFromReadback() {
             // exposure): night sides stay dark and lightning or city-like specks of
             // light stay specks instead of blowing out the frame.
             if (incidentIrradiance > 0) target = std::min(target, 1.2 * 3.14159265 / incidentIrradiance * 1000.0);
+            if (subjectWeight > 0) target = std::min(target, std::exp(std::log(target) * (1.0 - subjectWeight) + std::log(subjectExposure) * subjectWeight));
             target *= std::pow(2.0, (double)evBias);
             if (getenv("EXPO_DEBUG") && (lumFrame_ % 30) == 0)
                 LOGI("exposure %.3g: logAvg %.3g p98 %.3g max %.3g target %.3g", exposure_, logAvg, p98, v.back() / used, target);

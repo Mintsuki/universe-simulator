@@ -3273,6 +3273,7 @@ int App::run() {
         gpuProfile("sky");
         // Stars fade when the eye adapts to bright surroundings, but some stay visible.
         float adapt = (float)std::clamp(std::pow(renderer_.exposure() / 1e-3, 0.25), 0.03, 1.0);
+        adapt = glm::mix(adapt, 1.0f, 0.4f * (float)renderer_.subjectWeight); // (less so for a small bright disc)
         // And they drown in a daylit sky.
         if (world_->system) {
             StarSystem& sys = *world_->system;

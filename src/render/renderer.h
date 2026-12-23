@@ -42,6 +42,9 @@ public:
     float starGain = 1.0f;
     float bloomStrength = 0.06f;
     double incidentIrradiance = 0.0; // star irradiance at the camera, scene units (0 = none)
+    // A sunlit body in open space, too small a disc for the metering to notice: how much it
+    // counts (0..1), and the exposure right for it.
+    double subjectWeight = 0.0, subjectExposure = 1.0;
     float saturation = 1.0f;
     vec3 whiteBalance{1.0f};     // gains adapting to the local star's colour
     float sharpen = 0.35f;
