@@ -29,14 +29,20 @@ float phaseMie(float c, float g) {
 }
 
 // Approximate sky irradiance on a horizontal surface (normalised to sun irradiance 1).
-vec3 skyAmbient(float r, float muSun) {
+// t: sunlight transmittance down to there.
+vec3 skyAmbientT(vec3 t, float muSun) {
     if (uHasAtm == 0) return vec3(0.0);
-    vec3 tint = uBetaR / max(max(uBetaR.r, max(uBetaR.g, uBetaR.b)), 1e-12);
+    // The whole sky is paler than single scattering at the zenith.
+    vec3 tint = sqrt(uBetaR / max(max(uBetaR.r, max(uBetaR.g, uBetaR.b)), 1e-12));
     vec3 mieTint = uBetaM / max(max(uBetaM.r, max(uBetaM.g, uBetaM.b)), 1e-12);
     float thick = clamp((uBetaR.b * uHR + uBetaM.g * uHM) * 4.0, 0.0, 1.0);
-    vec3 t = transmittanceToTop(r, max(muSun, 0.02));
     float day = smoothstep(-0.12, 0.25, muSun);
-    return mix(tint, mieTint, clamp(uBetaM.g * uHM * 8.0, 0.0, 0.8)) * t * day * 0.12 * thick + vec3(0.002) * day;
+    return mix(tint, mieTint, clamp(uBetaM.g * uHM * 8.0, 0.0, 0.8)) * t * day * 0.1 * thick + vec3(0.002) * day;
 }
+
+vec3 skyAmbient(float r, float muSun) { return skyAmbientT(transmittanceToTop(r, max(muSun, 0.02)), muSun); }
+
+// The same under thick cloud, which lets through an even grey.
+vec3 overcastAmbient(float r, float muSun) { return vec3(dot(skyAmbient(r, muSun), vec3(0.3, 0.5, 0.2))); }
 
 #endif

@@ -68,13 +68,16 @@ float cloudBase(vec3 dirB) {
     return uCloudR + max(textureLod(uElevCube, dirB, 0.0).r + 700.0 - (uCloudR - uAtmR), 0.0);
 }
 
-// Cloud density 0..1 at a body-frame point; detail 0..1 erodes the edges.
-float cloudDensity(vec3 pb, float r, float detail) {
-    float hf = (r - cloudBase(pb / r)) / uCloudThick;
+vec4 gW = vec4(0.0);  // weather and cloud base at the last density sample
+float gBase = 0.0;
+
+// Cloud density 0..1 at a body-frame point, for given weather and base there;
+// detail 0..1 erodes the edges.
+float cloudShape(vec3 pb, float r, vec4 W, float baseR, float detail) {
+    float alt = r - baseR;
+    float hf = alt / uCloudThick;
     if (hf <= 0.0 || hf >= 1.0) return 0.0;
-    vec4 W = textureLod(uWeather, pb / r, max(log2(gFoot / uWeatherTexelM), 0.0));
     float cov = W.r;
-    gRain = W.b;
     if (cov < 0.03) return 0.0;
     float type = W.g;
     // Stratus: a low flat sheet; cumulus: mid height, rounded; cumulonimbus: the
@@ -85,25 +88,46 @@ float cloudDensity(vec3 pb, float r, float detail) {
     // Perlin-Worley: value fbm carved by Worley fbm; roughly uniform over 0..1,
     // so cover maps to about the same cloud fraction.
     // Two incommensurate tilings (16 and 43 km) so the repetition never lines up.
-    vec4 n = textureLod(uCloudNoise, (pb + gWind) / 16000.0, max(log2(gFoot / 125.0), 0.0));
-    vec4 n2 = textureLod(uCloudNoise, (pb + gWind) / 43000.0 + vec3(0.37, 0.71, 0.13), max(log2(gFoot / 336.0), 0.0));
+    // Compressed vertically: billows stack up the sides of a cloud instead of
+    // being drawn out into walls.
+    vec3 pn = pb + gWind + pb / r * alt * 1.3;
+    vec4 n = textureLod(uCloudNoise, pn / 16000.0, max(log2(gFoot / 125.0), 0.0));
+    vec4 n2 = textureLod(uCloudNoise, pn / 43000.0 + vec3(0.37, 0.71, 0.13), max(log2(gFoot / 336.0), 0.0));
     float wfbm = n.g * 0.625 + n.b * 0.25 + n.a * 0.125;
     float shape = clamp(n.r * wfbm * 2.0, 0.0, 1.0);
     float shape2 = clamp(n2.r * (n2.g * 0.625 + n2.b * 0.25 + n2.a * 0.125) * 2.0, 0.0, 1.0);
     shape = clamp(shape * 0.6 + shape2 * 0.55 - 0.08, 0.0, 1.0);
     float anvil = type * smoothstep(0.75, 0.95, hf) * 0.4;
     float base = shape * prof + anvil;
-    float d = clamp(remap(base, 1.0 - cov, 1.0, 0.0, 1.0), 0.0, 1.0);
+    // Heaped clouds narrow towards their tops: flat bases, domed crowns. Sheets
+    // and anvils do not.
+    float heap = smoothstep(0.12, 0.4, type) * (1.0 - 0.6 * smoothstep(0.75, 1.0, type));
+    float up01 = clamp(hf / top, 0.0, 1.0);
+    float covH = cov * (1.0 - 0.5 * heap * up01 * up01);
+    float d = clamp(remap(base, 1.0 - covH, 1.0, 0.0, 1.0), 0.0, 1.0);
     if (d > 0.0 && detail > 0.0) {
         // Erode the normalised shape (only its edges), before the density scale,
         // so thin fair-weather clouds keep their cores up close.
         // (Scales divide the 688 km drift wrap, so the wrap is seamless.)
-        vec4 dn = textureLod(uCloudNoise, (pb + gWind) / 2000.0, max(log2(gFoot / 16.0), 0.0));
+        vec4 dn = textureLod(uCloudNoise, pn / 2000.0, max(log2(gFoot / 16.0), 0.0));
         float e = dn.g * 0.625 + dn.b * 0.25 + dn.a * 0.125;
+        if (gFoot < 25.0) { // small puffs, close up
+            vec4 dn2 = textureLod(uCloudNoise, pn / 500.0, max(log2(gFoot / 4.0), 0.0));
+            e = mix(e, e * 0.6 + (dn2.g * 0.7 + dn2.b * 0.3) * 0.4, 1.0 - smoothstep(8.0, 25.0, gFoot));
+        }
         e = mix(1.0 - e, e, clamp(hf * 3.0, 0.0, 1.0)); // wispy bases, billowy tops
-        d = clamp(remap(d, e * 0.3 * detail, 1.0, 0.0, 1.0), 0.0, 1.0);
+        d = clamp(remap(d, e * 0.42 * detail, 1.0, 0.0, 1.0), 0.0, 1.0);
     }
     return d * (0.5 + 0.5 * cov);
+}
+
+float cloudDensity(vec3 pb, float r, float detail) {
+    gBase = cloudBase(pb / r);
+    float hf = (r - gBase) / uCloudThick;
+    if (hf <= 0.0 || hf >= 1.0) return 0.0;
+    gW = textureLod(uWeather, pb / r, max(log2(gFoot / uWeatherTexelM), 0.0));
+    gRain = gW.b;
+    return cloudShape(pb, r, gW, gBase, detail);
 }
 
 float hg(float c, float g) {
@@ -128,11 +152,13 @@ float precipDensity(vec3 pb, float r) {
     if (p < 0.03) return 0.0;
     // It rains from the cloud masses themselves: shafts hang under dense cloud.
     vec3 inCloud = src + up * (uCloudThick * 0.25);
-    float cd = cloudDensity(inCloud, length(inCloud), 0.0);
+    float cd = cloudShape(inCloud, length(inCloud), W, base, 0.0);
     if (cd < 0.03) return 0.0;
     vec4 n = textureLod(uCloudNoise, (src + gWind) / 4000.0, max(log2(gFoot / 31.0), 0.0));
-    float curtain = smoothstep(0.2, 0.8, n.g * 0.6 + n.b * 0.4);
-    float d = pow(p, 1.3) * mix(0.2, 1.8, curtain) * smoothstep(0.03, 0.45, cd) * 1.4;
+    // Curtains with real gaps between them: seen from inside, an even veil is just
+    // grey fog, while shafts let the country and the light beyond show through.
+    float curtain = smoothstep(0.3, 0.72, n.g * 0.6 + n.b * 0.4);
+    float d = pow(p, 1.3) * mix(0.06, 1.9, curtain * curtain) * smoothstep(0.03, 0.45, cd) * 1.4;
     // Starting just under the base; a little thinner near the ground (evaporation).
     d *= smoothstep(0.0, 250.0, below) * mix(0.7, 1.0, clamp((r - uAtmR) / max(base - uAtmR, 1.0), 0.0, 1.0));
     return d;
@@ -194,16 +220,15 @@ void main() {
     float T = 1.0;
     float wsum = 0.0, tsum = 0.0;
     if (t1 > t0) {
-        int N = uSteps;
-        float seg = t1 - t0;
-        // Steps concentrated near the camera (quadratic spacing) on long rays.
-        float tPrev = t0;
-        for (int i = 0; i < N; i++) {
-            float s0 = (float(i) + jitter) / float(N), s1 = (float(i) + 1.0) / float(N);
-            float t = t0 + seg * s0 * s0;
-            float tn = t0 + seg * s1 * s1;
-            float dt = tn - tPrev;
-            tPrev = tn;
+        // Strides grow with distance. Through clear air they are long; on meeting a
+        // cloud the ray backs up and walks through it in fine steps, so clouds
+        // close by keep their small billows.
+        float t = t0 + jitter * clamp(t0 * 0.03, 25.0, 4000.0) * 2.5;
+        int walk = 0; // fine steps left before striding again
+        for (int i = 0; i < uSteps && t < t1; i++) {
+            // (Lengthening as the budget runs down, so that long shallow rays reach the
+            // far clouds; where some ran out before, the edge between them was speckled.)
+            float dt = clamp(t * 0.03, 25.0, 4000.0) * (walk > 0 ? 1.0 : 2.5) * (1.0 + 0.06 * max(float(i) - 60.0, 0.0));
             vec3 p = ro + rd * t;
             float r = length(p);
             vec3 pb = toBody * p;
@@ -212,18 +237,33 @@ void main() {
             // Beyond ~80 km the atmosphere pass takes over with the flat cloud layer
             // (a volume would only alias at that distance).
             float d = cloudDensity(pb, r, detail) * (1.0 - smoothstep(80000.0, 300000.0, t));
-            if (d < 0.002) continue;
+            if (d < 0.002) {
+                walk = max(walk - 1, 0);
+                t += dt;
+                continue;
+            }
+            if (walk == 0) {
+                walk = 6;
+                t = max(t - dt * (0.55 + 0.35 * jitter), t0);
+                continue;
+            }
+            walk = 6;
             // Raining clouds are denser and darker underneath.
             float rain = gRain;
             float sigma = d * uDensity * (1.0 + 1.5 * rain);
-            // Optical depth towards the sun (coarse density, growing steps).
+            // Optical depth towards the sun (coarse density, growing steps, the
+            // weather taken as constant over those few kilometres).
             float od = 0.0;
-            float ls = uCloudThick * 0.04;
+            bool brief = t > 40000.0 || T < 0.25; // far away or deep inside: fewer, longer steps
+            float ls = uCloudThick * (brief ? 0.09 : 0.04), grow = brief ? 2.4 : 1.8;
+            int NL = brief ? 3 : 5;
             vec3 q = pb;
-            for (int k = 0; k < 5; k++) {
+            vec4 Ws = gW;
+            float Bs = gBase;
+            for (int k = 0; k < NL; k++) {
                 q += sunB * ls;
-                od += cloudDensity(q, length(q), 0.0) * ls;
-                ls *= 1.8;
+                od += cloudShape(q, length(q), Ws, Bs, 0.0) * ls;
+                ls *= grow;
             }
             od *= uDensity;
             vec3 up = p / r;
@@ -234,8 +274,11 @@ void main() {
             float direct = ph0 * exp(-od) + 0.5 * ph1 * exp(-od * 0.35) + 0.25 * ph2 * exp(-od * 0.12);
             // Powder: dark edges facing the sun where little light has scattered in yet.
             float powder = 1.0 - exp(-sigma * 400.0);
-            float hf = (r - cloudBase(pb / r)) / uCloudThick;
-            vec3 amb = (skyAmbient(r, mu) * mix(0.5, 1.0, hf) + vec3(0.002) * smoothstep(-0.1, 0.1, mu)) * (1.0 - 0.5 * rain);
+            float hf = (r - Bs) / uCloudThick;
+            // Sky light on the tops; inside and underneath, light that has scattered
+            // many times is grey.
+            vec3 amb = (mix(overcastAmbient(r, mu), skyAmbient(r, mu), 0.25 + 0.5 * hf) * mix(0.55, 1.0, hf) + vec3(0.002) * smoothstep(-0.1, 0.1, mu)) *
+                       (1.0 - 0.4 * rain);
             vec3 S = uCloudColor * (Tsun * direct * mix(0.6, 1.0, powder) * 2.4 + amb);
             // Lightning: storm cells light up from inside.
             for (int f = 0; f < uFlashCount; f++) {
@@ -247,7 +290,8 @@ void main() {
             wsum += T * (1.0 - stepT);
             tsum += T * (1.0 - stepT) * t;
             T *= stepT;
-            if (T < 0.01) break;
+            if (T < 0.02) break;
+            t += dt;
         }
     }
 
@@ -256,10 +300,10 @@ void main() {
     vec3 Lp = vec3(0.0);
     float Tp = 1.0, wp = 0.0, tp = 0.0;
     if (precip) {
-        const int NP = 28;
+        const int NP = 22;
         float seg = p1 - p0;
         float tPrev = p0;
-        float ext = uSnowShafts == 1 ? 1.4e-3 : 7.0e-4; // per unit density: a few km in a downpour, less in snow
+        float ext = uSnowShafts == 1 ? 1.1e-3 : 4.5e-4; // per unit density: some km in a downpour, less in snow
         for (int i = 0; i < NP; i++) {
             float s0 = (float(i) + jitter) / float(NP), s1 = (float(i) + 1.0) / float(NP);
             float t = p0 + seg * s0 * s0;
@@ -277,10 +321,11 @@ void main() {
             float mu = dot(up, uSunDir);
             vec3 Tsun = uHasAtm == 1 ? transmittanceToTop(r, mu) : vec3(1.0);
             float overcast = smoothstep(0.3, 0.9, gPrecipCover);
-            vec3 sky = skyAmbient(r, mu);
-            float grey = dot(sky, vec3(0.3, 0.5, 0.2));
+            // Lit like the underside of the clouds it falls from; no sun gets through
+            // a closed deck.
+            vec3 amb = mix(overcastAmbient(r, mu), skyAmbient(r, mu), 0.35);
             float albedo = uSnowShafts == 1 ? 0.9 : 0.6;
-            vec3 S = albedo * (Tsun * smoothstep(-0.1, 0.05, mu) * (1.0 - 0.9 * overcast) * ph1 * 2.0 + vec3(grey) * (1.0 - 0.7 * overcast) * 1.3);
+            vec3 S = albedo * (Tsun * smoothstep(-0.1, 0.05, mu) * (1.0 - overcast) * ph1 * 2.0 + amb * (1.0 - 0.6 * overcast) * 1.3);
             float stepT = exp(-sigma * dt);
             Lp += Tp * S * (1.0 - stepT);
             wp += Tp * (1.0 - stepT);
@@ -321,15 +366,18 @@ void main() {
                 vec4 hc = texture(uPrevCol, puv);
                 float hd = texture(uPrevDist, puv).r;
                 float expect = length(prevRel);
-                // Reject only when both frames saw a cloud at clearly different
-                // distances (disocclusion). Faint distant clouds are hit in some
-                // frames and missed in others; rejecting those made them flicker.
+                // Distrust it only when both frames saw a cloud at clearly different
+                // distances (disocclusion) and the view is moving. Faint distant
+                // clouds are hit in some frames and missed in others, and where two
+                // layers overlap the jitter picks either: dropping the history there
+                // made them flicker and speckle.
                 bool both = hd < 1e29 && outDist < 1e29;
-                if (!both || abs(hd - expect) < expect * 0.15 + 300.0) {
-                    outCloud = mix(outCloud, hc, 0.85);
-                    if (both) outDist = mix(outDist, hd, 0.5);
-                    else outDist = min(outDist, hd);
-                }
+                bool same = !both || abs(hd - expect) < expect * 0.15 + 300.0;
+                float motion = length((puv - vUV) * uViewport.xy);
+                float keep = same ? 0.88 : mix(0.88, 0.4, smoothstep(1.0, 8.0, motion));
+                outCloud = mix(outCloud, hc, keep);
+                if (both) outDist = mix(outDist, hd, same ? 0.5 : 0.5 * keep);
+                else outDist = min(outDist, hd);
             }
         }
     }

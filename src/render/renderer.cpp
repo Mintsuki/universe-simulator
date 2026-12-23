@@ -232,7 +232,15 @@ void Renderer::updateExposureFromReadback() {
             size_t nv = v.size();
             double logSum = 0;
             int n = 0;
-            for (size_t i = nv * 65 / 100; i < nv; i++) {
+            // In sunlight, count only what is lit: black sky around a small body
+            // would otherwise overexpose it.
+            size_t first = nv * 65 / 100;
+            if (incidentIrradiance > 0) {
+                float lit = v[(size_t)(nv * 0.985)] * 0.04f;
+                size_t i0 = std::lower_bound(v.begin(), v.end(), lit) - v.begin();
+                first = std::max(first, std::min(i0, nv * 97 / 100));
+            }
+            for (size_t i = first; i < nv; i++) {
                 logSum += std::log(std::max((double)v[i], 1e-5) / used);
                 n++;
             }
@@ -247,7 +255,7 @@ void Renderer::updateExposureFromReadback() {
             // bright ones bright instead of normalising everything to grey.
             if (incidentIrradiance > 0) {
                 double inc = 1.2 * 3.14159265 / incidentIrradiance;
-                double w = 0.65 * smoothstepd(0.01, 0.12, p98 * inc);
+                double w = 0.78 * smoothstepd(0.01, 0.12, p98 * inc);
                 target = std::exp(std::log(target) * (1.0 - w) + std::log(inc) * w);
             }
             // Near a star, adapt no further than a moonlit night (~1000x daylight

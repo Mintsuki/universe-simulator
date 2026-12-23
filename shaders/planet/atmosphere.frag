@@ -43,6 +43,33 @@ vec2 sphereHit(vec3 ro, vec3 rd, float R) {
     return vec2(tc - s, tc + s);
 }
 
+// Cloud cover with finer structure, unsaturated: about the height of the tops.
+float cloudField(vec3 pb, float viewDist) {
+    vec4 W = textureLod(uClouds, normalize(pb), max(log2(viewDist * 0.0013 / (uAtmR * 0.00153)), 0.0));
+    float foot = viewDist * 0.0013 * 128.0;
+    float wide = textureLod(uNoise3D, pb / 420000.0, max(log2(foot / 420000.0), 0.0)).g * 0.6 +
+                 textureLod(uNoise3D, pb / 130000.0, max(log2(foot / 130000.0), 0.0)).b * 0.4;
+    return W.r + W.g * 0.6 + (wide - 0.5) * 0.9;
+}
+
+// How the cloud tops face the sun: below 1 in the shade of higher cloud towards
+// it, above 1 on slopes turned to it. Low sun picks out the most relief.
+float cloudRelief(vec3 pw, float viewDist) {
+    vec3 pb = transpose(uBodyRot) * pw;
+    vec3 sb = transpose(uBodyRot) * uSunDir;
+    vec3 up = normalize(pb);
+    float mu = dot(up, sb);
+    vec3 side = sb - up * mu;
+    float len = length(side);
+    if (len < 1e-3) return 1.0;
+    float step1 = clamp(viewDist * 0.005, 3000.0, 60000.0);
+    float h0 = cloudField(pb, viewDist);
+    float rise = cloudField(pb + side / len * step1, viewDist) - h0;
+    float rise2 = cloudField(pb + side / len * step1 * 3.0, viewDist * 2.0) - h0;
+    float lowSun = 1.0 + 1.5 * (1.0 - clamp(mu, 0.0, 1.0));
+    return clamp(1.0 - (rise * 0.9 + max(rise2, 0.0) * 0.4) * lowSun, 0.3, 1.35);
+}
+
 float cloudDensityAt(vec3 pw, float viewDist) {
     vec3 pb = transpose(uBodyRot) * pw;
     vec3 d = normalize(pb);
@@ -55,11 +82,14 @@ float cloudDensityAt(vec3 pw, float viewDist) {
     float det = textureLod(uNoise3D, pb / 30000.0, max(log2(foot / 30000.0), 0.0)).r * 0.55 +
                 textureLod(uNoise3D, pb / 7000.0, max(log2(foot / 7000.0), 0.0)).g * 0.3 +
                 textureLod(uNoise3D, pb / 1800.0, max(log2(foot / 1800.0), 0.0)).b * 0.15 * near2;
-    float c = base + (det - 0.5) * 0.6 * near;
-    return smoothstep(0.32, 0.7, c);
+    // Farther out, ragged edges and gaps on scales that still show from orbit.
+    float wide = textureLod(uNoise3D, pb / 420000.0, max(log2(foot / 420000.0), 0.0)).g * 0.55 +
+                 textureLod(uNoise3D, pb / 130000.0, max(log2(foot / 130000.0), 0.0)).b * 0.45;
+    float c = base + (det - 0.5) * 0.6 * near + (wide - 0.5) * 0.7 * (1.0 - 0.6 * near);
+    return smoothstep(0.3, 0.78, c);
 }
 
-vec3 cloudLight(vec3 pw, vec3 rd, float dens) {
+vec3 cloudLight(vec3 pw, vec3 rd, float dens, float relief) {
     vec3 up = normalize(pw);
     float mu = dot(up, uSunDir);
     vec3 T = uHasAtm == 1 ? transmittanceToTop(length(pw), mu) : vec3(1.0);
@@ -74,7 +104,7 @@ vec3 cloudLight(vec3 pw, vec3 rd, float dens) {
     float below = smoothstep(0.0, -0.3, dot(rd, up)); // looking down at the top
     float thick = mix(0.45, 1.0, below) * mix(1.0, 0.75, dens);
     // Normalised to unit sun irradiance; the caller applies the sun colour and intensity.
-    vec3 direct = T * day * phase * shade * thick * max(mu * 0.7 + 0.3, 0.0) / PI;
+    vec3 direct = T * day * phase * shade * thick * relief * max(mu * 0.7 + 0.3, 0.0) / PI;
     vec3 amb = skyAmbient(length(pw), mu) * 0.9;
     return uCloudColor * (direct + amb);
 }
@@ -106,8 +136,12 @@ void main() {
         ivec2 hmax = textureSize(uCloudDist, 0) - 1;
         for (int j = 0; j < 2; j++)
             for (int i = 0; i < 2; i++) tvol = min(tvol, texelFetch(uCloudDist, clamp(h0 + ivec2(i, j), ivec2(0), hmax), 0).r);
-        if (tvol < 1e29 && tvol < tScene * 1.02) cvol = texture(uCloudVol, vUV);
-        else tvol = 1e30;
+        if (tvol < 1e29 && tvol < tScene * 1.02) {
+            // A small tent filter takes out what is left of the ray jitter.
+            vec2 o = 0.6 / vec2(textureSize(uCloudVol, 0));
+            cvol = 0.25 * (texture(uCloudVol, vUV + vec2(o.x, o.y)) + texture(uCloudVol, vUV + vec2(-o.x, o.y)) +
+                           texture(uCloudVol, vUV + vec2(o.x, -o.y)) + texture(uCloudVol, vUV + vec2(-o.x, -o.y)));
+        } else tvol = 1e30;
     }
 
     // Cloud shell crossings inside the segment.
@@ -136,8 +170,9 @@ void main() {
     float pR = phaseRayleigh(cosT), pM = phaseMie(cosT, uMieG);
     vec3 L = vec3(0.0);
     vec3 Tv = vec3(1.0);
-    int N = uSteps;
     float seg = tEnd - t0;
+    // Short rays (nearby ground) need few steps.
+    int N = clamp(int(float(uSteps) * (0.3 + 0.7 * smoothstep(3000.0, 80000.0, seg))), 8, uSteps);
     // Concentrate samples near the camera when it is inside the atmosphere.
     bool inside = length(ro) < uAtmTop;
     float tPrev = t0;
@@ -156,7 +191,19 @@ void main() {
         vec3 ext = uBetaR * dR + (uBetaM + uBetaMA) * dM + uBetaO * dO;
         float mu = dot(p / r, uSunDir);
         vec3 Ts = transmittanceToTop(r, mu);
-        vec3 scat = (uBetaR * dR * pR + uBetaM * dM * pM) * Ts;
+        // Cloud overhead (towards the sun) shades the air under it and replaces the
+        // sunlight there with grey: overcast is not blue, and gaps let beams through.
+        float lit = 1.0;
+        if (uHasClouds == 1 && uOpaqueDeck == 0 && r < uCloudR) {
+            vec3 pcs = p + uSunDir * ((uCloudR - r) / max(mu, 0.15));
+            float cov = textureLod(uClouds, transpose(uBodyRot) * pcs, max(log2(t * 0.0013 / (uAtmR * 0.00153)), 0.0)).r;
+            lit = 1.0 - 0.92 * smoothstep(0.2, 0.85, cov);
+        }
+        // Direct light scattered once, plus light arriving from the whole sky (it
+        // has scattered before): that is what whitens the horizon and far haze.
+        vec3 J = skyAmbientT(mu > 0.02 ? Ts : transmittanceToTop(r, 0.02), mu);
+        J = mix(vec3(dot(J, vec3(0.3, 0.5, 0.2))) * 0.8, J * 0.35, lit);
+        vec3 scat = (uBetaR * dR * pR + uBetaM * dM * pM) * Ts * lit + (uBetaR * dR + uBetaM * dM) * J;
         // Rain shafts below the cloud base: grey curtains, lit mostly by the sky
         // since the cloud above shades them.
         if (uHasClouds == 1 && uOpaqueDeck == 0 && uVolClouds == 0 && r < uCloudR) {
@@ -174,14 +221,21 @@ void main() {
         }
         vec3 stepT = exp(-ext * dt);
         // Integrate in-scattering analytically over the step.
-        vec3 S = scat * (1.0 - stepT) / max(ext, vec3(1e-12));
-        L += Tv * S;
-        Tv *= stepT;
+        vec3 src = scat / max(ext, vec3(1e-12));
         if (tvol <= tn) {
+            // The volumetric clouds stand inside this step: split it at their distance.
+            // (Put at its end, a cloud gained or lost a whole step of haze from one
+            // pixel to the next: speckled edges.)
+            vec3 Tf = exp(-ext * clamp(tvol - (tn - dt), 0.0, dt));
+            L += Tv * src * (1.0 - Tf);
+            Tv *= Tf;
             L += Tv * cvol.rgb;
             Tv *= cvol.a;
+            stepT = min(stepT / max(Tf, vec3(1e-6)), vec3(1.0));
             tvol = 1e30;
         }
+        L += Tv * src * (1.0 - stepT);
+        Tv *= stepT;
         // Composite the cloud layer where the ray crosses it.
         for (int c = 0; c < 2; c++) {
             float tc = c == 0 ? tc0 : tc1;
@@ -194,7 +248,7 @@ void main() {
             // With volumetric clouds the layer only covers the far range they fade out in.
             if (uVolClouds == 1) alpha *= smoothstep(80000.0, 300000.0, tc);
             if (alpha > 0.002) {
-                vec3 cl = cloudLight(pc, rd, dens);
+                vec3 cl = cloudLight(pc, rd, dens, uOpaqueDeck == 1 ? 1.0 : cloudRelief(pc, tc));
                 vec3 pcb = transpose(uBodyRot) * pc;
                 // Lightning shows the cloud's own structure, lit from inside.
                 for (int f = 0; f < uFlashCount; f++)
@@ -209,7 +263,7 @@ void main() {
         Tv *= cvol.a;
     }
     // Rough multiple scattering boost.
-    L *= 1.12;
+    L *= 1.05;
     outColor = vec4(min(L * uSunIrr * uSunColor * exposure(), vec3(2e4)), 1.0);
     outTrans = vec4(uAtmoDebug == 1 ? vec3(0.0) : Tv, 1.0);
 }

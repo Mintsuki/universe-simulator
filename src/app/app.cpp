@@ -1743,7 +1743,21 @@ int App::run() {
                     }
                 }
                 const vec3 lum(0.2126f, 0.7152f, 0.0722f);
-                vec3 white = glm::mix(vec3(1.0f), c, 0.7f * (float)smoothstepd(0.05, 5.0, E));
+                // ... and to the air: deep or dusty atmospheres redden all daylight.
+                // Balanced for the light at noon, so sunsets stay warm.
+                for (size_t i = 0; i < sys.bodies.size(); i++) {
+                    const Body& b = sys.bodies[i];
+                    if (!b.alive || !b.atm.present) continue;
+                    const Atmosphere& a = b.atm;
+                    double h = std::max(glm::length(sys.bodyPos((int)i) - cam_.pos) - b.radius, 0.0);
+                    if (h > a.height) continue;
+                    vec3 od = a.rayleigh * (float)(a.scaleHeightR * std::exp(-h / a.scaleHeightR)) +
+                              (a.mie + a.mieAbsorb) * (float)(a.scaleHeightM * std::exp(-h / a.scaleHeightM));
+                    vec3 t = glm::exp(-od);
+                    t = glm::max(t / std::max(t.r, std::max(t.g, t.b)), vec3(0.15f));
+                    c *= glm::mix(vec3(1.0f), t, 0.8f);
+                }
+                vec3 white = glm::mix(vec3(1.0f), c, 0.85f * (float)smoothstepd(0.05, 5.0, E));
                 renderer_.whiteBalance = glm::dot(white, lum) / white;
             }
         }
