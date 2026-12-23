@@ -28,6 +28,8 @@ std::string shaderDir() {
     return g_shaderDir;
 }
 
+void setShaderDir(const std::string& dir) { g_shaderDir = dir; }
+
 static bool readFile(const std::string& path, std::string& out) {
     std::ifstream f(path, std::ios::binary);
     if (!f) return false;
@@ -245,14 +247,31 @@ GLuint makeFullscreenVAO() {
     return vao;
 }
 
+static int g_profileFrames = 0; // left to measure for the script command `passes`
+static std::string g_profileLabel;
+static bool g_profileFresh = false;
+void gpuProfileRun(int frames, const std::string& label) {
+    g_profileFrames = frames;
+    g_profileLabel = label;
+    g_profileFresh = true;
+}
+
 void gpuProfile(const char* pass) {
-    static const bool on = getenv("PROFILE") != nullptr;
-    if (!on) return;
+    static const bool always = getenv("PROFILE") != nullptr;
+    if (!always && g_profileFrames <= 0) return;
     using clock = std::chrono::steady_clock;
     static clock::time_point last = clock::now(), report = last;
     static std::vector<std::pair<std::string, double>> sums;
     static int frames = 0;
     glFinish();
+    if (g_profileFresh) { // (from the start of a frame)
+        if (std::string(pass) != "present") return;
+        g_profileFresh = false;
+        sums.clear();
+        frames = 0;
+        last = report = clock::now();
+        return;
+    }
     auto now = clock::now();
     double ms = std::chrono::duration<double, std::milli>(now - last).count();
     last = now;
@@ -261,7 +280,8 @@ void gpuProfile(const char* pass) {
         if (n == pass) { t += ms; found = true; }
     if (!found) sums.push_back({pass, ms});
     if (std::string(pass) == "present") frames++;
-    if (std::chrono::duration<double>(now - report).count() > 2.0 && frames) {
+    const bool asked = g_profileFrames > 0;
+    if (asked ? frames >= g_profileFrames : std::chrono::duration<double>(now - report).count() > 2.0 && frames) {
         std::string s;
         for (auto& [n, t] : sums) {
             char buf[64];
@@ -269,7 +289,8 @@ void gpuProfile(const char* pass) {
             s += buf;
             t = 0;
         }
-        LOGI("profile (ms): %s", s.c_str());
+        LOGI("%s (ms): %s all %.1f", asked ? ("passes " + g_profileLabel).c_str() : "profile", s.c_str(), std::chrono::duration<double, std::milli>(now - report).count() / frames);
+        g_profileFrames = 0;
         frames = 0;
         report = now;
     }

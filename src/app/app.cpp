@@ -59,7 +59,12 @@ bool App::initWindow() {
         return false;
     }
     SDL_GL_MakeCurrent(window_, gl_);
-    SDL_GL_SetSwapInterval(1);
+    // In step with the display, but a frame that comes late is shown at once instead of waiting
+    // for the next turn (that would drop 25 frames a second to 20), where the driver can.
+    if (!SDL_GL_SetSwapInterval(-1)) {
+        SDL_GL_SetSwapInterval(1);
+        LOGI("no adaptive sync here: late frames wait for the display");
+    }
     LOGI("OpenGL %s on %s", (const char*)glGetString(GL_VERSION), (const char*)glGetString(GL_RENDERER));
     if (getenv("GL_DEBUG")) {
         // Driver messages for errors and warnings, reported at the failing call.
@@ -2773,6 +2778,27 @@ void App::runScript() {
             double d, el, az;
             ss >> i >> d >> el >> az;
             if (world_->system && i < (int)world_->system->bodies.size()) compactView(i, d, el, az);
+        } else if (cmd == "passes") {
+            // passes <frames> <label>: measure how long each pass takes, on average
+            int n = 30;
+            std::string label;
+            ss >> n >> label;
+            gpuProfileRun(n, label);
+            scriptWait_ = n + 2;
+            break;
+        } else if (cmd == "shaders") {
+            // shaders <dir>: go on with the shaders of another directory (to compare the same picture)
+            std::string dir;
+            ss >> dir;
+            setShaderDir(dir);
+            renderer_.reloadShaders();
+            systemRenderer_->reload();
+        } else if (cmd == "env") {
+            // env <NAME> [value]: set or clear one of the switches for testing that are read every frame
+            std::string name, value;
+            ss >> name;
+            if (ss >> value) setenv(name.c_str(), value.c_str(), 1);
+            else unsetenv(name.c_str());
         } else if (cmd == "fps") {
             LOGI("fps %.1f (%.1f ms)", fps_, frameMs_);
         } else if (cmd == "info") {

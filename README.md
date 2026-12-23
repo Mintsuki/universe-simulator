@@ -331,6 +331,10 @@ riverlevels I [SAMPLES]   (does the water of the rivers stand above the land bes
 map I VIEW [ZOOM LAT LON] | map off                 (VIEW: 0 physical, 1 elevation, 2 basins,
                            3 rivers, 4 temperature, 5 moisture, 6 climate, 7 plates, 8 weather)
 cursor X Y [click|double] (point at something in the interface)
+passes FRAMES LABEL       (how long each drawing pass takes, on average)
+shaders DIR               (go on with the shaders of another directory, to compare the same
+                           picture; best after `pause`)
+env NAME [VALUE]          (set or clear one of the environment variables below on the way)
 validate I                (is the terrain on screen the same as the CPU computes?)
 groundmap I LAT LON KM FILE.png                     (the ground there from above; explains its
                            sharpest jumps in the log)
@@ -357,6 +361,9 @@ each pass, `FORCE_PRECIP=rain|snow` and `FORCE_HAIL=MM` bring on precipitation
 anywhere, `FORCE_FOG=0..1` sets the fog, `NO_OROGRAPHY=1` leaves land, water and
 seasons out of the weather, `NO_STORMS=1` leaves out single thunderstorms, and
 `NO_HAZE_GRID=1` marches the haze per pixel instead of through the grid.
+`CLOUD_BLOCK=2..4` fixes how many pixels squared share one ray through the clouds
+each frame (3, and 4 where they take long), and `NO_HIDING=1` colours the ground
+even where the clouds hide it.
 
 ## Layout
 

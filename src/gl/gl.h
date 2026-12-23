@@ -103,4 +103,6 @@ void glCheck(const char* where);
 // Frame profiler (PROFILE=1 in the environment): waits for the GPU and charges the
 // time since the last call to a named pass; averages are logged every 2 seconds.
 void gpuProfile(const char* pass);
+void gpuProfileRun(int frames, const std::string& label); // measure the next frames, then log the mean
+void setShaderDir(const std::string& dir); // (reload the shaders after it)
 GLuint makeFullscreenVAO();
