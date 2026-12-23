@@ -19,4 +19,4 @@ d desert      | dayview 2 3; ready 2; landview 2 400 -5
 d moon        | dayview 8 3; ready 8; landview 8 400 -5
 d giant       | dayview 3 3
 d asteroid    | findsmall belt 0; found dayview @ 3; found ready @ 60
-d comet       | cometview 35 9000000 80 20
+d comet       | findsmall comet 0; found cometview @ 9000000 80 20

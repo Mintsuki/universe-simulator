@@ -178,50 +178,11 @@ struct Maker {
 
 // A swarm keeps out of step with the giant that stirs it: these are the orbits which
 // come round a whole number of times to a few of its own (Kirkwood's gaps).
-bool inBeltGap(double a, double aGiant) {
+static bool inBeltGap(double a, double aGiant) {
     if (aGiant <= 0) return false;
     for (double f : {0.3968, 0.4807, 0.5429, 0.5682, 0.6300})
         if (std::abs(a / aGiant - f) < 0.0065 * (f > 0.6 ? 1.6 : 1.0)) return true;
     return false;
-}
-
-dvec3 BeltDot::at(double since) const {
-    double m = std::fmod(M + n * since, TAU), E = m;
-    for (int i = 0; i < 5; i++) E -= (E - e * std::sin(E) - m) / (1.0 - e * std::cos(E));
-    double x = a * (std::cos(E) - e), y = a * std::sqrt(1.0 - e * e) * std::sin(E), c = std::cos(peri), s = std::sin(peri);
-    double X = c * x - s * y, Y = s * x + c * y, Z = std::sin(inc) * Y;
-    Y *= std::cos(inc);
-    c = std::cos(lan), s = std::sin(lan);
-    return dvec3(c * X - s * Y, s * X + c * Y, Z);
-}
-
-std::vector<BeltDot> beltDots(const Belt& b, double t) {
-    Rng r(b.seed);
-    std::vector<BeltDot> dots;
-    dots.reserve(b.count);
-    const double nCamp = std::sqrt(b.mu / std::pow(0.5 * (b.aIn + b.aOut), 3.0));
-    for (int i = 0; i < b.count; i++) {
-        BeltDot o;
-        for (int k = 0; k < 30; k++) {
-            // (Thinning out towards the edges.)
-            double u = 0.5 * (r.uniform() + r.uniform());
-            o.a = lerpd(b.aIn, b.aOut, lerpd(r.uniform(), u, 0.6));
-            if (!inBeltGap(o.a, b.aGiant)) break;
-        }
-        o.e = std::min(r.rayleigh(b.ecc), 0.4), o.inc = std::min(r.rayleigh(b.inc), 0.8), o.lan = r.uniform() * TAU, o.peri = r.uniform() * TAU;
-        o.bright = 0.35 + 0.65 * std::pow(r.uniform(), 2.0);
-        if (b.camp) {
-            o.n = nCamp;
-            double off = r.normal() * 0.16;
-            o.M = b.lonAtT + o.n * (t - b.t) + (off + 0.25 * off * std::abs(off) * b.camp) - o.lan - o.peri;
-        } else {
-            o.n = std::sqrt(b.mu / (o.a * o.a * o.a));
-            o.M = r.uniform() * TAU + o.n * t;
-        }
-        o.M = std::fmod(o.M, TAU);
-        dots.push_back(o);
-    }
-    return dots;
 }
 
 void addSmallBodies(StarSystem& sys, const SmallSetup& s) {
@@ -278,7 +239,7 @@ void addSmallBodies(StarSystem& sys, const SmallSetup& s) {
             int n = P.rings ? q.irange(1, 3) : q.chance(0.5) ? 1 : 0;
             for (int k = 0; k < n; k++) {
                 double a = (P.rings ? P.ringOuter * (1.04 + 0.12 * k) : P.radius * q.range(2.2, 3.2)) * q.range(1.0, 1.03);
-                if (farMoon[pi] > 0 && a > farMoon[pi]) break;
+                if ((farMoon[pi] > 0 && a > farMoon[pi]) || a > 0.3 * hill) break; // (farther out, close to a star, it would soon fall)
                 Body m = mk.make(hashCombine(P.id, 0x9800 + (uint64_t)k), q.logUniform(12e3, 85e3), P.sma / AU > s.frost ? Stuff::Ice : Stuff::Stone, P.sma / AU);
                 m.smallKind = SmallKind::InnerMoon;
                 double per = TAU * std::sqrt(a * a * a / P.gm());
@@ -314,112 +275,7 @@ void addSmallBodies(StarSystem& sys, const SmallSetup& s) {
         }
     }
 
-    // ---- Belts: where a giant kept a planet from forming, and beyond the last planet.
-    int giant = -1;
-    for (int i : planets)
-        if (giant < 0 && isGiant(i) && sys.bodies[i].sma / AU > 0.6 * s.frost) giant = i;
     const double last = planets.empty() ? 0.0 : sys.bodies[planets.back()].sma / AU;
-    auto asteroid = [&](const std::string& group, SmallKind kind, double R, Stuff what, double a, double e, double inc, double lan, double peri, double tau) {
-        Body b = mk.make(hashCombine(sys.star.id, 0xA0000 + (uint64_t)mk.number), R, what, a);
-        b.smallKind = kind;
-        b.group = group;
-        b.name = "(" + std::to_string(mk.number) + ") " + makeName(b.id ^ 0x4E414D45ull, 2, 3);
-        mk.number++;
-        mk.orbit(b, star, mu, a * AU, e, inc, lan, peri, tau, s.rot);
-        sys.bodies.push_back(b);
-    };
-    auto belt = [&](const std::string& name, SmallKind kind, double lo, double hi, int named, double Rmax, double eMean, double incMean, double aGiant, int dots, vec3 colour) {
-        hi = std::min(hi, s.limit);
-        if (lo * 1.08 > hi) return false;
-        Belt B;
-        B.name = name;
-        B.aIn = lo * AU, B.aOut = hi * AU;
-        B.ecc = eMean, B.inc = incMean;
-        B.aGiant = aGiant * AU;
-        B.count = dots;
-        B.color = colour;
-        B.seed = (uint32_t)r.next();
-        B.frame = s.rot;
-        B.parent = star;
-        B.mu = mu;
-        sys.belts.push_back(B);
-        for (int k = 0; k < named; k++) {
-            double a = 0;
-            for (int tr = 0; tr < 40; tr++) {
-                a = r.range(lo, hi);
-                if (!inBeltGap(a, aGiant)) break;
-            }
-            // A few large ones, and some of those a visitor could walk round in a day.
-            double R = k < named * 2 / 3 ? Rmax * std::pow(1.0 + k, -0.75) * r.range(0.85, 1.1) : r.logUniform(0.6e3, 14e3);
-            double per = TAU * std::sqrt(a * a * a * AU * AU * AU / mu);
-            asteroid(name, kind, R, kind == SmallKind::Distant ? Stuff::Ice : mk.asteroidStuff(r, a), a, std::min(r.rayleigh(eMean), 0.35), r.rayleigh(incMean), r.uniform() * TAU, r.uniform() * TAU,
-                     std::fmod(r.uniform() * per + s.t, per));
-        }
-        return true;
-    };
-    double beltIn = 0;
-    if (giant >= 0) {
-        const double aG = sys.bodies[giant].sma / AU;
-        // The widest stretch no planet sweeps clear.
-        double lo = 0.40 * aG, hi = 0.66 * aG, bestLo = 0, bestHi = 0, from = lo;
-        for (int i : planets) {
-            const Body& p = sys.bodies[i];
-            double a = p.sma / AU, w = std::max(9.0 * std::cbrt(p.mass / (3.0 * s.starMass)), 0.06) * a;
-            if (i == giant || a + w < lo || a - w > hi) continue;
-            if (a - w > from && (a - w) / from > bestHi / std::max(bestLo, 1e-9)) bestLo = from, bestHi = a - w;
-            from = std::max(from, a + w);
-        }
-        if (hi > from && (bestLo <= 0 || hi / from > bestHi / bestLo)) bestLo = from, bestHi = hi;
-        if (bestLo > 0 && bestHi / bestLo > 1.12) {
-            if (belt("Main belt", SmallKind::Belt, bestLo, bestHi, r.irange(16, 26), r.range(150e3, 480e3), 0.11, 0.12, aG, 6000, vec3(0.75f, 0.66f, 0.55f))) beltIn = bestLo;
-        }
-        // Trojans, sixty degrees ahead of a giant and behind it.
-        for (int i : planets) {
-            const Body P = sys.bodies[i];
-            if (!isGiant(i) || P.mass < 30.0 * M_EARTH || P.sma / AU < 0.3 * s.frost || !r.chance(0.7)) continue;
-            const double aP = P.sma / AU, n = std::sqrt(mu / (P.sma * P.sma * P.sma));
-            // Where the giant is on its way round, in the plane of the system.
-            dvec3 rel = glm::inverse(s.rot) * (P.pos - (star >= 0 ? sys.bodies[0].pos : dvec3(0.0)));
-            const double lon = std::atan2(rel.y, rel.x);
-            for (int side = 1; side >= -1; side -= 2) {
-                Belt B;
-                B.name = "Trojans of " + P.name;
-                B.aIn = 0.99 * P.sma, B.aOut = 1.01 * P.sma;
-                B.ecc = 0.04, B.inc = 0.16;
-                B.camp = side;
-                B.count = 900;
-                B.color = vec3(0.62f, 0.52f, 0.44f);
-                B.seed = (uint32_t)r.next();
-                B.frame = s.rot;
-                B.parent = star;
-                B.mu = mu;
-                B.lonAtT = lon + side * PI / 3.0, B.t = s.t;
-                sys.belts.push_back(B);
-                int named = r.irange(2, 5);
-                for (int k = 0; k < named; k++) {
-                    double peri = r.uniform() * TAU, ahead = lon + side * PI / 3.0 + r.normal() * 0.12, lan = r.uniform() * TAU;
-                    asteroid(B.name, SmallKind::Trojan, 90e3 * std::pow(1.0 + k, -0.9) * r.range(0.5, 1.2), Stuff::Carbon, aP * r.range(0.997, 1.003), std::min(r.rayleigh(0.04), 0.12), std::min(r.rayleigh(0.15), 0.5),
-                             lan, peri, std::remainder(ahead - lan - peri, TAU) / n);
-                }
-            }
-        }
-        if (last * 1.3 < s.outer * 1.6) belt("Outer belt", SmallKind::Distant, last * 1.3, last * 1.75, r.irange(7, 13), r.range(250e3, 620e3), 0.09, 0.10, 0, 5000, vec3(0.62f, 0.60f, 0.68f));
-    } else if (!sys.belts.size() && r.chance(planets.empty() ? 0.5 : 0.85)) {
-        // No giant to herd them: rubble where the planets end.
-        double lo = planets.empty() ? s.frost * 0.7 : last * 1.32;
-        if (belt("Belt", SmallKind::Belt, lo, lo * r.range(1.45, 1.9), r.irange(14, 24), r.range(120e3, 420e3), 0.09, 0.11, 0, 6000, vec3(0.72f, 0.66f, 0.58f))) beltIn = lo;
-    }
-    // ---- Strays among the inner planets.
-    if (beltIn > 0) {
-        int n = r.irange(3, 6);
-        for (int k = 0; k < n; k++) {
-            double a = r.range(0.45, 0.85) * beltIn, e = std::clamp(beltIn * r.range(0.9, 1.15) / a - 1.0, 0.1, 0.75);
-            if (a * (1.0 - e) < 5.0 * starR) continue;
-            double per = TAU * std::sqrt(a * a * a * AU * AU * AU / mu);
-            asteroid("Strays among the planets", SmallKind::Stray, r.logUniform(0.25e3, 9e3), mk.asteroidStuff(r, a), a, e, r.rayleigh(0.14), r.uniform() * TAU, r.uniform() * TAU, std::fmod(r.uniform() * per + s.t, per));
-        }
-    }
-
     // ---- Comets: some come round every few years, kept in by a giant; others drop in from
     // the far edge of the system, from any side, once in many thousand years.
     int nShort = r.irange(2, 5), nLong = r.irange(1, 3);
@@ -444,7 +300,90 @@ void addSmallBodies(StarSystem& sys, const SmallSetup& s) {
         mk.orbit(b, star, mu, a * AU, e, inc, q.uniform() * TAU, q.uniform() * TAU, tau + s.t, s.rot);
         sys.bodies.push_back(b);
     }
-    LOGI("%s: %zu small bodies, %zu belts", sys.star.name().c_str(), sys.bodies.size() - big, sys.belts.size());
+    // ---- Belts: where a giant kept a planet from forming, and beyond the last planet.
+    int giant = -1;
+    for (int i : planets)
+        if (giant < 0 && isGiant(i) && sys.bodies[i].sma / AU > 0.6 * s.frost) giant = i;
+    auto asteroid = [&](const std::string& group, SmallKind kind, double R, Stuff what, double a, double e, double inc, double lan, double peri, double tau) {
+        Body b = mk.make(hashCombine(sys.star.id, 0xA0000 + (uint64_t)mk.number), R, what, a);
+        b.smallKind = kind;
+        b.group = group;
+        b.name = "(" + std::to_string(mk.number) + ") " + makeName(b.id ^ 0x4E414D45ull, 2, 3);
+        mk.number++;
+        mk.orbit(b, star, mu, a * AU, e, inc, lan, peri, tau, s.rot);
+        sys.bodies.push_back(b);
+    };
+    // Every member is a body of its own, with its place in the gravity of all the others: a belt
+    // has as many as can be followed. A few large ones, many small ones.
+    auto sizeOf = [&](int k, int n, double Rmax) { return std::max(Rmax * std::pow(1.0 + k, -0.52) * r.range(0.85, 1.15), 0.4e3) * (k > n / 2 ? r.range(0.25, 1.0) : 1.0); };
+    auto belt = [&](const std::string& name, SmallKind kind, double lo, double hi, int members, double Rmax, double eMean, double incMean, double aGiant) {
+        hi = std::min(hi, s.limit);
+        if (lo * 1.08 > hi) return false;
+        sys.bodies.reserve(sys.bodies.size() + members + 64);
+        for (int k = 0; k < members; k++) {
+            double a = 0;
+            for (int tr = 0; tr < 40; tr++) {
+                // (Thinning out towards the edges.)
+                a = lerpd(lo, hi, lerpd(r.uniform(), 0.5 * (r.uniform() + r.uniform()), 0.6));
+                if (!inBeltGap(a, aGiant)) break;
+            }
+            double per = TAU * std::sqrt(a * a * a * AU * AU * AU / mu);
+            asteroid(name, kind, sizeOf(k, members, Rmax), kind == SmallKind::Distant ? Stuff::Ice : mk.asteroidStuff(r, a), a, std::min(r.rayleigh(eMean), 0.35), std::min(r.rayleigh(incMean), 0.7),
+                     r.uniform() * TAU, r.uniform() * TAU, std::fmod(r.uniform() * per + s.t, per));
+        }
+        return true;
+    };
+    double beltIn = 0;
+    if (giant >= 0) {
+        const double aG = sys.bodies[giant].sma / AU;
+        // The widest stretch no planet sweeps clear.
+        double lo = 0.40 * aG, hi = 0.66 * aG, bestLo = 0, bestHi = 0, from = lo;
+        for (int i : planets) {
+            const Body& p = sys.bodies[i];
+            double a = p.sma / AU, w = std::max(9.0 * std::cbrt(p.mass / (3.0 * s.starMass)), 0.06) * a;
+            if (i == giant || a + w < lo || a - w > hi) continue;
+            if (a - w > from && (a - w) / from > bestHi / std::max(bestLo, 1e-9)) bestLo = from, bestHi = a - w;
+            from = std::max(from, a + w);
+        }
+        if (hi > from && (bestLo <= 0 || hi / from > bestHi / bestLo)) bestLo = from, bestHi = hi;
+        if (bestLo > 0 && bestHi / bestLo > 1.12) {
+            if (belt("Main belt", SmallKind::Belt, bestLo, bestHi, r.irange(1300, 2000), r.range(150e3, 480e3), 0.11, 0.12, aG)) beltIn = bestLo;
+        }
+        // Trojans, sixty degrees ahead of a giant and behind it.
+        for (int i : planets) {
+            const Body P = sys.bodies[i];
+            if (!isGiant(i) || P.mass < 30.0 * M_EARTH || P.sma / AU < 0.3 * s.frost || !r.chance(0.7)) continue;
+            const double aP = P.sma / AU, n = std::sqrt(mu / (P.sma * P.sma * P.sma));
+            // Where the giant is on its way round, in the plane of the system.
+            dvec3 rel = glm::inverse(s.rot) * (P.pos - (star >= 0 ? sys.bodies[0].pos : dvec3(0.0)));
+            const double lon = std::atan2(rel.y, rel.x);
+            for (int side = 1; side >= -1; side -= 2) {
+                const int members = r.irange(110, 240);
+                for (int k = 0; k < members; k++) {
+                    double off = r.normal() * 0.15, peri = r.uniform() * TAU, ahead = lon + side * PI / 3.0 + off + 0.25 * off * std::abs(off) * side, lan = r.uniform() * TAU;
+                    asteroid("Trojans of " + P.name, SmallKind::Trojan, sizeOf(k, members, 110e3), Stuff::Carbon, aP * r.range(0.997, 1.003), std::min(r.rayleigh(0.04), 0.12), std::min(r.rayleigh(0.15), 0.5),
+                             lan, peri, std::remainder(ahead - lan - peri, TAU) / n);
+                }
+            }
+        }
+        if (last * 1.3 < s.outer * 1.6) belt("Outer belt", SmallKind::Distant, last * 1.3, last * 1.75, r.irange(700, 1100), r.range(250e3, 620e3), 0.09, 0.10, 0);
+    } else if (r.chance(planets.empty() ? 0.5 : 0.85)) {
+        // No giant to herd them: rubble where the planets end.
+        double lo = planets.empty() ? s.frost * 0.7 : last * 1.32;
+        if (belt("Belt", SmallKind::Belt, lo, lo * r.range(1.45, 1.9), r.irange(1200, 1900), r.range(120e3, 420e3), 0.09, 0.11, 0)) beltIn = lo;
+    }
+    // ---- Strays among the inner planets.
+    if (beltIn > 0) {
+        int n = r.irange(15, 40);
+        for (int k = 0; k < n; k++) {
+            double a = r.range(0.45, 0.85) * beltIn, e = std::clamp(beltIn * r.range(0.9, 1.15) / a - 1.0, 0.1, 0.75);
+            if (a * (1.0 - e) < 5.0 * starR) continue;
+            double per = TAU * std::sqrt(a * a * a * AU * AU * AU / mu);
+            asteroid("Strays among the planets", SmallKind::Stray, r.logUniform(0.25e3, 9e3), mk.asteroidStuff(r, a), a, e, r.rayleigh(0.14), r.uniform() * TAU, r.uniform() * TAU, std::fmod(r.uniform() * per + s.t, per));
+        }
+    }
+
+    LOGI("%s: %zu small bodies", sys.star.name().c_str(), sys.bodies.size() - big);
 }
 
 // ---------------- How they move ----------------
@@ -474,8 +413,9 @@ void StarSystem::advanceSmall(const Track& T, const std::vector<int>& small) {
         for (size_t k = 0; k < H; k++)
             if (T.heavy[k] == b.parent) par = (int)k;
         dvec3 x = b.pos, v = b.vel;
-        std::vector<char> in(H);
-        std::vector<dvec3> at(H);
+        static thread_local std::vector<char> in;
+        static thread_local std::vector<dvec3> at;
+        in.resize(H), at.resize(H);
         // Everything's pull, in steps as fine as the nearest body calls for.
         auto direct = [&](int s) {
             double need = 1e300;
@@ -603,9 +543,13 @@ void StarSystem::advanceSmall(const Track& T, const std::vector<int>& small) {
             }
         }
     };
-    if (T.steps * small.size() < 400) for (size_t i = 0; i < small.size(); i++) one((int)i);
-    else JobSystem::get().parallelFor((int)small.size(), one);
-    if (changed) collisions++;
+    const int n = (int)small.size(), block = 48;
+    if (n < 40) for (int i = 0; i < n; i++) one(i);
+    else
+        JobSystem::get().parallelFor((n + block - 1) / block, [&](int k) {
+            for (int i = k * block; i < std::min(k * block + block, n); i++) one(i);
+        });
+    if (changed) sortOut();
 }
 
 int StarSystem::advance(double newTime, int maxSteps) {
@@ -634,7 +578,7 @@ int StarSystem::advance(double newTime, int maxSteps) {
             advanceSmall(*track_, small);
             small.erase(std::remove_if(small.begin(), small.end(), [&](int i) { return !bodies[i].alive; }), small.end());
         }
-        if (collisions != before) recomputeTimestep();
+        if (collisions != before) sortOut(), recomputeTimestep();
     }
     lastSteps = steps;
     return steps;

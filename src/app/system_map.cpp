@@ -1,5 +1,4 @@
 #include "app/system_map.h"
-#include "core/jobs.h"
 #include "system/small_bodies.h"
 #include "imgui.h"
 #include <algorithm>
@@ -30,48 +29,40 @@ static ImU32 colourOf(const Body& b, float alpha = 1.0f) {
     return IM_COL32((int)(c.r * 255), (int)(c.g * 255), (int)(c.b * 255), (int)(alpha * 255));
 }
 
-dvec3 SystemMap::squeeze(const dvec3& p) const {
-    double r = glm::length(p);
-    if (!even || r <= 0) return p;
-    return p * (unit_ * std::log1p(r / unit_) / r);
-}
-
 void SystemMap::focus(uint64_t id, double span) {
-    focus_ = id;
-    pan_ = vec2(0.0f);
-    wantWhole_ = false;
-    if (span > 0) spanTo_ = span;
+    wanted_ = id;
+    wantSpan_ = span;
 }
 
-void SystemMap::enter(const StarSystem& s, double t) {
+void SystemMap::zoom(double factor) {
+    spanTo_ /= factor;
+    zoomAt_ = dvec2(0.0);
+}
+
+void SystemMap::enter(const StarSystem& s) {
     of_ = &s;
     star_ = s.star.id;
     focus_ = 0;
+    span_ = 0;
+    lag_ = dvec3(0.0);
     wantWhole_ = true;
     // The plane most of what circles there keeps to.
     dvec3 L(0.0);
-    double inner = 1e300;
-    for (const Body& b : s.bodies) {
-        if (!b.alive || b.small || b.type == BodyType::Star || b.level != 1) continue;
-        dvec3 l = glm::cross(b.pos - s.bodies[0].pos, b.vel - s.bodies[0].vel);
-        if (glm::length(l) > 0) L += glm::normalize(l);
-        inner = std::min(inner, b.sma);
-    }
-    if (glm::length(L) < 1e-6) L = s.belts.empty() ? dvec3(0, 0, 1) : s.belts[0].frame * dvec3(0, 0, 1);
-    north_ = glm::normalize(L);
+    for (int pass = 0; pass < 2 && glm::length(L) < 1e-6; pass++)
+        for (const Body& b : s.bodies) {
+            if (!b.alive || b.small != (pass == 1) || b.type == BodyType::Star || b.type == BodyType::Comet || b.level != 1) continue;
+            dvec3 l = glm::cross(b.pos - s.bodies[0].pos, b.vel - s.bodies[0].vel);
+            if (glm::length(l) > 0) L += glm::normalize(l);
+        }
+    north_ = glm::length(L) > 1e-6 ? glm::normalize(L) : dvec3(0, 0, 1);
     east_ = glm::normalize(glm::cross(std::abs(north_.x) < 0.9 ? dvec3(1, 0, 0) : dvec3(0, 1, 0), north_));
-    unit_ = inner < 1e299 ? std::max(inner * 0.8, 0.02 * AU) : 0.3 * AU;
-    dots_.clear();
-    for (const Belt& b : s.belts) dots_.push_back(beltDots(b, t));
-    dotsAt_ = t;
-    dotPosAt_ = -1e300;
 }
 
 SystemMap::Result SystemMap::draw(const Context& c) {
     Result out;
     if (!visible) return out;
     const StarSystem& S = *c.sys;
-    if (of_ != &S || star_ != S.star.id || dots_.size() != S.belts.size()) enter(S, c.simTime);
+    if (of_ != &S || star_ != S.star.id) enter(S);
     ImGuiViewport* vp = ImGui::GetMainViewport();
     ImGui::SetNextWindowSize(ImVec2(vp->Size.x * 0.96f, vp->Size.y * 0.94f), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + vp->Size.x * 0.5f, vp->Pos.y + vp->Size.y * 0.5f), ImGuiCond_FirstUseEver, ImVec2(0.5f, 0.5f));
@@ -85,22 +76,15 @@ SystemMap::Result SystemMap::draw(const Context& c) {
         return out;
     }
     // ---- What to show
-    if (ImGui::Checkbox("Even spacing", &even)) wantWhole_ = true, dotPosAt_ = -1e300;
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Squeezes the distances, so that near and far orbits can be told apart.\nUnticked: true to scale");
-    ImGui::SameLine();
     ImGui::Checkbox("Moons", &moons_);
     ImGui::SameLine();
     ImGui::Checkbox("Asteroids", &asteroids_);
     ImGui::SameLine();
     ImGui::Checkbox("Comets", &comets_);
-    if (!S.belts.empty()) {
-        ImGui::SameLine();
-        ImGui::Checkbox("Belts", &belts_);
-    }
     ImGui::SameLine();
     ImGui::Checkbox("Names", &names_);
     ImGui::SameLine();
-    if (ImGui::Button("Whole system")) wantWhole_ = true, focus_ = 0;
+    if (ImGui::Button("Whole system")) wantWhole_ = true;
     ImGui::SameLine();
     if (ImGui::Button("From above")) pitch_ = 90;
     ImGui::SameLine(0, 24);
@@ -110,251 +94,311 @@ SystemMap::Result SystemMap::draw(const Context& c) {
 
     const float side = 330.0f;
     ImVec2 at = ImGui::GetCursorScreenPos(), avail = ImGui::GetContentRegionAvail();
-    ImVec2 size(std::max(avail.x - side - 10.0f, 220.0f), std::max(avail.y - 22.0f, 160.0f)), end(at.x + size.x, at.y + size.y), mid(at.x + size.x * 0.5f, at.y + size.y * 0.5f);
+    ImVec2 size(std::max(avail.x - side - 10.0f, 220.0f), std::max(avail.y - 22.0f, 160.0f)), end(at.x + size.x, at.y + size.y);
+    const dvec2 mid(at.x + size.x * 0.5, at.y + size.y * 0.5);
     ImGui::InvisibleButton("##sky", size, ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight | ImGuiButtonFlags_MouseButtonMiddle);
-    const bool over = ImGui::IsItemHovered(), held = ImGui::IsItemActive();
+    const bool over = ImGui::IsItemHovered(), held = ImGui::IsItemActive(), let = ImGui::IsItemDeactivated();
     ImGuiIO& io = ImGui::GetIO();
+    const dvec2 mouse(io.MousePos.x, io.MousePos.y);
 
-    // ---- Places on the map
+    // ---- Where everything is (round the star, m)
     const dvec3 star = S.bodies[0].pos;
     const size_t N = S.bodies.size();
-    std::vector<dvec3> place(N), off(N); // on the map; and what to add to a place round its parent
-    std::vector<double> stretch(N, 1.0);
-    for (size_t i = 0; i < N; i++) {
-        const Body& b = S.bodies[i];
-        // Moons keep the shape of their orbits, at the scale of the map where their planet is.
-        const bool moon = b.level == 2 && b.parent >= 0 && S.bodies[b.parent].type != BodyType::Star;
-        if (!moon) {
-            dvec3 p = b.pos - star;
-            place[i] = squeeze(p);
-            double r = glm::length(p);
-            stretch[i] = r > 0 ? glm::length(place[i]) / r : 1.0;
-        }
-    }
-    for (size_t i = 0; i < N; i++) {
-        const Body& b = S.bodies[i];
-        if (b.level == 2 && b.parent >= 0 && S.bodies[b.parent].type != BodyType::Star) {
-            stretch[i] = stretch[b.parent];
-            place[i] = place[b.parent] + (b.pos - S.bodies[b.parent].pos) * stretch[i];
-        }
-    }
+    std::vector<dvec3> place(N);
+    for (size_t i = 0; i < N; i++) place[i] = S.bodies[i].pos - star;
+    auto isMoon = [&](const Body& b) { return b.level == 2 && b.parent >= 0 && S.bodies[b.parent].type != BodyType::Star; };
     int fi = focus_ ? S.findById(focus_) : 0;
     if (fi < 0) fi = 0, focus_ = 0;
+
+    // ---- The view
+    double perPx = std::max(span_, 1.0) / size.y;
+    dvec3 other = glm::cross(north_, east_), right, up, ahead;
+    auto turn = [&] {
+        const double cy = std::cos(yaw_ / DEG), sy = std::sin(yaw_ / DEG), cp = std::cos(pitch_ / DEG), sp = std::sin(pitch_ / DEG);
+        right = east_ * cy + other * sy, ahead = other * cy - east_ * sy, up = ahead * sp + north_ * cp;
+    };
+    turn();
+    auto flat = [&](const dvec3& d) { return dvec2(glm::dot(d, right), -glm::dot(d, up)) / perPx; }; // a distance, on the screen
+    auto px = [&](const dvec3& p) { return mid + pan_ + flat(p - middle_); };
+    // Keeps up with another body from now on; nothing moves on the screen for that.
+    auto follow = [&](int i, bool asked) {
+        middle_ = place[fi] + lag_;
+        pan_ += flat(place[i] - middle_);
+        lag_ = dvec3(0.0);
+        fi = i, focus_ = S.bodies[i].id, asked_ = asked;
+        middle_ = place[i];
+    };
+    // Shifts what is followed into the middle, smoothly.
+    auto toMiddle = [&] {
+        lag_ += (right * -pan_.x + up * pan_.y) * perPx;
+        pan_ = dvec2(0.0);
+    };
     if (wantWhole_) {
-        // Out to the last planet or belt, and the comets inside of that.
+        // Out to the last planet or belt; the comets come from farther still.
         double reach = 0;
         for (size_t i = 0; i < N; i++)
-            if (const Body& b = S.bodies[i]; b.alive && b.level == 1 && !b.small && b.type != BodyType::Star) reach = std::max(reach, glm::length(squeeze(dvec3(b.sma * (1.0 + b.ecc), 0, 0))));
-        for (const Belt& b : S.belts) reach = std::max(reach, squeeze(dvec3(b.aOut * 1.05, 0, 0)).x);
+            if (const Body& b = S.bodies[i]; b.alive && b.level == 1 && b.type != BodyType::Star && b.type != BodyType::Comet) reach = std::max(reach, b.small ? b.sma : b.sma * (1.0 + b.ecc));
         if (reach <= 0)
-            for (size_t i = 1; i < N; i++) reach = std::max(reach, std::min(glm::length(squeeze(dvec3(S.bodies[i].sma, 0, 0))), 30.0 * unit_));
-        spanTo_ = std::max(reach, unit_ * 0.5) * 2.25;
-        if (span_ <= 0) span_ = spanTo_;
-        pan_ = vec2(0.0f);
+            for (size_t i = 1; i < N; i++) reach = std::max(reach, std::min(S.bodies[i].sma, 30.0 * AU));
+        spanTo_ = std::max(reach, 0.05 * AU) * 2.25;
+        follow(0, true);
+        if (span_ <= 0) span_ = spanTo_, pan_ = dvec2(0.0);
+        toMiddle();
+        zoomAt_ = dvec2(0.0);
         wantWhole_ = false;
     }
-    // Turn, shift, zoom.
-    if (held && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 3.0f)) {
+    if (wanted_) {
+        if (int i = S.findById(wanted_); i >= 0) {
+            follow(i, true);
+            toMiddle();
+            zoomAt_ = dvec2(0.0);
+            if (wantSpan_ > 0) spanTo_ = wantSpan_;
+        }
+        wanted_ = 0;
+    }
+    // As in the sky: the left button drags the picture along, the right one turns it, round what
+    // is selected.
+    auto drag = [&](ImGuiMouseButton k) { return held && ImGui::IsMouseDown(k) && io.MouseDragMaxDistanceSqr[k] > 9.0f; };
+    const bool shifting = drag(ImGuiMouseButton_Left) || drag(ImGuiMouseButton_Middle), dragging = shifting || drag(ImGuiMouseButton_Right);
+    if (shifting) {
+        pan_ += dvec2(io.MouseDelta.x, io.MouseDelta.y);
+        zoomAt_ += dvec2(io.MouseDelta.x, io.MouseDelta.y);
+    } else if (dragging) {
+        middle_ = place[fi] + lag_;
+        // Round the body selected if it is to be seen, or else the place in the middle of the window.
+        dvec3 pivot = middle_ + (right * -pan_.x + up * pan_.y) * perPx;
+        const dvec3 look = glm::cross(right, up);
+        if (double k = glm::dot(look, north_); std::abs(k) > 0.15) pivot -= look * (glm::dot(pivot - place[fi], north_) / k);
+        if (int s = c.selected ? S.findById(c.selected) : -1; s >= 0)
+            if (dvec2 p = px(place[s]); p.x > at.x && p.x < end.x && p.y > at.y && p.y < end.y) pivot = place[s];
+        const dvec2 before = px(pivot);
         yaw_ -= io.MouseDelta.x * 0.3;
         pitch_ = std::clamp(pitch_ + io.MouseDelta.y * 0.3, -90.0, 90.0);
-        dragged_ = true;
+        turn();
+        pan_ += before - px(pivot);
+        zoomAt_ = pan_;
     }
-    if (held && (ImGui::IsMouseDragging(ImGuiMouseButton_Right, 1.0f) || ImGui::IsMouseDragging(ImGuiMouseButton_Middle, 1.0f))) pan_ += vec2(io.MouseDelta.x, io.MouseDelta.y);
+    const double least = std::min(S.bodies[fi].radius * 3.0, 1e8), most = 4e4 * AU;
+    int under = -1; // a body under the cursor, found further down in the frame before
+    if (hover_) under = S.findById(hover_);
     if (over && io.MouseWheel != 0.0f) {
-        double f = std::pow(0.8, (double)io.MouseWheel), was = spanTo_;
-        spanTo_ = std::clamp(spanTo_ * f, S.bodies[fi].radius * stretch[fi] * 3.0, 400.0 * AU * 200.0);
-        f = spanTo_ / was;
-        // (What lies under the cursor stays there, but for the body in the middle, which does.)
-        if (glm::length(pan_) > 0.5f || focus_ == 0) {
-            vec2 m(io.MousePos.x - mid.x, io.MousePos.y - mid.y);
-            pan_ = m + (pan_ - m) * (float)(1.0 / f);
-        }
+        // Zooms in on what is under the cursor; on a body, the view goes along with it from then on.
+        if (io.MouseWheel > 0 && under >= 0 && under != fi) follow(under, false);
+        spanTo_ *= std::pow(0.8, (double)io.MouseWheel);
+        // (One put in the middle on purpose stays there.)
+        const bool centred = under < 0 && fi > 0 && asked_ && glm::length(pan_) < 0.5;
+        zoomAt_ = centred || (under >= 0 && under == fi) ? pan_ : mouse - mid;
     }
-    const double ease = 1.0 - std::exp(-io.DeltaTime * 9.0);
-    double before = span_;
+    spanTo_ = std::clamp(spanTo_, least, most);
+    const double ease = 1.0 - std::exp(-io.DeltaTime * 9.0), before = span_;
     span_ = std::exp(lerpd(std::log(span_), std::log(spanTo_), ease));
-    (void)before;
-    middle_ += (place[fi] - middle_) * ease;
-    if (glm::length(place[fi] - middle_) < span_ * 1e-3) middle_ = place[fi]; // (keep up with it at any speed of time)
-    const double perPx = span_ / size.y;
-    const double cy = std::cos(yaw_ / DEG), sy = std::sin(yaw_ / DEG), cp = std::cos(pitch_ / DEG), sp = std::sin(pitch_ / DEG);
-    const dvec3 other = glm::cross(north_, east_), right = east_ * cy + other * sy, ahead = other * cy - east_ * sy, up = ahead * sp + north_ * cp;
-    auto px = [&](const dvec3& p) {
-        dvec3 d = p - middle_;
-        return ImVec2(mid.x + pan_.x + (float)std::clamp(glm::dot(d, right) / perPx, -4e5, 4e5), mid.y + pan_.y - (float)std::clamp(glm::dot(d, up) / perPx, -4e5, 4e5));
-    };
+    if (std::abs(span_ / spanTo_ - 1.0) < 1e-4) span_ = spanTo_;
+    pan_ = zoomAt_ + (pan_ - zoomAt_) * (before / span_);
+    perPx = span_ / size.y;
+    lag_ *= 1.0 - ease;
+    if (glm::length(lag_) < perPx * 0.2) lag_ = dvec3(0.0);
+    middle_ = place[fi] + lag_;
+    // Zoomed out from a body one had come upon: with what it goes round instead.
+    if (fi > 0 && !asked_ && span_ > 6.0 * S.bodies[fi].sma) follow(std::max(S.bodies[fi].parent, 0), false);
+
     ImDrawList* dl = ImGui::GetWindowDrawList();
     dl->PushClipRect(at, end, true);
     dl->AddRectFilled(at, end, IM_COL32(7, 9, 14, 255));
 
+    // A line, cut to the window while still in doubles (it may go on for billions of pixels).
+    auto line = [&](dvec2 a, dvec2 b, ImU32 col, float w) {
+        double t0 = 0, t1 = 1;
+        const dvec2 d = b - a, lo(at.x - 4.0, at.y - 4.0), hi(end.x + 4.0, end.y + 4.0);
+        for (int k = 0; k < 2; k++) {
+            if (d[k] == 0) {
+                if (a[k] < lo[k] || a[k] > hi[k]) return;
+                continue;
+            }
+            double u = (lo[k] - a[k]) / d[k], v = (hi[k] - a[k]) / d[k];
+            t0 = std::max(t0, std::min(u, v)), t1 = std::min(t1, std::max(u, v));
+        }
+        if (t0 >= t1) return;
+        dvec2 p = a + d * t0, q = a + d * t1;
+        dl->AddLine(ImVec2((float)p.x, (float)p.y), ImVec2((float)q.x, (float)q.y), col, w);
+    };
+    // An ellipse m + u cos E + v sin E on the screen, once round from E0 backwards, in pieces as
+    // fine as it takes; tone(0..1): its colour along the way.
+    auto ellipse = [&](const dvec2& m, const dvec2& u, const dvec2& v, double E0, auto&& tone, float w) {
+        auto on = [&](double E) { return m + u * std::cos(E) + v * std::sin(E); };
+        auto piece = [&](auto&& self, double Ea, const dvec2& a, double Eb, const dvec2& b, int deep) -> void {
+            const double Em = 0.5 * (Ea + Eb);
+            const dvec2 half = on(Em), bow = glm::abs(half - (a + b) * 0.5) * 1.02;
+            if (std::max(a.x, b.x) + bow.x < at.x || std::min(a.x, b.x) - bow.x > end.x || std::max(a.y, b.y) + bow.y < at.y || std::min(a.y, b.y) - bow.y > end.y) return;
+            if (deep >= 22 || bow.x + bow.y < 0.3) {
+                line(a, b, tone((E0 - Em) / TAU), w);
+                return;
+            }
+            self(self, Ea, a, Em, half, deep + 1);
+            self(self, Em, half, Eb, b, deep + 1);
+        };
+        const int K = 48;
+        dvec2 last = on(E0);
+        for (int k = 1; k <= K; k++) {
+            double E = E0 - TAU * k / K;
+            dvec2 p = on(E);
+            piece(piece, E + TAU / K, last, E, p, 0);
+            last = p;
+        }
+    };
+
     // ---- Rings of distance, in the plane
-    {
-        double half = span_ * 0.75;
-        for (double au : {0.01, 0.03, 0.1, 0.3, 1.0, 3.0, 10.0, 30.0, 100.0, 300.0, 1000.0}) {
-            double r = glm::length(squeeze(dvec3(au * AU, 0, 0)));
-            if (r > half * 2.2 || r < perPx * 26.0) continue;
-            std::vector<ImVec2> ring;
-            for (int k = 0; k < 160; k++) ring.push_back(px((east_ * std::cos(k * TAU / 160) + other * std::sin(k * TAU / 160)) * r));
-            dl->AddPolyline(ring.data(), 160, IM_COL32(60, 74, 100, 70), ImDrawFlags_Closed, 1.0f);
-            char t[24];
-            snprintf(t, sizeof t, "%g AU", au);
-            ImVec2 p = px(-up * r);
-            // (On the side towards the viewer.)
-            dvec3 near = glm::length(ahead) > 0 ? -ahead * r : dvec3(0.0);
-            p = px(near);
-            dl->AddText(ImVec2(p.x + 4, p.y + 2), IM_COL32(90, 106, 136, 150), t);
-        }
-    }
-    // ---- Belts
-    if (belts_ && !dots_.empty()) {
-        if (std::abs(c.simTime - dotsAt_) > 3e8) {
-            for (size_t k = 0; k < S.belts.size(); k++) dots_[k] = beltDots(S.belts[k], c.simTime);
-            dotsAt_ = c.simTime;
-        }
-        if (std::abs(c.simTime - dotPosAt_) > 600.0 || dotPosEven_ != even) {
-            dotPosAt_ = c.simTime;
-            dotPosEven_ = even;
-            dotPos_.resize(dots_.size());
-            for (size_t k = 0; k < dots_.size(); k++) {
-                dotPos_[k].resize(dots_[k].size());
-                const dmat3 f = glm::mat3_cast(S.belts[k].frame);
-                JobSystem::get().parallelFor((int)(dots_[k].size() + 255) / 256, [&](int j) {
-                    for (size_t i = (size_t)j * 256; i < std::min((size_t)j * 256 + 256, dots_[k].size()); i++) dotPos_[k][i] = vec3(squeeze(f * dots_[k][i].at(c.simTime - dotsAt_)) / AU);
-                });
-            }
-        }
-        const vec3 r3 = vec3(right * (AU / perPx)), u3 = vec3(up * (AU / perPx)), m3 = vec3(middle_ / AU);
-        for (size_t k = 0; k < dotPos_.size(); k++) {
-            const vec3 col = S.belts[k].color;
-            for (size_t i = 0; i < dotPos_[k].size(); i++) {
-                vec3 d = dotPos_[k][i] - m3;
-                float x = mid.x + pan_.x + glm::dot(d, r3), y = mid.y + pan_.y - glm::dot(d, u3);
-                if (x < at.x || y < at.y || x > end.x || y > end.y) continue;
-                float b = (float)dots_[k][i].bright;
-                dl->AddRectFilled(ImVec2(x, y), ImVec2(x + 1.3f, y + 1.3f), IM_COL32((int)(col.r * 255), (int)(col.g * 255), (int)(col.b * 255), (int)(150 * b)));
-            }
-        }
+    std::vector<std::pair<ImVec2, std::string>> marks;
+    for (double au : {0.01, 0.03, 0.1, 0.3, 1.0, 3.0, 10.0, 30.0, 100.0, 300.0, 1000.0, 3000.0, 10000.0}) {
+        const double r = au * AU;
+        if (r > span_ * 1.6 || r < perPx * 26.0) continue;
+        ellipse(px(dvec3(0.0)), flat(east_ * r), flat(other * r), 0.0, [](double) { return IM_COL32(60, 74, 100, 70); }, 1.0f);
+        char t[24];
+        snprintf(t, sizeof t, "%g AU", au);
+        dvec2 p = px(-ahead * r); // (on the side towards the viewer)
+        marks.push_back({ImVec2((float)std::clamp(p.x, -1e5, 1e5) + 4, (float)std::clamp(p.y, -1e5, 1e5) + 2), t});
     }
 
-    // ---- Orbits
-    auto isMoon = [&](const Body& b) { return b.level == 2 && b.parent >= 0 && S.bodies[b.parent].type != BodyType::Star; };
+    // ---- What shows, where, how large; and what is under the cursor
     auto shown = [&](size_t i) {
         const Body& b = S.bodies[i];
         if (!b.alive) return false;
-        if (b.id == c.selected || b.id == focus_) return true;
-        if (isMoon(b)) return moons_ && b.sma * stretch[i] / perPx > (b.small ? 26.0 : 9.0);
+        if (b.id == c.selected || (int)i == fi) return true;
+        if (isMoon(b)) return moons_ && b.sma / perPx > (b.small ? 26.0 : 9.0);
         if (b.type == BodyType::Comet) return comets_;
         if (b.small) return asteroids_;
         return true;
     };
-    int hot = -1; // under the cursor
+    auto inside = [&](const dvec2& p, double r) { return p.x > at.x - r && p.x < end.x + r && p.y > at.y - r && p.y < end.y + r; };
+    double inner = 1e300; // the closest orbit round the star
+    for (int i : S.heavy())
+        if (const Body& b = S.bodies[i]; b.level == 1 && b.type != BodyType::Star) inner = std::min(inner, b.sma);
+    int hot = -1;
     double hotD = 1e9;
-    std::vector<ImVec2> spot(N);
+    std::vector<dvec2> spot(N);
     std::vector<float> disc(N, 0.0f);
+    std::vector<char> show(N, 0);
     for (size_t i = 0; i < N; i++) {
         const Body& b = S.bodies[i];
-        if (!shown(i)) continue;
+        if (!(show[i] = shown(i))) continue;
         spot[i] = px(place[i]);
-        double real = b.radius * stretch[i] / perPx;
-        float icon = b.type == BodyType::Star ? 8.0f : b.type == BodyType::GasGiant ? 6.0f : b.type == BodyType::IceGiant ? 5.4f : b.type == BodyType::Comet ? 2.6f : b.small ? 1.9f : b.level == 2 ? 2.8f : 4.0f;
-        disc[i] = (float)std::clamp(std::max(real, (double)icon), 0.0, 3000.0);
-        if (over && !held) {
-            double d = std::hypot(io.MousePos.x - spot[i].x, io.MousePos.y - spot[i].y) - disc[i];
-            if (d < (b.small ? 6.0 : 10.0) && d + (b.small ? 5.0 : b.level == 2 ? 2.0 : 0.0) < hotD) hotD = d + (b.small ? 5.0 : b.level == 2 ? 2.0 : 0.0), hot = (int)i;
+        const double real = b.radius / perPx, orbit = (b.type == BodyType::Star ? (i == 0 ? inner : 1e300) : b.sma) / perPx;
+        // As large as they are, or else a dot, smaller where they crowd.
+        double dot = b.type == BodyType::Star ? 8.0 : b.type == BodyType::GasGiant ? 5.6 : b.type == BodyType::IceGiant ? 5.0 : b.level == 2 ? 2.8 : 4.0;
+        if (b.type == BodyType::Comet) dot = 2.4;
+        else if (b.small) dot = std::clamp(0.62 + 0.27 * std::log10(b.radius / 1e3), 0.6, 1.6);
+        else dot = std::clamp(orbit * (b.type == BodyType::Star ? 0.45 : 0.28), std::min(dot, b.type == BodyType::Star ? 3.0 : 1.9), dot);
+        disc[i] = (float)std::clamp(real, dot, 3000.0);
+        if (over && !dragging) {
+            double d = glm::length(mouse - spot[i]) - disc[i];
+            const double behind = b.small ? 5.0 : b.level == 2 ? 2.0 : 0.0; // (planets first)
+            if (d < (b.small ? 6.0 : 10.0) && d + behind < hotD) hotD = d + behind, hot = (int)i;
         }
     }
-    for (size_t i = 0; i < N; i++) {
+    hover_ = hot >= 0 ? S.bodies[hot].id : 0;
+    // Of the asteroids the largest few in view stand out, with name and orbit; more of them the
+    // closer one looks.
+    std::vector<char> known(N, 0);
+    {
+        int left = 6 + (int)std::clamp(5.0 * std::log2(40.0 * AU / span_), 0.0, 14.0);
+        std::vector<std::pair<double, int>> big;
+        for (size_t i = 0; i < N; i++)
+            if (const Body& b = S.bodies[i]; show[i] && b.small && b.type != BodyType::Comet && !isMoon(b) && inside(spot[i], 0)) big.push_back({-b.radius, (int)i});
+        std::partial_sort(big.begin(), big.begin() + std::min<size_t>(left, big.size()), big.end());
+        for (size_t k = 0; k < std::min<size_t>(left, big.size()); k++) known[big[k].second] = 1;
+    }
+
+    // ---- Orbits
+    for (size_t i = 1; i < N; i++) {
         const Body& b = S.bodies[i];
-        if (!shown(i) || (b.type == BodyType::Star && i == 0)) continue;
+        if (!show[i]) continue;
+        const bool picked = b.id == c.selected || (int)i == hot, rock = b.small && b.type != BodyType::Comet && !isMoon(b);
+        if (rock && !picked && !known[i]) continue;
+        const float strong = picked ? 1.0f : b.type == BodyType::Comet ? 0.42f : rock ? 0.22f : b.small ? 0.30f : isMoon(b) ? 0.55f : 0.75f, w = picked ? 1.8f : b.small ? 1.0f : 1.3f;
+        const ImU32 base = picked ? IM_COL32(255, 214, 90, 255) : b.type == BodyType::Comet ? IM_COL32(110, 220, 200, 255) : b.small ? IM_COL32(190, 165, 135, 255) : isMoon(b) ? IM_COL32(170, 176, 190, 255) : IM_COL32(110, 160, 235, 255);
+        auto tone = [&](double k) { return (base & 0x00FFFFFFu) | ((ImU32)(255.0 * std::clamp(strong * k, 0.0, 1.0)) << 24); };
+        dvec3 centre(0.0), vel(0.0);
+        double M = 0;
+        if (b.parent >= 0) centre = S.bodies[b.parent].pos, vel = S.bodies[b.parent].vel, M = S.bodies[b.parent].mass;
+        else {
+            for (int k : S.stars()) centre += S.bodies[k].pos * S.bodies[k].mass, vel += S.bodies[k].vel * S.bodies[k].mass, M += S.bodies[k].mass;
+            centre /= M, vel /= M;
+        }
         double a, e;
         dvec3 peri, nrm;
-        const bool picked = b.id == c.selected || (int)i == hot;
-        float strong = picked ? 1.0f : b.type == BodyType::Comet ? 0.42f : b.small ? (isMoon(b) ? 0.30f : 0.16f) : isMoon(b) ? 0.55f : 0.75f;
-        const ImU32 base = picked ? IM_COL32(255, 214, 90, 255) : b.type == BodyType::Comet ? IM_COL32(110, 220, 200, 255) : b.small ? IM_COL32(190, 165, 135, 255) : isMoon(b) ? IM_COL32(170, 176, 190, 255) : IM_COL32(110, 160, 235, 255);
-        auto tone = [&](float k) { return (base & 0x00FFFFFFu) | ((ImU32)(255.0f * std::clamp(strong * k, 0.0f, 1.0f)) << 24); };
-        dvec3 centre = b.parent >= 0 ? S.bodies[b.parent].pos : star;
-        if (b.parent < 0 && N > 1) centre = (S.bodies[0].pos * S.bodies[0].mass + S.bodies[1].pos * S.bodies[1].mass) / (S.bodies[0].mass + S.bodies[1].mass);
-        auto put = [&](const dvec3& rel) { return isMoon(b) ? place[b.parent] + rel * stretch[i] : squeeze(centre + rel - star); };
+        const dvec3 rel = b.pos - centre;
         if (S.osculating((int)i, a, e, peri, nrm) && e < 1.0) {
-            dvec3 q = glm::cross(nrm, peri), rel = b.pos - centre;
-            double E0 = std::atan2(glm::dot(rel, q) / std::sqrt(1.0 - e * e), glm::dot(rel, peri) + a * e);
-            const int SEG = a * stretch[i] / perPx < 40.0 ? 72 : 260;
-            // Points crowd towards the body, and the line is brightest where it has just been.
-            ImVec2 last = px(put(peri * (a * (std::cos(E0) - e)) + q * (a * std::sqrt(1.0 - e * e) * std::sin(E0))));
-            for (int k = 1; k <= SEG; k++) {
-                double u = (double)k / SEG, back = TAU * (u < 0.5 ? u * (0.05 + 0.95 * std::pow(2.0 * u, 1.5)) : 1.0 - (1.0 - u) * (0.05 + 0.95 * std::pow(2.0 * (1.0 - u), 1.5)));
-                double E = E0 - back;
-                ImVec2 p = px(put(peri * (a * (std::cos(E) - e)) + q * (a * std::sqrt(1.0 - e * e) * std::sin(E))));
-                bool inside = std::max(p.x, last.x) > at.x && std::min(p.x, last.x) < end.x && std::max(p.y, last.y) > at.y && std::min(p.y, last.y) < end.y;
-                if (inside) dl->AddLine(last, p, tone(0.35f + 0.65f * (float)std::pow(1.0 - u, 1.6)), picked ? 1.8f : b.small ? 1.0f : 1.3f);
-                last = p;
-            }
+            const dvec3 q = glm::cross(nrm, peri);
+            const double thin = std::sqrt(1.0 - e * e), E0 = std::atan2(glm::dot(rel, q) / thin, glm::dot(rel, peri) + a * e);
+            // Brightest where the body has just been.
+            ellipse(px(centre - star - peri * (a * e)), flat(peri * a), flat(q * (a * thin)), E0, [&](double u) { return tone(0.35 + 0.65 * std::pow(std::clamp(1.0 - u, 0.0, 1.0), 1.6)); }, w);
         } else {
             // Not bound: where it comes from and where it goes.
-            double M = b.parent >= 0 ? S.bodies[b.parent].mass : S.bodies[0].mass, r0 = glm::length(b.pos - centre), step = 0.05 * std::sqrt(r0 * r0 * r0 / (G * M));
-            dvec3 v0 = b.vel - (b.parent >= 0 ? S.bodies[b.parent].vel : S.bodies[0].vel);
+            const double r0 = glm::length(rel), step = 0.05 * std::sqrt(r0 * r0 * r0 / (G * M));
             for (int way = -1; way <= 1; way += 2) {
-                dvec3 r = b.pos - centre, v = v0;
-                ImVec2 last = px(put(r));
+                dvec3 r = rel, v = b.vel - vel;
+                dvec2 last = px(centre + r - star);
                 for (int k = 0; k < 120; k++) {
                     keplerDrift(G * M, r, v, way * step * (1.0 + k * 0.4));
-                    ImVec2 p = px(put(r));
-                    dl->AddLine(last, p, tone(way < 0 ? 0.9f : 0.4f), 1.2f);
+                    dvec2 p = px(centre + r - star);
+                    line(last, p, tone(way < 0 ? 0.9 : 0.4), 1.2f);
                     last = p;
                 }
             }
         }
     }
+
     // ---- The bodies, small ones first
     for (int pass = 0; pass < 2; pass++)
         for (size_t i = 0; i < N; i++) {
             const Body& b = S.bodies[i];
-            if (!shown(i) || (b.small ? 0 : 1) != pass) continue;
-            ImVec2 p = spot[i];
-            float r = disc[i];
-            if (p.x < at.x - r - 200 || p.y < at.y - r - 200 || p.x > end.x + r + 200 || p.y > end.y + r + 200) continue;
-            if (b.type == BodyType::Star) {
-                for (int k = 5; k >= 1; k--) dl->AddCircleFilled(p, r + k * k * 1.3f, colourOf(b, 0.055f));
-                dl->AddCircleFilled(p, r, colourOf(b));
+            const float r = disc[i];
+            if (!show[i] || (b.small ? 0 : 1) != pass || !inside(spot[i], r + 1500.0)) continue;
+            const ImVec2 p((float)spot[i].x, (float)spot[i].y);
+            const bool picked = b.id == c.selected || (int)i == hot;
+            if (b.small && b.type != BodyType::Comet && r < 2.0f && !picked) {
+                if (inside(spot[i], 2.0)) dl->AddRectFilled(ImVec2(p.x - r, p.y - r), ImVec2(p.x + r, p.y + r), colourOf(b, std::clamp(0.35f + 0.35f * r, 0.0f, 1.0f)));
                 continue;
             }
-            dvec3 away = place[i] - place[0];
-            ImVec2 q = px(place[i] + (glm::length(away) > 0 ? glm::normalize(away) : dvec3(0.0)) * perPx * 1000.0);
-            vec2 out2(q.x - p.x, q.y - p.y); // away from the star, on the screen
+            if (b.type == BodyType::Star) {
+                for (int k = 5; k >= 1; k--) dl->AddCircleFilled(p, r + k * k * std::min(r, 8.0f) * 0.16f, colourOf(b, 0.055f));
+                dl->AddCircleFilled(p, r, colourOf(b));
+                if (picked) dl->AddCircle(p, r + 5.0f, IM_COL32(255, 214, 90, 230), 0, 1.5f);
+                continue;
+            }
+            const double D = glm::length(place[i]);
+            const dvec3 away = D > 0 ? place[i] / D : dvec3(0.0); // from the star
+            dvec2 out2 = flat(away) * perPx;
             if (b.type == BodyType::Comet) {
-                double act = cometActivity(S.irradiance(b.pos)) * b.active;
-                float len = (float)(9.0 + 26.0 * smoothstepd(-7.0, 2.0, std::log(std::max(act, 1e-9))));
-                vec2 d = out2 / 1000.0f * len;
-                if (act > 1e-3)
-                    for (int k = 0; k < 8; k++) dl->AddLine(ImVec2(p.x + d.x * k / 8, p.y + d.y * k / 8), ImVec2(p.x + d.x * (k + 1) / 8, p.y + d.y * (k + 1) / 8), IM_COL32(130, 190, 255, 210 - k * 25), 2.6f - k * 0.2f);
+                // Its tail: as long as it is, or long enough to be noticed.
+                const double act = cometActivity(S.irradiance(b.pos)) * b.active;
+                if (act > 1e-3) {
+                    const double dust = act * std::pow(b.radius / 3e3, 2.0);
+                    const double real = 4.0e10 * std::pow(std::clamp(dust, 0.02, 40.0), 0.3) * std::clamp(std::sqrt(D / AU), 0.3, 1.2) / perPx;
+                    const dvec2 d = out2 * std::max(real, 9.0 + 24.0 * smoothstepd(-7.0, 2.0, std::log(act)));
+                    for (int k = 0; k < 16; k++) line(spot[i] + d * (k / 16.0), spot[i] + d * ((k + 1) / 16.0), IM_COL32(130, 190, 255, 210 - k * 13), 2.6f - k * 0.1f);
+                }
             }
             dl->AddCircleFilled(p, r, colourOf(b));
             if (r > 3.5f) {
                 // Its night side.
-                float l = glm::length(out2);
-                if (l > 1.0f) {
-                    out2 /= l;
-                    float ang = std::atan2(out2.y, out2.x);
+                if (glm::length(out2) > 1e-3) {
+                    float ang = (float)std::atan2(out2.y, out2.x);
                     dl->PathArcTo(p, r + 0.3f, ang - (float)PI / 2, ang + (float)PI / 2, 0);
                     dl->PathFillConvex(IM_COL32(4, 6, 12, 150));
                 }
             }
             if (b.rings) {
-                std::vector<ImVec2> ring;
-                dvec3 u = b.axisFrame * dvec3(1, 0, 0), v = b.axisFrame * dvec3(0, 1, 0);
-                double R = r * perPx * 0.5 * (b.ringInner + b.ringOuter) / b.radius;
-                for (int k = 0; k < 48; k++) ring.push_back(px(place[i] + (u * std::cos(k * TAU / 48) + v * std::sin(k * TAU / 48)) * R));
-                dl->AddPolyline(ring.data(), 48, IM_COL32((int)(b.ringColor.r * 255), (int)(b.ringColor.g * 255), (int)(b.ringColor.b * 255), 190), ImDrawFlags_Closed, std::max(1.4f, r * 0.22f));
+                const double R = r * 0.5 * (b.ringInner + b.ringOuter) / b.radius * perPx;
+                ImU32 col = IM_COL32((int)(b.ringColor.r * 255), (int)(b.ringColor.g * 255), (int)(b.ringColor.b * 255), 190);
+                ellipse(spot[i], flat(b.axisFrame * dvec3(1, 0, 0) * R), flat(b.axisFrame * dvec3(0, 1, 0) * R), 0.0, [&](double) { return col; }, std::max(1.2f, r * 0.22f));
             }
-            if (b.id == c.selected || (int)i == hot) dl->AddCircle(p, r + 5.0f, IM_COL32(255, 214, 90, 230), 0, 1.5f);
+            if (picked) dl->AddCircle(p, r + 5.0f, IM_COL32(255, 214, 90, 230), 0, 1.5f);
         }
     // Us.
-    {
-        dvec3 cam = c.camera - star, p3 = squeeze(cam);
-        int dom = S.dominantBody(c.camera);
-        if (dom > 0 && glm::length(c.camera - S.bodies[dom].pos) < S.bodies[dom].radius * 400.0) p3 = place[dom] + (c.camera - S.bodies[dom].pos) * stretch[dom];
-        ImVec2 p = px(p3);
-        if (glm::length(cam) < 2000.0 * AU) {
+    if (dvec3 cam = c.camera - star; glm::length(cam) < 2000.0 * AU) {
+        dvec2 q = px(cam);
+        if (inside(q, 40.0)) {
+            ImVec2 p((float)q.x, (float)q.y);
             dl->AddTriangleFilled(ImVec2(p.x, p.y - 7), ImVec2(p.x - 5, p.y - 16), ImVec2(p.x + 5, p.y - 16), IM_COL32(255, 80, 50, 235));
             if (names_) dl->AddText(ImVec2(p.x - ImGui::CalcTextSize("You").x * 0.5f, p.y - 31), IM_COL32(255, 120, 95, 220), "You");
         }
@@ -363,35 +407,39 @@ SystemMap::Result SystemMap::draw(const Context& c) {
     {
         std::vector<ImVec4> taken;
         std::vector<std::pair<double, int>> order;
-        for (size_t i = 0; i < N; i++)
-            if (shown(i)) {
-                const Body& b = S.bodies[i];
-                double w = (int)i == hot ? 100 : b.id == c.selected ? 90 : b.type == BodyType::Star ? 80 : b.level == 1 && !b.small ? 60 + std::log10(b.mass) * 0.1 : b.type == BodyType::Comet ? 40 + 10 * std::min(cometActivity(S.irradiance(b.pos)), 1.0) : b.small ? 10 + std::log10(b.radius) : 30 + std::log10(b.mass) * 0.1;
-                order.push_back({-w, (int)i});
-            }
+        for (size_t i = 0; i < N; i++) {
+            const Body& b = S.bodies[i];
+            const bool must = (int)i == hot || b.id == c.selected;
+            if (!show[i] || (!names_ && !must) || !inside(spot[i], 0)) continue;
+            if (b.small && b.type != BodyType::Comet && !isMoon(b) && !must && !known[i]) continue;
+            double w = (int)i == hot ? 100 : must ? 90 : b.type == BodyType::Star ? 80 : b.level == 1 && !b.small ? 60 + std::log10(b.mass) * 0.1 : b.type == BodyType::Comet ? 40 + 10 * std::min(cometActivity(S.irradiance(b.pos)), 1.0) : b.small ? 10 + std::log10(b.radius) : 30 + std::log10(b.mass) * 0.1;
+            order.push_back({-w, (int)i});
+        }
         std::sort(order.begin(), order.end());
-        int small = 0;
+        auto room = [&](const ImVec4& q) {
+            for (const ImVec4& o : taken)
+                if (q.x < o.z && q.z > o.x && q.y < o.w && q.w > o.y) return false;
+            return true;
+        };
         for (auto& [w, i] : order) {
             const Body& b = S.bodies[i];
             const bool must = i == hot || b.id == c.selected;
-            if (!names_ && !must) continue;
-            // (Every pebble named would hide the rest: some, and more of them the closer one looks.)
-            if (b.small && !must && b.type != BodyType::Comet && !isMoon(b) && ++small > (even ? 7 : 5) + (int)(8.0 * std::max(0.0, std::log2(glm::length(place[i]) * 2.0 / span_)))) continue;
-            ImVec2 s = ImGui::CalcTextSize(b.name.c_str()), p(spot[i].x + disc[i] + 5, spot[i].y - s.y * 0.5f);
+            ImVec2 s = ImGui::CalcTextSize(b.name.c_str()), p((float)spot[i].x + disc[i] + 5, (float)spot[i].y - s.y * 0.5f);
             ImVec4 q(p.x - 2, p.y - 1, p.x + s.x + 2, p.y + s.y + 1);
-            if (q.z < at.x || q.x > end.x || q.w < at.y || q.y > end.y) continue;
-            bool free = true;
-            for (const ImVec4& o : taken) free &= !(q.x < o.z && q.z > o.x && q.y < o.w && q.w > o.y);
-            if (!free && !must) continue;
+            if (!room(q) && !must) continue;
             taken.push_back(q);
             dl->AddText(ImVec2(p.x + 1, p.y + 1), IM_COL32(0, 0, 0, 200), b.name.c_str());
             dl->AddText(p, must ? IM_COL32(255, 220, 110, 255) : b.type == BodyType::Comet ? IM_COL32(150, 235, 215, 220) : b.small ? IM_COL32(190, 176, 155, 170) : b.level == 2 ? IM_COL32(190, 195, 205, 200) : IM_COL32(185, 215, 255, 240), b.name.c_str());
+        }
+        for (auto& [p, t] : marks) {
+            ImVec2 s = ImGui::CalcTextSize(t.c_str());
+            if (room(ImVec4(p.x, p.y, p.x + s.x, p.y + s.y))) dl->AddText(p, IM_COL32(90, 106, 136, 150), t.c_str());
         }
     }
     dl->PopClipRect();
     dl->AddRect(at, end, IM_COL32(60, 70, 90, 160));
 
-    // ---- Picking
+    // ---- Picking, as in the sky: a click selects, or nothing; a double click goes there.
     if (hot >= 0) {
         const Body& b = S.bodies[hot];
         ImGui::BeginTooltip();
@@ -402,27 +450,13 @@ SystemMap::Result SystemMap::draw(const Context& c) {
             if (isMoon(b)) ImGui::Text("%s from %s", c.distance(glm::length(b.pos - S.bodies[b.parent].pos)).c_str(), S.bodies[b.parent].name.c_str());
         }
         ImGui::Text("%s away from you", c.distance(glm::length(b.pos - c.camera)).c_str());
-        ImGui::TextDisabled("Click: put it in the middle   Double click: go there");
         ImGui::EndTooltip();
     }
-    // (hot is not looked for while a button is down: what the click began on counts.)
-    if (hot >= 0) hovered_ = S.bodies[hot].id;
-    else if (!held) hovered_ = 0;
-    if (over && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && clicked_) {
-        out.select = clicked_;
-        out.visit = true;
-        clicked_ = 0;
-    } else if (over && ImGui::IsMouseReleased(ImGuiMouseButton_Left) && !dragged_ && hovered_) {
-        out.select = clicked_ = hovered_;
-        clickedAt_ = ImGui::GetTime();
+    if (let && over && ImGui::IsMouseReleased(ImGuiMouseButton_Left) && io.MouseDragMaxDistanceSqr[0] <= 9.0f) {
+        out.picked = true;
+        out.select = hot >= 0 ? S.bodies[hot].id : 0;
+        out.visit = hot >= 0 && c.clicks == 2;
     }
-    // The map only moves once it is sure that no second click follows, or that would miss.
-    if (clicked_ && ImGui::GetTime() - clickedAt_ > io.MouseDoubleClickTime) {
-        focus_ = clicked_;
-        pan_ = vec2(0.0f);
-        clicked_ = 0;
-    }
-    if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) dragged_ = false;
 
     // ---- Beside it: the list of all there is
     ImGui::SetCursorScreenPos(ImVec2(end.x + 10, at.y));
@@ -430,7 +464,7 @@ SystemMap::Result SystemMap::draw(const Context& c) {
     c.list();
     ImGui::EndChild();
     ImGui::SetCursorScreenPos(ImVec2(at.x, end.y + 4));
-    ImGui::TextDisabled("Drag: turn   Right drag: shift   Wheel: zoom   Click: put in the middle   Double click or G: go there   V or Esc: close");
+    ImGui::TextDisabled("Click: select   Double click or G: go there   Left drag: shift   Right drag: turn   Wheel: zoom   C: put the selection in the middle   V or Esc: close");
     ImGui::End();
     return out;
 }

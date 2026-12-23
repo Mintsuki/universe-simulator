@@ -9,8 +9,7 @@
 using namespace units;
 
 bool SmallRenderer::init() {
-    bool ok = belt_.loadGraphics("system/belt.vert", "system/point.frag");
-    ok &= puff_.loadGraphics("system/comet_puff.vert", "system/comet_puff.frag");
+    bool ok = puff_.loadGraphics("system/comet_puff.vert", "system/comet_puff.frag");
     ok &= strand_.loadGraphics("system/comet_strand.vert", "system/comet_strand.frag");
     ok &= coma_.loadGraphics("post/fullscreen.vert", "system/comet_coma.frag");
     ok &= show_.loadGraphics("post/fullscreen.vert", "system/comet_show.frag");
@@ -39,62 +38,10 @@ bool SmallRenderer::init() {
 }
 
 void SmallRenderer::reload() {
-    belt_.reload();
     puff_.reload();
     strand_.reload();
     coma_.reload();
     show_.reload();
-}
-
-// ---------------- Belts ----------------
-
-void SmallRenderer::fill(Swarm& s, const Belt& b, double t) {
-    std::vector<float> d;
-    d.reserve((size_t)b.count * 8);
-    for (const BeltDot& o : beltDots(b, t))
-        for (double q : {o.a / AU, o.e, o.inc, o.lan, o.peri, o.M, o.n * 1e6, o.bright}) d.push_back((float)q);
-    if (!s.vao) {
-        glGenVertexArrays(1, &s.vao);
-        glGenBuffers(1, &s.vbo);
-        glBindVertexArray(s.vao);
-        glBindBuffer(GL_ARRAY_BUFFER, s.vbo);
-        for (int k = 0; k < 2; k++) {
-            glEnableVertexAttribArray(k);
-            glVertexAttribPointer(k, 4, GL_FLOAT, GL_FALSE, 32, (void*)(size_t)(k * 16));
-        }
-    }
-    glBindBuffer(GL_ARRAY_BUFFER, s.vbo);
-    glBufferData(GL_ARRAY_BUFFER, d.size() * 4, d.data(), GL_STATIC_DRAW);
-    s.seed = b.seed;
-    s.count = b.count;
-    s.base = t;
-}
-
-void SmallRenderer::renderBelts(Renderer& r, const FrameView& v, World& w, float alpha) {
-    if (!w.system || !showBelts || alpha <= 0.0f || w.system->belts.empty()) return;
-    (void)r;
-    const StarSystem& sys = *w.system;
-    if (swarms_.size() < sys.belts.size()) swarms_.resize(sys.belts.size());
-    belt_.use();
-    for (size_t i = 0; i < sys.belts.size(); i++) {
-        const Belt& b = sys.belts[i];
-        Swarm& s = swarms_[i];
-        if (!b.count) continue;
-        if (s.seed != b.seed || std::abs(w.simTime - s.base) > 4e7) fill(s, b, w.simTime);
-        dvec3 c = sys.bodies[0].pos;
-        if (b.parent < 0) c = (sys.bodies[0].pos * sys.bodies[0].mass + sys.bodies[1].pos * sys.bodies[1].mass) / (sys.bodies[0].mass + sys.bodies[1].mass);
-        dvec3 rel = (sys.origin + c) - v.camPos;
-        double px = b.aOut / std::max(glm::length(rel), b.aOut * 0.2) / (2.0 * std::tan(v.fovY * 0.5) / v.height);
-        float a = alpha * (float)smoothstepd(12.0, 60.0, px);
-        if (a <= 0.0f) continue;
-        belt_.set("uCenter", vec3(rel / AU));
-        belt_.set("uFrame", mat3(glm::mat3_cast(b.frame)));
-        belt_.set("uSince", (float)((w.simTime - s.base) * 1e-6));
-        belt_.set("uColor", b.color * a);
-        glBindVertexArray(s.vao);
-        glDrawArrays(GL_POINTS, 0, s.count);
-    }
-    glBindVertexArray(0);
 }
 
 // ---------------- Comets ----------------

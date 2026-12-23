@@ -582,14 +582,14 @@ double PlanetRenderer::surfaceHeight(const Body& b, const dvec3& dir) {
 // Angular radius of the dominant star seen from a body.
 static double sunAngularRadius(const StarSystem& sys, const Body& b) {
     double best = 0, ang = 0;
-    for (auto& s : sys.bodies)
-        if (s.alive && s.type == BodyType::Star) {
-            double d2 = glm::length2(s.pos - b.pos), e = s.luminosity / std::max(d2, 1.0);
-            if (e > best) {
-                best = e;
-                ang = s.radius / std::sqrt(std::max(d2, 1.0));
-            }
+    for (int k : sys.stars()) {
+        const Body& s = sys.bodies[k];
+        double d2 = glm::length2(s.pos - b.pos), e = s.luminosity / std::max(d2, 1.0);
+        if (e > best) {
+            best = e;
+            ang = s.radius / std::sqrt(std::max(d2, 1.0));
         }
+    }
     return ang;
 }
 
@@ -2031,14 +2031,14 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
         double E = sys.irradiance(b.pos, &lightDir);
         vec3 lightColor(1.0f);
         double best = 0;
-        for (auto& s : sys.bodies)
-            if (s.alive && s.type == BodyType::Star) {
-                double e = s.luminosity / glm::length2(s.pos - b.pos);
-                if (e > best) {
-                    best = e;
-                    lightColor = blackbodyColor(s.temperature);
-                }
+        for (int k : sys.stars()) {
+            const Body& s = sys.bodies[k];
+            double e = s.luminosity / glm::length2(s.pos - b.pos);
+            if (e > best) {
+                best = e;
+                lightColor = blackbodyColor(s.temperature);
             }
+        }
         bool clouds = b.atm.clouds && pg.cloudsReady && !getenv("NO_CLOUDS");
         // Volumetric clouds when near enough for them to matter; far away (and for
         // opaque decks) the cover map is drawn as a layer.

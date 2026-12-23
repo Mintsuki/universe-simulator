@@ -163,46 +163,47 @@ void SystemRenderer::render(Renderer& r, const FrameView& v, World& w, int selec
         double d = glm::length(rel);
         double angR = std::asin(std::min(b.radius / d, 1.0));
         double px = angR / pxAngle;
-        BodyScreenInfo si{(int)i, vec2(0), (float)px, d, false};
+        BodyScreenInfo si{(int)i, vec2(0), (float)px, d, false, 1.0f};
         si.visible = v.project(rel, si.ndc);
+        dvec3 lightDir(0, 0, 1);
+        const double E = sys.irradiance(b.pos, &lightDir);
+        double flux = 0; // of the point it is while unresolved
+        if (px < 2.0) {
+            if (b.type == BodyType::Star) flux = b.luminosity / (4.0 * PI * d * d) * W_TO_SCENE;
+            else {
+                double alpha = std::acos(std::clamp(glm::dot(-rel / d, lightDir), -1.0, 1.0));
+                double phase = (std::sin(alpha) + (PI - alpha) * std::cos(alpha)) / PI;
+                flux = (2.0 / 3.0) * b.albedo * E * b.radius * b.radius * phase / (d * d) * W_TO_SCENE;
+            }
+            if (b.small) {
+                // Faint among the stars, if to be seen at all: shown on the same scale as they are.
+                double seen = std::max(std::pow(flux / 6.4e-3, 0.6) * 3.0 * starGain, flux * r.exposure() / v.pixelSolidAngle);
+                flux = seen * v.pixelSolidAngle / std::max(r.exposure(), 1e-30f);
+                si.shows = (float)seen;
+            }
+        }
         screen_.push_back(si);
+        if (b.small && px < 0.7 && (!si.visible || si.shows < 0.004f)) continue;
         // Traced through curved space further down.
         if (cidx >= 0 && ((int)i == cidx || compact_->behind(w, v, (int)i))) continue;
 
-        dvec3 lightDir(0, 0, 1);
-        double E = sys.irradiance(b.pos, &lightDir);
         vec3 lightColor(1.0f);
         {
             // Colour of the dominant star.
             double best = 0;
-            for (auto& s : sys.bodies)
-                if (s.alive && s.type == BodyType::Star) {
-                    double e = s.luminosity / glm::length2(s.pos - b.pos);
-                    if (e > best) { best = e; lightColor = blackbodyColor(s.temperature); }
-                }
+            for (int k : sys.stars()) {
+                const Body& s = sys.bodies[k];
+                double e = s.luminosity / glm::length2(s.pos - b.pos);
+                if (e > best) { best = e; lightColor = blackbodyColor(s.temperature); }
+            }
         }
 
         // Point sprite while unresolved.
         if (px < 2.0) {
-            double flux;
-            vec3 col;
-            if (b.type == BodyType::Star) {
-                flux = b.luminosity / (4.0 * PI * d * d) * W_TO_SCENE;
-                col = blackbodyColor(b.temperature);
-            } else {
-                dvec3 toCam = -rel / d;
-                double alpha = std::acos(std::clamp(glm::dot(toCam, lightDir), -1.0, 1.0));
-                double phase = (std::sin(alpha) + (PI - alpha) * std::cos(alpha)) / PI;
-                double I = (2.0 / 3.0) * b.albedo * E * b.radius * b.radius * phase;
-                flux = I / (d * d) * W_TO_SCENE;
-                if (b.small) {
-                    // Faint among the stars: shown on the same scale as they are.
-                    double seen = std::pow(flux / 6.4e-3, 0.6) * 3.0 * starGain;
-                    flux = std::max(flux, seen * v.pixelSolidAngle / std::max(r.exposure(), 1e-30f));
-                }
+            vec3 col = blackbodyColor(b.temperature);
+            if (b.type != BodyType::Star) {
                 col = bodyColor(b) * lightColor;
-                float m = std::max(col.r, std::max(col.g, col.b));
-                col /= std::max(m, 1e-3f);
+                col /= std::max(std::max(col.r, std::max(col.g, col.b)), 1e-3f);
             }
             float fade = (float)std::clamp(2.0 - px, 0.0, 1.0);
             vec3 rf = toF(rel);
@@ -393,8 +394,7 @@ void SystemRenderer::render(Renderer& r, const FrameView& v, World& w, int selec
             else {
                 dvec3 c(0);
                 double M = 0;
-                for (auto& s : sys.bodies)
-                    if (s.alive && s.type == BodyType::Star) { c += s.pos * s.mass; M += s.mass; }
+                for (int k : sys.stars()) c += sys.bodies[k].pos * sys.bodies[k].mass, M += sys.bodies[k].mass;
                 center = (sys.origin + c / M) - v.camPos;
             }
             double dist = std::max(glm::length(center) - a, a * 0.05);
@@ -431,7 +431,6 @@ void SystemRenderer::render(Renderer& r, const FrameView& v, World& w, int selec
                 glDrawArrays(GL_LINE_STRIP, d.first, d.count);
             }
         }
-        small_->renderBelts(r, v, w, std::min(orbitAlpha * 1.4f, 1.0f) * nearFade);
     }
 
     // Star glare

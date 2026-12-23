@@ -97,6 +97,7 @@ private:
     double pendingYaw_ = 0, pendingPitch_ = 0;  // mouse look, applied in updateCamera
     double pendingOrbitX_ = 0, pendingOrbitY_ = 0;  // right-drag orbit around the selection
     int dragButton_ = 0;
+    int clicks_ = 0; // the last press of a button made it so many in quick succession
     dvec3 scriptMove_{0.0};
     int scriptMoveFrames_ = 0;
 
@@ -108,6 +109,7 @@ private:
         double endDist = 1;
         dquat startRot, endRot;
         dvec3 endDir{0};      // direction to arrive from (0: straight in)
+        Selection to;         // (no matter what is selected meanwhile)
     } travel_;
 
     Selection sel_;
@@ -116,9 +118,11 @@ private:
     bool showSettings_ = false;
     bool showHelp_ = false;
     WorldMap map_;
-    // The cursor command: where it points, for how many frames more, and clicks to come.
+    // The cursor command: where it points, for how many frames more, and what the mouse and the
+    // keys do next, an event a frame.
     float cursorX_ = 0, cursorY_ = 0;
-    int cursorHeld_ = 0, cursorClicks_ = 0, cursorStep_ = 0;
+    int cursorHeld_ = 0;
+    std::deque<SDL_Event> hands_;
     uint64_t mapBody_ = 0; // the world it shows
     dvec3 mapLook_{0.0};   // zoom, latitude, longitude asked for by a script ...
     int mapLookIn_ = 0;    // ... in this many frames
@@ -157,14 +161,16 @@ private:
     void pick(float x, float y);
     void drawUi();
     void drawLabels(const FrameView& v);
-    void drawBodyList(bool onMap);
+    void drawBodyList();
     void drawSystemMap();
     void drawSystemSide();
     SystemMap systemMap_;
+    bool inSystemView() const; // it is on the screen: keys and mouse are for it
     bool showLabels_ = false;
     void runScript();
     void saveScreenshot(const std::string& path);
-    BigPos selectionPos() const;
+    BigPos placeOf(const Selection& what) const;
+    BigPos selectionPos() const { return placeOf(sel_); }
     BigPos selectionPosFor(int bodyIndex) const;
     double selectionRadius() const;
     FrameView makeView();

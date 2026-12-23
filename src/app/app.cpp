@@ -86,7 +86,9 @@ bool App::initWindow() {
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;
-    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    io.MouseDoubleClickTime = 0.5f, io.MouseSingleClickDelay = 0.6f; // (as in the sky)
+    // (No keyboard navigation of the panels: it would keep every key from the simulator as soon
+    // as one of them has been clicked. Only text fields get the keyboard to themselves.)
     ImGui::StyleColorsDark();
     ImGuiStyle& st = ImGui::GetStyle();
     st.WindowRounding = 6.0f;
@@ -177,17 +179,19 @@ void App::lookAt(const dvec3& worldDir, const dvec3* upVec) {
 
 void App::select(const Selection& s) { sel_ = s; }
 
-BigPos App::selectionPos() const {
-    switch (sel_.kind) {
-    case Selection::GalaxyK: return sel_.galaxy.pos;
+bool App::inSystemView() const { return systemMap_.visible && showUi_ && world_->system; }
+
+BigPos App::placeOf(const Selection& what) const {
+    switch (what.kind) {
+    case Selection::GalaxyK: return what.galaxy.pos;
     case Selection::StarK: {
-        if (world_->system && world_->system->star.id == sel_.star.id) return world_->system->bodyPos(0);
-        const Galaxy* g = world_->universe.findById(sel_.star.galaxyId);
-        return g ? g->fromLocalLy(sel_.star.posLy) : cam_.pos;
+        if (world_->system && world_->system->star.id == what.star.id) return world_->system->bodyPos(0);
+        const Galaxy* g = world_->universe.findById(what.star.galaxyId);
+        return g ? g->fromLocalLy(what.star.posLy) : cam_.pos;
     }
     case Selection::BodyK:
         if (world_->system) {
-            int i = world_->system->findById(sel_.id);
+            int i = world_->system->findById(what.id);
             if (i >= 0) return world_->system->bodyPos(i);
         }
         return cam_.pos;
@@ -267,6 +271,7 @@ void App::startGoto() {
     }
     if (d0 < 1e-3) off = cam_.orient * dvec3(0, 0, 1) * endDist, d0 = endDist;
     travel_.active = true;
+    travel_.to = sel_;
     travel_.t = 0;
     travel_.startOffset = off;
     travel_.endDist = endDist;
@@ -277,12 +282,17 @@ void App::startGoto() {
 
 void App::updateTravel(double dt) {
     if (!travel_.active) return;
+    // (Whatever is selected on the way there; but it may cease to exist.)
+    if (travel_.to.kind == Selection::BodyK && (!world_->system || world_->system->findById(travel_.to.id) < 0)) {
+        travel_.active = false;
+        return;
+    }
     travel_.t += dt / travel_.duration;
     double s = std::min(travel_.t, 1.0);
     double e = s * s * (3.0 - 2.0 * s);
     double d0 = glm::length(travel_.startOffset);
     double d = std::exp(lerpd(std::log(d0), std::log(travel_.endDist), e));
-    BigPos target = selectionPos();
+    BigPos target = placeOf(travel_.to);
     dvec3 dir = travel_.startOffset / d0;
     if (glm::length2(travel_.endDir) > 0) dir = glm::normalize(glm::mix(dir, travel_.endDir, e));
     cam_.pos = target + dir * d;
@@ -384,7 +394,7 @@ void App::updateCamera(double dt) {
     const bool* keys = SDL_GetKeyboardState(nullptr);
     dvec3 move(0);
     double roll = 0;
-    if (!io.WantCaptureKeyboard && !travel_.active) {
+    if (!io.WantTextInput && !inSystemView() && !travel_.active) {
         if (keys[SDL_SCANCODE_W]) move.z -= 1;
         if (keys[SDL_SCANCODE_S]) move.z += 1;
         if (keys[SDL_SCANCODE_A]) move.x -= 1;
@@ -471,6 +481,7 @@ void App::handleEvent(const SDL_Event& e) {
     switch (e.type) {
     case SDL_EVENT_QUIT: running_ = false; break;
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
+        clicks_ = e.button.clicks;
         if (io.WantCaptureMouse) break;
         if ((e.button.button == SDL_BUTTON_LEFT || e.button.button == SDL_BUTTON_RIGHT) && !mouseLook_) {
             mouseLook_ = true;
@@ -516,14 +527,20 @@ void App::handleEvent(const SDL_Event& e) {
         }
         break;
     case SDL_EVENT_KEY_DOWN: {
-        if (io.WantCaptureKeyboard) break;
+        if (io.WantTextInput) break;
         SDL_Keycode k = e.key.key;
         if (k == SDLK_G) {
             startGoto();
             systemMap_.visible = false;
-        } else if (k == SDLK_V) systemMap_.visible = !systemMap_.visible && world_->system;
+        } else if (k == SDLK_V) {
+            systemMap_.visible = !inSystemView() && world_->system;
+            if (systemMap_.visible) showUi_ = true;
+        }
         else if (k == SDLK_L) showLabels_ = !showLabels_;
-        else if (k == SDLK_H) gotoHome();
+        else if (k == SDLK_H) {
+            systemMap_.visible = false;
+            gotoHome();
+        }
         else if (k == SDLK_SPACE) world_->paused = !world_->paused;
         else if (k == SDLK_PERIOD) world_->timeWarp = std::min(world_->timeWarp * 10.0, 1e10);
         else if (k == SDLK_COMMA) world_->timeWarp = std::max(world_->timeWarp / 10.0, 1e-6);
@@ -534,10 +551,15 @@ void App::handleEvent(const SDL_Event& e) {
         else if (k == SDLK_F2) showSettings_ = !showSettings_;
         else if (k == SDLK_O && systemRenderer_) systemRenderer_->showOrbits = !systemRenderer_->showOrbits;
         else if (k == SDLK_F3 && systemRenderer_->planets()) systemRenderer_->planets()->debugMode = (systemRenderer_->planets()->debugMode + 1) % 7;
-        else if (k == SDLK_C && sel_.kind != Selection::None) lookAt(selectionPos() - cam_.pos);
+        else if (k == SDLK_C && inSystemView()) {
+            if (sel_.kind == Selection::BodyK) systemMap_.focus(sel_.id);
+        } else if (k == SDLK_C && sel_.kind != Selection::None) lookAt(selectionPos() - cam_.pos);
         else if (k == SDLK_N) toggleShip();
         else if (k == SDLK_K) circularize();
-        else if (k == SDLK_M) toggleMap();
+        else if (k == SDLK_M) {
+            toggleMap();
+            if (map_.visible) systemMap_.visible = false;
+        }
         else if (k == SDLK_ESCAPE) {
             if (map_.visible) map_.visible = false;
             else if (systemMap_.visible) systemMap_.visible = false;
@@ -553,7 +575,8 @@ void App::handleEvent(const SDL_Event& e) {
             char buf[64];
             snprintf(buf, sizeof buf, "screenshot-%u.png", frame_);
             pendingShot_ = buf;
-        } else if (k == SDLK_Z) cam_.fovY = std::max(cam_.fovY / 1.25, 0.002);
+        } else if ((k == SDLK_Z || k == SDLK_X) && inSystemView()) systemMap_.zoom(k == SDLK_Z ? 1.25 : 0.8);
+        else if (k == SDLK_Z) cam_.fovY = std::max(cam_.fovY / 1.25, 0.002);
         else if (k == SDLK_X) cam_.fovY = std::min(cam_.fovY * 1.25, 2.4);
         break;
     }
@@ -582,12 +605,19 @@ void App::pick(float x, float y) {
     double pxAngle = 2.0 * std::tan(cam_.fovY * 0.5) / height_;
     if (world_->system) {
         StarSystem& sys = *world_->system;
+        std::vector<float> shows(sys.bodies.size(), 0.0f);
+        if (systemRenderer_)
+            for (auto& si : systemRenderer_->screenInfo())
+                if (si.index < (int)shows.size()) shows[si.index] = si.shows;
         for (size_t i = 0; i < sys.bodies.size(); i++) {
             const Body& b = sys.bodies[i];
             if (!b.alive) continue;
             dvec3 rel = sys.bodyPos((int)i) - cam_.pos;
             double pr = b.radius / glm::length(rel) / pxAngle;
-            consider(rel, pr, b.small ? (glm::length(rel) < 3e10 || pr > 0.05 || b.type == BodyType::Comet ? 1.6 : 0.9) : 2.0 + (b.level == 1 ? 0.3 : 0.0), [&] {
+            // (Of the thousands of small ones, those one can see: the brighter first.)
+            const bool lively = b.type == BodyType::Comet && cometActivity(sys.irradiance(b.pos)) * b.active > 0.004;
+            if (b.small && !lively && pr < 0.7 && shows[i] < 0.02f) continue;
+            consider(rel, pr, !b.small ? 2.0 + (b.level == 1 ? 0.3 : 0.0) : lively || pr > 0.7 ? 1.6 : 0.6 + 0.8 * std::min(shows[i], 1.0f), [&] {
                 Selection s;
                 s.kind = Selection::BodyK;
                 s.id = b.id;
@@ -688,6 +718,9 @@ void App::drawLabels(const FrameView& v) {
     };
     if (world_->system && systemRenderer_) {
         StarSystem& sys = *world_->system;
+        std::vector<const BodyScreenInfo*> large; // those that may hide others
+        for (auto& o : systemRenderer_->screenInfo())
+            if (o.pixelRadius >= 20.0f) large.push_back(&o);
         for (auto& si : systemRenderer_->screenInfo()) {
             const Body& b = sys.bodies[si.index];
             if (!si.visible) continue;
@@ -705,8 +738,9 @@ void App::drawLabels(const FrameView& v) {
             // Behind the ground (or another body in front of it)?
             dvec3 to = sys.bodyPos(si.index) - cam_.pos;
             double toLen = glm::length(to);
-            for (auto& o : systemRenderer_->screenInfo()) {
-                if (o.index == si.index || o.pixelRadius < 20.0f || o.distance > toLen) continue;
+            for (const BodyScreenInfo* at : large) {
+                const BodyScreenInfo& o = *at;
+                if (o.index == si.index || o.distance > toLen) continue;
                 dvec3 c = sys.bodyPos(o.index) - cam_.pos;
                 double along = glm::dot(c, to) / toLen, rr = sys.bodies[o.index].radius * 0.999;
                 if (along > 0.0 && glm::length2(c) - along * along < rr * rr) show = false;
@@ -778,7 +812,7 @@ void App::updateShip(double dt) {
     const bool* keys = SDL_GetKeyboardState(nullptr);
     dvec3 thrust(0);
     double roll = 0;
-    if (!io.WantCaptureKeyboard) {
+    if (!io.WantTextInput && !inSystemView()) {
         if (keys[SDL_SCANCODE_W]) thrust.z -= 1;
         if (keys[SDL_SCANCODE_S]) thrust.z += 1;
         if (keys[SDL_SCANCODE_A]) thrust.x -= 1;
@@ -807,9 +841,13 @@ void App::updateShip(double dt) {
     }
 
     // Sub-step so close orbits stay accurate.
+    // (All that is heavy pulls, and of the small ones what is close by.)
+    std::vector<int> pulls = sys.heavy();
+    for (size_t i = 0; i < sys.bodies.size(); i++)
+        if (const Body& b = sys.bodies[i]; b.alive && b.small && glm::length(cam_.pos - sys.bodyPos((int)i)) < b.radius * 1e3) pulls.push_back((int)i);
     double hmax = 1e9;
-    for (auto& b : sys.bodies) {
-        if (!b.alive) continue;
+    for (int i : pulls) {
+        const Body& b = sys.bodies[i];
         double r = glm::length(cam_.pos - (sys.origin + b.pos));
         hmax = std::min(hmax, 0.003 * std::sqrt(r * r * r / b.gm()));
     }
@@ -818,8 +856,8 @@ void App::updateShip(double dt) {
     double h = total / n;
     for (int k = 0; k < n; k++) {
         dvec3 a = aThrust * (thrustDt / total);
-        for (auto& b : sys.bodies) {
-            if (!b.alive) continue;
+        for (int i : pulls) {
+            const Body& b = sys.bodies[i];
             dvec3 d = (sys.origin + b.pos) - cam_.pos;
             double r2 = glm::dot(d, d);
             a += d * (b.gm() / (r2 * std::sqrt(r2)));
@@ -863,9 +901,7 @@ void App::drawUi() {
     else ImGui::TextUnformatted("Intergalactic space");
     if (world_->system) {
         StarSystem& sys = *world_->system;
-        int big = 0, little = 0;
-        for (const Body& b : sys.bodies) (b.small ? little : big) += b.alive;
-        ImGui::Text("System: %s (%d bodies, %d small ones)", sys.star.name().c_str(), big, little);
+        ImGui::Text("System: %s (%d bodies, %d small ones)", sys.star.name().c_str(), (int)sys.heavy().size(), sys.smallCount());
         if (camFrameId_) {
             int bi = sys.findById(camFrameId_);
             if (bi >= 0) {
@@ -1145,7 +1181,7 @@ void App::drawUi() {
         ImGui::SetNextWindowBgAlpha(0.55f);
         if (ImGui::Begin("System")) {
             if (ImGui::Button("System view (V)")) systemMap_.visible = true;
-            drawBodyList(false);
+            drawBodyList();
         }
         ImGui::End();
     }
@@ -1242,7 +1278,7 @@ void App::drawUi() {
             "O                     toggle orbits\n"
             "N                     Newtonian ship mode (gravity, thrust, landing)\n"
             "K                     enter a circular orbit around the nearest body\n"
-            "V                     system view: orbits, moons, asteroids, comets\n"
+            "V                     system view: orbits, moons, asteroids, comets, to scale\n"
             "M                     map of the selected (or nearest) world\n"
             "L                     names of what is in the sky\n"
             "Tab                   hide UI, F12 screenshot, F5 reload shaders");
@@ -1250,12 +1286,12 @@ void App::drawUi() {
     }
 }
 
-// Everything in the system by families. onMap: in the system view, which puts what is picked in its middle.
-void App::drawBodyList(bool onMap) {
+// Everything in the system, the small ones by families.
+void App::drawBodyList() {
     StarSystem& sys = *world_->system;
     auto row = [&](size_t i, float indent) {
         const Body& b = sys.bodies[i];
-        ImGui::Indent(indent);
+        if (indent > 0) ImGui::Indent(indent); // (nought would mean the usual step)
         bool selected = sel_.kind == Selection::BodyK && sel_.id == b.id;
         char buf[160];
         snprintf(buf, sizeof buf, "%s  (%s)##%zu", b.name.c_str(), b.type == BodyType::Star ? b.star.spectralClass().c_str() : kindName(b), i);
@@ -1269,32 +1305,38 @@ void App::drawBodyList(bool onMap) {
         if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0)) {
             startGoto();
             systemMap_.visible = false;
-        } else if (onMap && ImGui::IsItemClicked()) systemMap_.focus(b.id);
-        ImGui::Unindent(indent);
+        }
+        if (indent > 0) ImGui::Unindent(indent);
     };
-    for (size_t i = 0; i < sys.bodies.size(); i++)
-        if (sys.bodies[i].alive && !sys.bodies[i].small) row(i, sys.bodies[i].level * 12.0f);
-    // The small ones by families, folded away.
-    std::vector<std::string> groups;
-    for (const Body& b : sys.bodies)
-        if (b.alive && b.small && std::find(groups.begin(), groups.end(), b.group) == groups.end()) groups.push_back(b.group);
-    std::stable_partition(groups.begin(), groups.end(), [](const std::string& g) { return g == "Comets"; });
-    if (!groups.empty()) ImGui::Separator();
-    for (const std::string& g : groups) {
-        int n = 0;
-        for (const Body& b : sys.bodies) n += b.alive && b.small && b.group == g;
-        std::string head = g.rfind("Moon of ", 0) == 0 ? "Small moons of " + g.substr(8) : g;
-        if (!ImGui::TreeNodeEx(g.c_str(), ImGuiTreeNodeFlags_SpanAvailWidth, "%s (%d)", head.c_str(), n)) continue;
-        for (size_t i = 0; i < sys.bodies.size(); i++)
-            if (sys.bodies[i].alive && sys.bodies[i].small && sys.bodies[i].group == g) row(i, 4.0f);
-        ImGui::TreePop();
+    // Every planet with its moons.
+    auto moonOf = [&](int i) { const Body& b = sys.bodies[i]; return b.level == 2 && b.parent >= 0 && sys.bodies[b.parent].alive ? b.parent : -1; };
+    for (int i : sys.heavy()) {
+        if (moonOf(i) >= 0) continue;
+        row(i, sys.bodies[i].level * 12.0f);
+        for (int k : sys.heavy())
+            if (moonOf(k) == i) row(k, sys.bodies[k].level * 12.0f);
     }
+    // The small ones folded away: comets first, then belts and the like, then moons by planet.
+    const std::vector<Family>& all = sys.families();
+    if (!all.empty()) ImGui::Separator();
+    auto moons = [](const Family& f) { return f.name.rfind("Moon of ", 0) == 0; };
+    for (int pass = 0; pass < 3; pass++)
+        for (const Family& f : all) {
+            if ((f.name == "Comets" ? 0 : moons(f) ? 2 : 1) != pass) continue;
+            std::string head = moons(f) ? "Small moons of " + f.name.substr(8) : f.name;
+            if (!ImGui::TreeNodeEx(f.name.c_str(), ImGuiTreeNodeFlags_SpanAvailWidth, "%s (%zu)", head.c_str(), f.members.size())) continue;
+            ImGuiListClipper clip;
+            clip.Begin((int)f.members.size());
+            while (clip.Step())
+                for (int k = clip.DisplayStart; k < clip.DisplayEnd; k++) row(f.members[k], 4.0f);
+            ImGui::TreePop();
+        }
 }
 
 void App::drawSystemMap() {
-if (!systemMap_.visible || !world_->system) return;
+    if (!systemMap_.visible || !world_->system) return;
     const StarSystem& sys = *world_->system;
-    SystemMap::Context c{&sys, world_->simTime, cam_.pos - sys.origin, sel_.kind == Selection::BodyK ? sel_.id : 0, formatTime(world_->simTime),
+    SystemMap::Context c{&sys, world_->simTime, cam_.pos - sys.origin, sel_.kind == Selection::BodyK ? sel_.id : 0, clicks_, formatTime(world_->simTime),
                          [&] {
                              if (ImGui::SmallButton("<<")) world_->timeWarp = std::max(world_->timeWarp / 10.0, 1e-6);
                              ImGui::SameLine();
@@ -1308,6 +1350,7 @@ if (!systemMap_.visible || !world_->system) return;
                          },
                          [&] { drawSystemSide(); }, [](double m) { return formatDistance(m); }};
     SystemMap::Result res = systemMap_.draw(c);
+    if (res.picked && !res.select) select(Selection());
     if (res.select) {
         int i = sys.findById(res.select);
         if (i >= 0) {
@@ -1347,9 +1390,11 @@ void App::drawSystemSide() {
             startGoto();
             systemMap_.visible = false;
         }
+        ImGui::SameLine();
+        if (ImGui::Button("Centre (C)")) systemMap_.focus(b.id);
         if (WorldMap::mappable(b)) {
             ImGui::SameLine();
-            if (ImGui::Button("Its map (M)")) {
+            if (ImGui::Button("Map (M)##its")) {
                 toggleMap();
                 systemMap_.visible = false;
             }
@@ -1357,7 +1402,7 @@ void App::drawSystemSide() {
         ImGui::Separator();
     }
     ImGui::BeginChild("##list");
-    drawBodyList(true);
+    drawBodyList();
     ImGui::EndChild();
 }
 
@@ -2273,7 +2318,7 @@ void App::runScript() {
                 if (ss >> zoom >> lat >> lon) mapLook_ = {zoom, lat, lon}, mapLookIn_ = 2;
             }
         } else if (cmd == "system") {
-            // system <on|off|whole|true|even> | system focus <body> [span AU] | system tilt <yaw> <pitch>: the system view
+            // system <on|off|whole> | system focus <body> [span AU] | system tilt <yaw> <pitch>: the system view
             std::string what;
             ss >> what;
             if (what == "off") systemMap_.visible = false;
@@ -2281,7 +2326,6 @@ void App::runScript() {
                 systemMap_.visible = true;
                 double x = 0, y = 0;
                 if (what == "whole") systemMap_.whole();
-                else if (what == "true" || what == "even") systemMap_.even = what == "even", systemMap_.whole();
                 else if (what == "focus" && ss >> x) {
                     int i = std::clamp((int)x, 0, (int)world_->system->bodies.size() - 1);
                     ss >> y;
@@ -2298,15 +2342,66 @@ void App::runScript() {
             ss >> u;
             showLabels_ = u != 0;
         } else if (cmd == "cursor") {
-            // cursor <x> <y> [click|double]: point at a place of the window's interface (for tests;
-            // the real mouse is left alone, but takes over when it moves)
-            float x, y;
+            // cursor <x> <y> [click|double|wheel N|left DX DY|right DX DY]: point at a place of the window, and
+            // click, turn the wheel or drag there (for tests: these are events like those of a real mouse, which
+            // is left alone but takes over when it moves)
+            float x, y, dx = 0, dy = 0;
             std::string what;
-            ss >> x >> y >> what;
+            ss >> x >> y >> what >> dx >> dy;
             cursorX_ = x;
             cursorY_ = y;
-            cursorHeld_ = 60;
-            cursorClicks_ = what == "double" ? 2 : what == "click" ? 1 : 0;
+            cursorHeld_ = 90;
+            const SDL_WindowID win = SDL_GetWindowID(window_);
+            auto move = [&](float px, float py, float rx, float ry, SDL_MouseButtonFlags held) {
+                SDL_Event e{};
+                e.type = SDL_EVENT_MOUSE_MOTION;
+                e.motion.windowID = win, e.motion.state = held;
+                e.motion.x = px, e.motion.y = py, e.motion.xrel = rx, e.motion.yrel = ry;
+                hands_.push_back(e);
+            };
+            auto button = [&](int which, bool down, float px, float py, int clicks) {
+                SDL_Event e{};
+                e.type = down ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
+                e.button.windowID = win, e.button.button = (Uint8)which, e.button.down = down, e.button.clicks = (Uint8)clicks;
+                e.button.x = px, e.button.y = py;
+                hands_.push_back(e);
+            };
+            move(x, y, 0, 0, 0);
+            move(x, y, 0, 0, 0);
+            if (what == "click" || what == "double")
+                for (int k = 1; k <= (what == "double" ? 2 : 1); k++) button(SDL_BUTTON_LEFT, true, x, y, k), button(SDL_BUTTON_LEFT, false, x, y, k);
+            else if (what == "wheel") {
+                for (int k = 0; k < std::abs((int)dx); k++) {
+                    SDL_Event e{};
+                    e.type = SDL_EVENT_MOUSE_WHEEL;
+                    e.wheel.windowID = win, e.wheel.y = dx > 0 ? 1.0f : -1.0f, e.wheel.mouse_x = x, e.wheel.mouse_y = y;
+                    hands_.push_back(e);
+                }
+            } else if (what == "left" || what == "right") {
+                const int which = what == "left" ? SDL_BUTTON_LEFT : SDL_BUTTON_RIGHT;
+                button(which, true, x, y, 1);
+                for (int k = 1; k <= 10; k++) move(x + dx * k / 10, y + dy * k / 10, dx / 10, dy / 10, SDL_BUTTON_MASK(which));
+                button(which, false, x + dx, y + dy, 1);
+            }
+        } else if (cmd == "key") {
+            // key <name>: press a key (for tests: as a real one, so that it goes where real ones go)
+            std::string name;
+            std::getline(ss >> std::ws, name);
+            SDL_Event e{};
+            e.key.windowID = SDL_GetWindowID(window_);
+            e.key.key = SDL_GetKeyFromName(name.c_str());
+            e.key.scancode = SDL_GetScancodeFromKey(e.key.key, nullptr);
+            for (bool down : {true, false}) {
+                e.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+                e.key.down = down;
+                hands_.push_back(e);
+            }
+        } else if (cmd == "state") {
+            // state: what is open, selected and going on, into the log
+            const bool body = sel_.kind == Selection::BodyK && world_->system && world_->system->findById(sel_.id) >= 0;
+            LOGI("state: system view %s, map %s, help %s, labels %d, %s, going there %d, warp %g%s, keyboard %s", systemMap_.visible ? "open" : "closed", map_.visible ? "open" : "closed", showHelp_ ? "open" : "closed", showLabels_,
+                 body ? ("selected " + world_->system->bodies[world_->system->findById(sel_.id)].name).c_str() : sel_.kind == Selection::None ? "nothing selected" : "something else selected", travel_.active, world_->timeWarp,
+                 world_->paused ? " paused" : "", ImGui::GetIO().WantCaptureKeyboard ? "wanted by the panels" : "free");
         } else if (cmd == "noon") {
             // noon <body> <lat> <lon>: move time on to when the sun stands highest there
             int i;
@@ -2906,7 +3001,7 @@ void App::runScript() {
                     if (st.lum > 0.05f && glm::length(st.posLy - camLy) < 60.0) list.push_back({glm::length(st.posLy - camLy), &st});
             std::sort(list.begin(), list.end(), [](auto& a, auto& b) { return a.first < b.first; });
             for (auto& [d, st] : list) {
-                auto sys = StarSystem::generate(*st, world_->host->fromLocalLy(st->posLy), world_->simTime);
+                auto sys = StarSystem::generate(*st, world_->host->fromLocalLy(st->posLy), world_->simTime, false);
                 int at = -1;
                 for (size_t j = 0; j < sys->bodies.size(); j++)
                     if (sys->bodies[j].type == want && (want != BodyType::Desert || sys->bodies[j].surf.meanTempC < 30.0f)) { at = (int)j; break; }
@@ -3066,7 +3161,14 @@ int App::run() {
     while (running_) {
         SDL_Event e;
         while (SDL_PollEvent(&e)) handleEvent(e);
+        if (!hands_.empty()) {
+            e = hands_.front();
+            hands_.pop_front();
+            if (e.type == SDL_EVENT_MOUSE_MOTION) cursorX_ = e.motion.x, cursorY_ = e.motion.y;
+            handleEvent(e);
+        }
         uint64_t now = SDL_GetTicksNS();
+        if (frame_ > 2 && now - last > 300000000ull) LOGI("slow frame: %.0f ms", (now - last) * 1e-6);
         double dt = std::min((now - last) * 1e-9, 0.1);
         last = now;
         wallTime_ += dt;
@@ -3102,10 +3204,6 @@ int App::run() {
             cursorHeld_--;
             ImGuiIO& io = ImGui::GetIO();
             io.AddMousePosEvent(cursorX_, cursorY_);
-            if (cursorClicks_ > 0) { // down, up, down, up: a frame each
-                io.AddMouseButtonEvent(0, cursorStep_ % 2 == 1);
-                if (++cursorStep_ > cursorClicks_ * 2) cursorClicks_ = cursorStep_ = 0;
-            }
         }
         ImGui::NewFrame();
 

@@ -65,7 +65,7 @@ universe. It can also be changed at run time in the settings window (F2).
 | Shift / Ctrl | 10× faster / slower |
 | G | Fly to the selection |
 | C | Point the camera at the selection |
-| V | System view: orbits of planets, moons, asteroids and comets |
+| V | System view: a map of planets, moons, asteroids, comets and their orbits, to scale |
 | M | Map of the selected or nearest rocky world |
 | H | Return home |
 | Space | Pause / resume time |
@@ -88,13 +88,14 @@ or throw a rogue giant through the system and watch the orbits respond.
 
 ## The system view
 
-V opens a map of the whole star system. Drag to turn it, right drag to shift it,
-zoom with the wheel; a click puts a body in the middle, a double click (or G)
-takes you there. It shows the orbits of planets, moons, asteroids and comets, each
-brightest where the body has just been, the belts, and where you are, all of it
-moving with time. *Even spacing* squeezes the distances so that near and far
-planets both show; without it everything is to scale. Beside it stands the list of
-all there is, small bodies by families.
+V opens a map of the whole star system, true to scale, all of it moving with time:
+stars, planets, moons, comets and every asteroid, where you are, and the orbits, each
+brightest where the body has just been (of the asteroids only the largest in sight and
+the one selected show theirs). The mouse works as in the sky. A click selects, a double
+click (or G) takes you there; dragging with the left button moves the picture along,
+with the right button turns it round the selection. The wheel zooms in on what is under
+the cursor, moons come into view close to their planet, and C puts the selection in the
+middle. Beside the map stands the list of all there is, small bodies by families.
 
 ![The system view](docs/system.jpg)
 
@@ -160,12 +161,12 @@ moons, on far, tilted orbits that mostly go the wrong way round, in families tha
 were one body once; small moons herd their rings. Where a giant kept a planet from
 forming there is a belt, with gaps at the orbits in step with the giant, others
 share its orbit sixty degrees ahead of it and behind, and beyond the last planet
-lies a belt of ice. The larger members, a few strays among the planets, and the
-comets are bodies like all others: they feel the gravity of everything heavy, can be
-thrown out of the system or hit a planet, and can be visited and walked on. They
-do not pull back. The dots of the belts are too many for that and follow plain
-ellipses. Below some 300 km across gravity cannot round a body: they are stretched,
-dented by great craters, sometimes two lumps stuck together, and some tumble.
+lies a belt of ice. That can make some four thousand asteroids in one system, and
+each is a body like all others, as are the strays among the planets and the comets: it
+feels the gravity of everything heavy, can be thrown out of the system or hit a planet,
+and can be visited and walked on. They are too light to pull back. Below some 300 km
+across gravity cannot round a body: they are stretched, dented by great craters,
+sometimes two lumps stuck together, and some tumble.
 
 A comet sleeps until sunlight boils off its ice. Then jets rise from weak spots of
 its crust where the sun shines on them, a coma spreads around it, dust first and the
@@ -368,7 +369,7 @@ noon I LAT LON            (go on to when the sun stands highest there)
 flicker FRAMES LABEL [MAP.png]                      (does the picture hold still? see below)
 seams I [N]               (do the terrain chunks on screen meet along their edges?)
 riverlevels I [SAMPLES]   (does the water of the rivers stand above the land beside it?)
-system on|off|whole|true|even                       (the system view; even spacing or to scale)
+system on|off|whole       (the system view)
 system focus I [SPAN] | system tilt YAW PITCH
 findsmall KIND K          (KIND: moon, inner, belt, trojan, stray, distant, comet, longcomet;
                            the K-th largest here; `found COMMAND` then puts its index for every @)
@@ -377,7 +378,10 @@ skyview I TARGET ALT [ELEV]                         (stand where the target is u
 labels 0|1                orbits 0|1
 map I VIEW [ZOOM LAT LON] | map off                 (VIEW: 0 physical, 1 elevation, 2 basins,
                            3 rivers, 4 temperature, 5 moisture, 6 climate, 7 plates, 8 weather)
-cursor X Y [click|double] (point at something in the interface)
+cursor X Y [click|double|wheel N|left DX DY|right DX DY]
+                          (point at something in the window, click, turn the wheel, or drag)
+key NAME                  (press a key: `key V`, `key Escape`)
+state                     (what is open, selected and going on, into the log)
 passes FRAMES LABEL       (how long each drawing pass takes, on average)
 shaders DIR               (go on with the shaders of another directory, to compare the same
                            picture; best after `pause`)

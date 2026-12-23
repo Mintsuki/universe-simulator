@@ -21,7 +21,7 @@ void World::findHome() {
         auto stars = generateSector(g, cls, key);
         for (auto& s : stars) {
             if (s.kind != StarKind::MainSequence || s.mass < 0.6f || s.mass > 1.3f) continue;
-            auto sys = StarSystem::generate(s, g.fromLocalLy(s.posLy), 0.0);
+            auto sys = StarSystem::generate(s, g.fromLocalLy(s.posLy), 0.0, false);
             bool hasStar2 = false;
             for (auto& b : sys->bodies)
                 if (b.type == BodyType::Star && &b != &sys->bodies[0]) hasStar2 = true;

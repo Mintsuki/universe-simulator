@@ -17,6 +17,7 @@ struct BodyScreenInfo {
     float pixelRadius;
     double distance;
     bool visible;
+    float shows;  // of a small body too far to be more than a point: its brightness (1: white)
 };
 
 class SystemRenderer {

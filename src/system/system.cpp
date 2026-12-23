@@ -5,6 +5,7 @@
 #include "core/rng.h"
 #include "core/log.h"
 #include <algorithm>
+#include <map>
 
 using namespace units;
 
@@ -481,7 +482,7 @@ static Body makeStarBody(const StarDesc& s, Rng& r) {
     return b;
 }
 
-std::unique_ptr<StarSystem> StarSystem::generate(const StarDesc& s, const BigPos& origin, double t) {
+std::unique_ptr<StarSystem> StarSystem::generate(const StarDesc& s, const BigPos& origin, double t, bool small) {
     auto sys = std::make_unique<StarSystem>();
     sys->star = s;
     sys->origin = origin;
@@ -756,9 +757,31 @@ std::unique_ptr<StarSystem> StarSystem::generate(const StarDesc& s, const BigPos
     for (auto& b : sys->bodies) {
         b.vel -= p / M;
     }
-    if (!super) addSmallBodies(*sys, SmallSetup{frost, totalLum, totalStarMass, circumbinary, sysRot, outer, !circumbinary && sepB > 0 ? sepB / AU / 4.0 : 1e9, t});
+    if (!super && small) addSmallBodies(*sys, SmallSetup{frost, totalLum, totalStarMass, circumbinary, sysRot, outer, !circumbinary && sepB > 0 ? sepB / AU / 4.0 : 1e9, t});
+    sys->sortOut();
     sys->recomputeTimestep();
     return sys;
+}
+
+void StarSystem::sortOut() {
+    stars_.clear(), heavy_.clear(), families_.clear();
+    smallCount_ = 0;
+    std::map<std::string, size_t> at;
+    for (size_t i = 0; i < bodies.size(); i++) {
+        const Body& b = bodies[i];
+        if (!b.alive) continue;
+        if (b.type == BodyType::Star) stars_.push_back((int)i);
+        if (!b.small) {
+            heavy_.push_back((int)i);
+            continue;
+        }
+        smallCount_++;
+        auto [it, fresh] = at.try_emplace(b.group, families_.size());
+        if (fresh) families_.push_back({b.group, {}});
+        families_[it->second].members.push_back((int)i);
+    }
+    for (Family& f : families_)
+        std::stable_sort(f.members.begin(), f.members.end(), [&](int a, int b) { return bodies[a].radius > bodies[b].radius; });
 }
 
 int StarSystem::findById(uint64_t id) const {
@@ -816,6 +839,7 @@ int StarSystem::dominantBody(const dvec3& p) const {
         const Body& b = bodies[i];
         if (!b.alive) continue;
         double d = glm::length(p - b.pos);
+        if (b.small && d > b.radius * 2e5) continue; // (out of its reach for sure)
         double soi;
         if (b.type == BodyType::Star) soi = 1e300;
         else {
@@ -835,8 +859,8 @@ int StarSystem::dominantBody(const dvec3& p) const {
 
 double StarSystem::irradiance(const dvec3& p, dvec3* dir) const {
     double total = 0, best = 0;
-    for (const auto& b : bodies) {
-        if (!b.alive || b.type != BodyType::Star) continue;
+    for (int i : stars_) {
+        const Body& b = bodies[i];
         dvec3 d = b.pos - p;
         double r2 = std::max(glm::dot(d, d), b.radius * b.radius);
         double e = b.luminosity / (4.0 * PI * r2);
@@ -863,12 +887,12 @@ bool StarSystem::osculating(int i, double& a, double& e, dvec3& peri, dvec3& nor
         pp = dvec3(0);
         pv = dvec3(0);
         M = 0;
-        for (auto& s : bodies)
-            if (s.alive && s.type == BodyType::Star) {
-                pp += s.pos * s.mass;
-                pv += s.vel * s.mass;
-                M += s.mass;
-            }
+        for (int k : stars_) {
+            const Body& s = bodies[k];
+            pp += s.pos * s.mass;
+            pv += s.vel * s.mass;
+            M += s.mass;
+        }
         pp /= M;
         pv /= M;
     }
@@ -888,6 +912,7 @@ bool StarSystem::osculating(int i, double& a, double& e, dvec3& peri, dvec3& nor
 
 int StarSystem::addBody(const Body& b) {
     bodies.push_back(b);
+    sortOut();
     recomputeTimestep();
     return (int)bodies.size() - 1;
 }
