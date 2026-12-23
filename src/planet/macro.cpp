@@ -2,6 +2,7 @@
 #include "core/rng.h"
 #include "core/jobs.h"
 #include "core/log.h"
+#include "universe/names.h"
 #include <array>
 #include <map>
 #include <queue>
@@ -148,6 +149,20 @@ struct Generator {
         edge = (float)std::exp(-(ed / 0.03) * (ed / 0.03));
         // Continental collisions raise the highest ranges.
         if (p1.cont > 0 && p2.cont > 0) conv *= 1.4f;
+    }
+
+    // The plate at a point of the ground, and what its nearest boundary does there (-1..1).
+    int plateAt(const dvec3& dir, float& boundary) const {
+        sh::OctaveSet o;
+        sh::computeOctaves(dir, o);
+        dvec3 w(fbmO(o, 1, 3, seed + 11), fbmO(o, 1, 3, seed + 12), fbmO(o, 1, 3, seed + 13)), d = glm::normalize(dir + w * 0.1);
+        float bias, conv, edge;
+        plateInfo(d, bias, conv, edge);
+        boundary = std::clamp(conv * 1.2f, -1.0f, 1.0f) * edge;
+        int best = 0;
+        for (size_t i = 1; i < plates.size(); i++)
+            if (glm::dot(d, plates[i].c) > glm::dot(d, plates[best].c)) best = (int)i;
+        return best;
     }
 
     Fields sample(const dvec3& dir) const {
@@ -1572,6 +1587,102 @@ std::shared_ptr<PlanetMacro> generatePlanetMacro(const Body& b, const std::atomi
                 for (int k = 0; k < 8; k++) riverland[nb[(size_t)x * 8 + k]] = std::max(riverland[nb[(size_t)x * 8 + k]], 0.6f);
             }
         }
+        // Geography: basins, rivers from source to mouth, lakes.
+        {
+            Geography& geo = m->geo;
+            // Solid angle of a cell times R^2.
+            auto cellArea = [&](int c) {
+                double u = std::tan(((c % N + 0.5) * 2.0 / N - 1.0) * units::PI * 0.25), v = std::tan((((c / N) % N + 0.5) * 2.0 / N - 1.0) * units::PI * 0.25);
+                double d = units::PI * 0.5 / N * b.radius;
+                return d * d * (1.0 + u * u) * (1.0 + v * v) / std::pow(1.0 + u * u + v * v, 1.5);
+            };
+            auto dirOf = [&](int c) { return grid.dir(c / (N * N), c % N, (c / N) % N); };
+            auto isSea = [&](int c) { return hasOcean && h[c] <= 0.0f && lake[c] == 0.0f; };
+            // (Outlets come first in the order.)
+            std::vector<int> root(C, -1);
+            std::vector<double> drained(C, 0.0), size(C, 0.0);
+            for (int c : order)
+                if (!isSea(c)) root[c] = recv[c] < 0 || isSea(recv[c]) ? c : root[recv[c]];
+            for (int k = (int)order.size() - 1; k >= 0; k--) {
+                int c = order[k];
+                if (root[c] < 0) continue;
+                double a = cellArea(c);
+                geo.landArea += a;
+                drained[c] += a;
+                size[root[c]] += a;
+                if (recv[c] >= 0) drained[recv[c]] += drained[c];
+            }
+            geo.landShare = geo.landArea / (4.0 * units::PI * b.radius * b.radius);
+            std::vector<int> roots;
+            for (int c = 0; c < C; c++)
+                if (root[c] == c) roots.push_back(c);
+            std::sort(roots.begin(), roots.end(), [&](int x, int y) { return size[x] > size[y]; });
+            std::vector<int> number(C, -1);
+            for (size_t k = 0; k < roots.size(); k++) {
+                number[roots[k]] = (int)k;
+                Geography::Basin bs;
+                bs.area = size[roots[k]];
+                bs.outlet = dirOf(roots[k]);
+                bs.inland = recv[roots[k]] < 0;
+                geo.basins.push_back(bs);
+            }
+            geo.basinOf.resize(C);
+            for (int c = 0; c < C; c++) geo.basinOf[c] = root[c] < 0 ? -1 : number[root[c]];
+            // Rivers: main stems up from every mouth and every confluence they lose.
+            auto wet = [&](int c) { return isRiver(c) || lake[c] > 0.0f; };
+            struct Stem {
+                int mouth;
+                double length;
+            };
+            std::vector<Stem> stems;
+            for (int c = 0; c < C; c++) {
+                if (!isRiver(c)) continue;
+                int r = recv[c];
+                if (r >= 0 && !isSea(r) && wet(r) && mainUp[r] == c) continue; // goes on
+                double len = 0.0;
+                for (int x = c, u; (u = mainUp[x]) >= 0 && wet(u); x = u) len += glm::length(dirOf(u) - dirOf(x)) * b.radius;
+                stems.push_back({c, len});
+            }
+            std::sort(stems.begin(), stems.end(), [](const Stem& x, const Stem& y) { return x.length > y.length; });
+            for (size_t k = 0; k < std::min<size_t>(stems.size(), 150); k++) {
+                int c = stems[k].mouth, r = recv[c];
+                Geography::River rv;
+                rv.name = makeName(hashCombine(gen.seed, (uint64_t)c, 0x71ull));
+                rv.length = stems[k].length;
+                rv.area = drained[c];
+                rv.width = wScale * std::sqrt(flow[c]);
+                rv.into = r < 0 ? 3 : isSea(r) ? 0 : lake[r] > 0.0f ? 1 : isRiver(r) ? 2 : 3;
+                rv.path.push_back(dirOf(r >= 0 ? r : c));
+                rv.path.push_back(dirOf(c));
+                for (int x = c, u; (u = mainUp[x]) >= 0 && wet(u); x = u) rv.path.push_back(dirOf(u));
+                std::reverse(rv.path.begin(), rv.path.end());
+                int bi = geo.basinOf[c];
+                if (bi >= 0 && geo.basins[bi].river < 0) geo.basins[bi].river = (int)geo.rivers.size(), geo.basins[bi].name = rv.name;
+                geo.rivers.push_back(std::move(rv));
+            }
+            for (size_t k = 0; k < std::min<size_t>(geo.basins.size(), 60); k++)
+                if (geo.basins[k].name.empty()) geo.basins[k].name = makeName(hashCombine(gen.seed, (uint64_t)roots[k], 0x72ull));
+            for (size_t bi = 0; bi < basins.size(); bi++) {
+                Geography::Lake lk;
+                dvec3 mid(0.0);
+                int first = -1;
+                for (int c : basins[bi].cells) {
+                    if (lake[c] == 0.0f) continue;
+                    if (first < 0) first = c;
+                    double a = cellArea(c);
+                    lk.area += a;
+                    mid += dirOf(c) * a;
+                }
+                if (first < 0) continue;
+                lk.name = makeName(hashCombine(gen.seed, (uint64_t)first, 0x73ull));
+                lk.level = basins[bi].level;
+                lk.salt = basins[bi].kind == 1;
+                lk.at = glm::normalize(mid);
+                geo.lakes.push_back(lk);
+            }
+            std::sort(geo.lakes.begin(), geo.lakes.end(), [](const Geography::Lake& x, const Geography::Lake& y) { return x.area > y.area; });
+            if (geo.lakes.size() > 200) geo.lakes.resize(200);
+        }
         // Keep what the river ends need after packing.
         riverAt = riverIdx;
         mainUpAt = mainUp;
@@ -1597,6 +1708,21 @@ std::shared_ptr<PlanetMacro> generatePlanetMacro(const Body& b, const std::atomi
         }
         for (int i = 0; i < C; i++)
             if (h[i] > 0.0f) moist[i] += 0.3f * std::min(breath[i] * 1.5f, 1.0f) * (1.0f - moist[i]);
+    }
+
+    if (b.type == BodyType::Terrestrial || b.type == BodyType::Ocean) {
+        Geography& geo = m->geo;
+        geo.plates = (int)gen.plates.size();
+        geo.plateOf.resize(C);
+        geo.plateEdge.resize(C);
+        js.parallelFor(6 * N, [&](int row) {
+            for (int x = 0; x < N; x++) {
+                int i = grid.id(row / N, x, row % N);
+                float edge;
+                geo.plateOf[i] = (uint8_t)gen.plateAt(grid.dir(row / N, x, row % N), edge);
+                geo.plateEdge[i] = (int8_t)std::lround(edge * 100.0f);
+            }
+        });
     }
 
     // ---------------- Pack into padded maps ----------------

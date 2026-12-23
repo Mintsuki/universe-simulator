@@ -70,6 +70,43 @@ struct RiverMouth {
     float size;          // extent of the delta, fan or wash (m)
 };
 
+// What a map of the world tells about it (see src/app/world_map.cpp).
+struct Geography {
+    struct River {
+        std::string name;
+        std::vector<dvec3> path; // from the source to the mouth, along the main stem
+        double length = 0;       // of the valley (m)
+        double area = 0;         // land it drains (m^2)
+        float width = 0;         // at the mouth (m)
+        int into = 0;            // 0 the sea, 1 a lake, 2 another river, 3 dries up or ends inland
+    };
+    struct Basin {
+        std::string name;        // that of its longest river, if it has a named one
+        double area = 0;         // m^2
+        dvec3 outlet{0};
+        bool inland = false;     // never reaches the sea
+        int river = -1;
+    };
+    struct Lake {
+        std::string name;
+        double area = 0;         // m^2
+        float level = 0;         // m
+        dvec3 at{0};
+        bool salt = false;
+    };
+    std::vector<River> rivers;   // longest first
+    std::vector<Basin> basins;   // largest first
+    std::vector<Lake> lakes;     // largest first
+    // For each cell of the drainage map (6 faces of N x N): its basin (-1 the sea), its
+    // tectonic plate, and what happens at the plate boundary there (-100 parting .. 100 colliding).
+    std::vector<int> basinOf;
+    std::vector<uint8_t> plateOf;
+    std::vector<int8_t> plateEdge;
+    int plates = 0;
+    double landShare = 0;        // of the surface
+    double landArea = 0;         // m^2
+};
+
 struct GpuRiverSeg {     // std430 layout used by the chunk generator
     vec4 a;              // xyz: start offset from chunk centre direction, w: width (m)
     vec4 b;              // xyz: end offset, w: width
@@ -95,6 +132,7 @@ public:
     std::vector<float> d2; // salt (brine lakes, salt pans), marsh, karst, country along rivers
     std::vector<RiverSeg> rivers;
     std::vector<RiverMouth> mouths;
+    Geography geo;
     std::vector<std::vector<uint32_t>> bins; // [face * NB * NB]
     // Ground level for the cloud base: 6 GL cube faces of ELEV_N^2, metres. The
     // level of the land for a hundred kilometres around, so that plateaus lift the

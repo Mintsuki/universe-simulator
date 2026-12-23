@@ -64,6 +64,7 @@ universe. It can also be changed at run time in the settings window (F2).
 | Shift / Ctrl | 10× faster / slower |
 | G | Fly to the selection |
 | C | Point the camera at the selection |
+| M | Map of the selected or nearest rocky world |
 | H | Return home |
 | Space | Pause / resume time |
 | `,` / `.` / `/` | Slow down / speed up / reset time warp |
@@ -82,6 +83,29 @@ the ground lands the craft, which then rotates with the planet.
 
 The selection panel's *Gravity sandbox* lets you change a body's mass or speed,
 or throw a rogue giant through the system and watch the orbits respond.
+
+## Maps
+
+M, or *Map* in the selection panel, opens a flat map of any planet or moon with
+solid ground. Drag it, zoom with the wheel, point at a place to read what is
+there, double click to go there. Depending on the world it has these views:
+
+| View | Shows |
+|---|---|
+| Physical | The land as it looks: vegetation, deserts, ice, sea by depth |
+| Elevation | Heights and depths, with contours |
+| Drainage basins | The land that drains to each river mouth, and basins without an outlet |
+| Rivers | The twenty longest rivers, each in a colour of its own |
+| Temperature, Moisture | The yearly mean, or for temperature this time of the year |
+| Climate zones | From tropical forest to ice |
+| Tectonic plates | Where they collide and where they part |
+| Weather now | Clouds, rain, snow, thunderstorms and wind |
+
+Beside the map are the figures of the world and lists of its longest rivers,
+largest basins and largest lakes, by name; a click finds them on the map. Rivers,
+names, a grid, day and night, and your own position can be drawn over any view.
+
+![A map of drainage basins](docs/map.jpg)
 
 ## What is simulated
 
@@ -304,6 +328,9 @@ noon I LAT LON            (go on to when the sun stands highest there)
 flicker FRAMES LABEL [MAP.png]                      (does the picture hold still? see below)
 seams I [N]               (do the terrain chunks on screen meet along their edges?)
 riverlevels I [SAMPLES]   (does the water of the rivers stand above the land beside it?)
+map I VIEW [ZOOM LAT LON] | map off                 (VIEW: 0 physical, 1 elevation, 2 basins,
+                           3 rivers, 4 temperature, 5 moisture, 6 climate, 7 plates, 8 weather)
+cursor X Y [click|double] (point at something in the interface)
 validate I                (is the terrain on screen the same as the CPU computes?)
 groundmap I LAT LON KM FILE.png                     (the ground there from above; explains its
                            sharpest jumps in the log)
@@ -340,7 +367,7 @@ src/system     bodies, system generation, N-body integration, compact remnants
 src/planet     macro (climate/hydrology) generation, weather, shared noise bindings
 src/render     renderer, galaxies, stars, system bodies, black holes, planet
                terrain/atmosphere
-src/app        window, camera, navigation, UI, scripting
+src/app        window, camera, navigation, UI, maps, scripting
 shaders        GLSL (shaders/common/*.glsl are also compiled as C++)
 tests          flicker test
 ```

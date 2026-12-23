@@ -523,7 +523,11 @@ void App::handleEvent(const SDL_Event& e) {
         else if (k == SDLK_C && sel_.kind != Selection::None) lookAt(selectionPos() - cam_.pos);
         else if (k == SDLK_N) toggleShip();
         else if (k == SDLK_K) circularize();
-        else if (k == SDLK_ESCAPE) sel_ = Selection();
+        else if (k == SDLK_M) toggleMap();
+        else if (k == SDLK_ESCAPE) {
+            if (map_.visible) map_.visible = false;
+            else sel_ = Selection();
+        }
         else if (k == SDLK_F5) {
             renderer_.reloadShaders();
             galaxyRenderer_.reload();
@@ -1087,6 +1091,11 @@ void App::drawUi() {
         if (ImGui::Button("Go to (G)")) startGoto();
         ImGui::SameLine();
         if (ImGui::Button("Center (C)")) lookAt(selectionPos() - cam_.pos);
+        if (sel_.kind == Selection::BodyK && world_->system)
+            if (int i = world_->system->findById(sel_.id); i >= 0 && WorldMap::mappable(world_->system->bodies[i])) {
+                ImGui::SameLine();
+                if (ImGui::Button("Map (M)")) toggleMap();
+            }
         ImGui::End();
     }
 
@@ -1184,6 +1193,8 @@ void App::drawUi() {
         if (ImGui::SliderFloat("Field of view", &fov, 5, 120)) cam_.fovY = fov * PI / 180.0;
         ImGui::End();
     }
+    drawMap();
+
     if (showHelp_) {
         ImGui::Begin("Controls", &showHelp_, ImGuiWindowFlags_AlwaysAutoResize);
         ImGui::TextUnformatted(
@@ -1204,8 +1215,50 @@ void App::drawUi() {
             "O                     toggle orbits\n"
             "N                     Newtonian ship mode (gravity, thrust, landing)\n"
             "K                     enter a circular orbit around the nearest body\n"
+            "M                     map of the selected (or nearest) world\n"
             "Tab                   hide UI, F12 screenshot, F5 reload shaders");
         ImGui::End();
+    }
+}
+
+// The map of the selected world, or of the nearest one that has a surface.
+void App::toggleMap() {
+    if (!world_->system) return;
+    const StarSystem& sys = *world_->system;
+    int pick = sel_.kind == Selection::BodyK ? sys.findById(sel_.id) : -1;
+    if (pick < 0 || !WorldMap::mappable(sys.bodies[pick])) {
+        double best = 1e300;
+        pick = -1;
+        for (size_t i = 0; i < sys.bodies.size(); i++) {
+            if (!WorldMap::mappable(sys.bodies[i])) continue;
+            double d = glm::length(sys.bodyPos((int)i) - cam_.pos) - sys.bodies[i].radius;
+            if (d < best) best = d, pick = (int)i;
+        }
+    }
+    if (pick < 0) return;
+    bool same = mapBody_ == sys.bodies[pick].id;
+    mapBody_ = sys.bodies[pick].id;
+    map_.visible = !(map_.visible && same);
+}
+
+void App::drawMap() {
+    if (!map_.visible || !world_->system) return;
+    const StarSystem& sys = *world_->system;
+    int i = sys.findById(mapBody_);
+    if (i < 0 || !WorldMap::mappable(sys.bodies[i])) {
+        map_.visible = false;
+        return;
+    }
+    dquat toBody = glm::inverse(sys.bodies[i].orientation(world_->simTime));
+    WorldMap::Context c{&sys, i, systemRenderer_->planets(), world_->simTime, toBody * dvec3(cam_.pos - sys.bodyPos(i)), toBody * (cam_.orient * dvec3(0, 0, -1))};
+    WorldMap::Travel go = map_.draw(c);
+    if (mapLookIn_ > 0 && --mapLookIn_ == 0) map_.look(mapLook_.y, mapLook_.z, mapLook_.x);
+    if (go.wanted) {
+        std::ostringstream o;
+        o.precision(10);
+        o << "surface " << i << " 2500 " << go.lat << " " << go.lon << " -12";
+        script_.push_front(o.str());
+        map_.visible = false;
     }
 }
 
@@ -2062,6 +2115,28 @@ void App::runScript() {
                     LOGI("    there: %s", m->explain(b).c_str());
                 }
             }
+        } else if (cmd == "map") {
+            // map <body> <view 0..8> [zoom lat lon] | map off: the map window
+            std::string first;
+            ss >> first;
+            if (first == "off") map_.visible = false;
+            else if (int i = atoi(first.c_str()); world_->system && i >= 0 && i < (int)world_->system->bodies.size() && WorldMap::mappable(world_->system->bodies[i])) {
+                double zoom, lat, lon;
+                mapBody_ = world_->system->bodies[i].id;
+                map_.visible = true;
+                ss >> map_.view;
+                if (ss >> zoom >> lat >> lon) mapLook_ = {zoom, lat, lon}, mapLookIn_ = 2;
+            }
+        } else if (cmd == "cursor") {
+            // cursor <x> <y> [click|double]: point at a place of the window's interface (for tests;
+            // the real mouse is left alone, but takes over when it moves)
+            float x, y;
+            std::string what;
+            ss >> x >> y >> what;
+            cursorX_ = x;
+            cursorY_ = y;
+            cursorHeld_ = 60;
+            cursorClicks_ = what == "double" ? 2 : what == "click" ? 1 : 0;
         } else if (cmd == "noon") {
             // noon <body> <lat> <lon>: move time on to when the sun stands highest there
             int i;
@@ -2752,6 +2827,15 @@ int App::run() {
 
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplSDL3_NewFrame();
+        if (cursorHeld_ > 0) {
+            cursorHeld_--;
+            ImGuiIO& io = ImGui::GetIO();
+            io.AddMousePosEvent(cursorX_, cursorY_);
+            if (cursorClicks_ > 0) { // down, up, down, up: a frame each
+                io.AddMouseButtonEvent(0, cursorStep_ % 2 == 1);
+                if (++cursorStep_ > cursorClicks_ * 2) cursorClicks_ = cursorStep_ = 0;
+            }
+        }
         ImGui::NewFrame();
 
         FrameView v = makeView();

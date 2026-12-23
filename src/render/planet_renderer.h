@@ -183,6 +183,10 @@ public:
     };
     const std::vector<Storm>& storms() const { return stormsNow_; }
     void forceStorm(const Body& b, const dvec3& dirB, double simTime, double age, double power);
+    std::shared_ptr<PlanetMacro> macroShared(uint64_t id) const {
+        auto it = planets_.find(id);
+        return it == planets_.end() ? nullptr : it->second->macro;
+    }
     const weather::Season* season(uint64_t id) const {
         auto it = planets_.find(id);
         return it == planets_.end() || !it->second->macro ? nullptr : &it->second->season;

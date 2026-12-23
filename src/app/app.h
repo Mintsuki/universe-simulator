@@ -1,5 +1,6 @@
 #pragma once
 
+#include "app/world_map.h"
 #include "core/math.h"
 #include "render/renderer.h"
 #include "render/galaxy_renderer.h"
@@ -113,6 +114,15 @@ private:
     int foundWorld_ = 0; // body found by the script command findworld
     bool showSettings_ = false;
     bool showHelp_ = false;
+    WorldMap map_;
+    // The cursor command: where it points, for how many frames more, and clicks to come.
+    float cursorX_ = 0, cursorY_ = 0;
+    int cursorHeld_ = 0, cursorClicks_ = 0, cursorStep_ = 0;
+    uint64_t mapBody_ = 0; // the world it shows
+    dvec3 mapLook_{0.0};   // zoom, latitude, longitude asked for by a script ...
+    int mapLookIn_ = 0;    // ... in this many frames
+    void toggleMap();
+    void drawMap();
     char seedBuf_[128] = {0};
     double fps_ = 0, frameMs_ = 0;
     double wallTime_ = 0;
