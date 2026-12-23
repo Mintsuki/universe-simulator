@@ -2136,6 +2136,8 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
                 atmo_.set("uHasHigh", high ? 1 : 0);
                 atmo_.set("uHigh", 13);
                 pg.high[pg.cloudFront].bind(13);
+                atmo_.set("uCloudNoise", 4);
+                if (high) cloudNoise_.bind(4);
                 double base = b.radius + b.atm.cloudHeight, thick = b.atm.cloudThickness;
                 atmo_.set("uHighR", vec2((float)(base + std::min(thick * 0.42, 6000.0)), (float)(base + thick * 1.04)));
                 dvec3 dirB = glm::normalize(glm::inverse(b.orientation(simTime)) * (v.camPos - sys.bodyPos(it.idx)));
@@ -2192,6 +2194,7 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
             atmo_.set("uSteps", getenv("ATMO_STEPS") ? atoi(getenv("ATMO_STEPS")) : 32);
             atmo_.set("uAtmoDebug", getenv("ATMO_ONLY") ? 1 : 0);
         };
+        if (clouds) ensureCloudNoise(); // (binds a program and a texture: before the passes below)
         // Inside the air: haze once on a coarse grid instead of for every pixel.
         const ivec3 G(200, 112, 40);
         bool grid = camR < b.radius + b.atm.height && !getenv("NO_HAZE_GRID");

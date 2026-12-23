@@ -7,16 +7,36 @@ uniform samplerCube uHigh;   // r high amount, g its kind, b middle amount, a it
 uniform int uHasHigh;
 uniform vec2 uHighR;         // radii of the middle and high layers (m)
 uniform float uWindStrong;   // 0..1: enough wind over the mountains for standing waves
+uniform sampler3D uCloudNoise; // b: round cells, 8 to a tile, 1 in their middles (cloud_noise.comp)
 #include "planet/orography.glsl"
 
 float hcNoise(vec3 p, float period, float foot) { return textureLod(uNoise3D, p / period, max(log2(foot * 128.0 / period), 0.0)).r; }
 float hcNoiseG(vec3 p, float period, float foot) { return textureLod(uNoise3D, p / period, max(log2(foot * 128.0 / period), 0.0)).g; }
 
-// Pieces of the tufted middle cloud: density at a point.
-float altoTufts(vec3 p, float amt, float foot) {
-    float a = hcNoise(p, 21500.0, foot), b = hcNoiseG(p, 10750.0, foot), c = hcNoise(p, 4300.0, foot);
-    return smoothstep(0.52, 0.82, amt * 0.75 + (a - 0.5) * 0.8 + (b - 0.5) * 1.15 + (c - 0.5) * 0.22);
+// Small heaps side by side, about `pitch` metres apart, lined up in rolls across the
+// (mostly east-west) wind: how thick the cloud is at a point, 0..1. Where the layer
+// is weak (fill near 0) only the middles of the strongest heaps are left, small and
+// thin, so that a patch dissolves towards its edge; where it is strong they nearly
+// touch, with thin lanes between them. Never a sheet with holes in it. `soft` is how
+// gently a heap thins out towards its rim.
+float heaps(vec3 p, float pitch, float fill, float soft, float foot) {
+    if (fill <= 0.0) return 0.0;
+    vec3 q = p * vec3(1.0, 1.0, 0.72);
+    // (Bent a little, so that neither the cells nor their repetition look regular; more
+    // would draw the heaps out into slivers.)
+    q += (vec3(hcNoise(p, pitch * 90.0, foot), hcNoiseG(p, pitch * 90.0, foot), hcNoise(p.yzx, pitch * 90.0, foot)) - 0.5) * pitch * 1.3;
+    float rolls = hcNoise(q * vec3(1.0, 1.0, 0.3), pitch * 38.0, foot) - 0.5;
+    float f = clamp(fill + rolls * 1.1 * (1.0 - 0.5 * fill), 0.0, 1.0);
+    float cell = textureLod(uCloudNoise, q / (pitch * 8.0), max(log2(foot * 16.0 / pitch), 0.0)).b;
+    float th = mix(0.8, 0.12, f);
+    return smoothstep(th, th + soft, cell) * smoothstep(0.0, 0.35, f);
 }
+
+// How strong the tufted middle cloud is about a point: patches some km across.
+float altoFill(vec3 p, float amt, float foot) {
+    return smoothstep(0.2, 1.0, amt * 0.95 + (hcNoise(p, 86000.0, foot) - 0.5) * 1.5 + (hcNoiseG(p, 43000.0, foot) - 0.5) * 0.8);
+}
+const float ALTO_PITCH = 720.0, ALTO_SOFT = 0.9, CIRRO_PITCH = 270.0, CIRRO_SOFT = 0.85;
 
 // Light (for unit sunlight, times opacity) and opacity of layer k where the ray
 // crosses it at pw (from the planet's centre, world axes), t metres away.
@@ -39,12 +59,23 @@ vec4 highCloud(int k, vec3 pw, float t, vec3 rd) {
         // mountains, long across the (mostly east-west) wind.
         float lens = 0.0, lensH = 0.0;
         if (uOroOn == 1 && dot(up, uOroN) > cos(uOroHalf * 0.8)) {
-            // Near the camera, the waves of the very ridges there: a lens on every crest.
-            float crest = oroAt(up).g * (0.8 + (hcNoise(pb, 21500.0, foot) - 0.5));
-            // (Only where the air up there is damp enough; brushed along the wind.)
-            float brushed = hcNoise(pb * vec3(1.0, 1.0, 2.5), 10750.0, foot) * 0.6 + hcNoiseG(pb * vec3(1.0, 1.0, 2.0), 4300.0, foot) * 0.4;
-            lensH = clamp(smoothstep(0.38, 1.0, crest) * uWindStrong * smoothstep(0.0, 0.45, amt + 0.1) * 1.3 + (brushed - 0.5) * 0.3, 0.0, 1.0) * smoothstep(0.38, 0.5, crest);
-            lens = smoothstep(0.0, 0.75, lensH) * 0.85;
+            // Near the camera, the waves of the very ridges there: a lens on every crest,
+            // smooth and long across the wind (so the ridges' small shapes are averaged out),
+            // thickest in its middle and thinning evenly to its rim.
+            if (uWindStrong > 0.05) {
+                vec3 e = normalize(cross(vec3(0.0, 0.0, 1.0), up) + vec3(1e-4, 0.0, 0.0)), n = cross(up, e);
+                float crest = 0.0, sum = 0.0;
+                for (int i = -3; i <= 3; i++) {
+                    float x = float(i), w = exp(-x * x / 5.0);
+                    crest += w * oroAt(normalize(up + (n * x * 2000.0 + e * ((i & 1) == 0 ? 900.0 : -900.0)) / uAtmR)).g;
+                    sum += w;
+                }
+                // (Only where the air up there is damp enough; not every crest bears one, and
+                // none goes on for more than some kilometres.)
+                float part = smoothstep(0.47, 0.72, hcNoise(pb * vec3(1.0, 1.0, 0.75), 129000.0, foot));
+                lensH = smoothstep(0.3, 1.0, crest / sum) * part * uWindStrong * smoothstep(0.0, 0.4, amt + 0.1);
+                lens = 1.0 - exp(-5.0 * lensH);
+            }
         } else if (uHasElev == 1 && uWindStrong > 0.15 && textureLod(uElevCube, up, 1.0).r > 900.0) {
             float lat = asin(clamp(up.z, -1.0, 1.0)), lon = atan(up.y, up.x);
             const float NS = 26000.0, EW = 15000.0;
@@ -62,18 +93,23 @@ vec4 highCloud(int k, vec3 pw, float t, vec3 rd) {
             }
         }
         if (amt < 0.02 && lens < 0.01) return vec4(0.0);
-        float tufts = kind > 0.02 && amt > 0.02 ? altoTufts(p, amt, foot) : 0.0;
+        float fill = kind > 0.02 && amt > 0.02 ? altoFill(p, amt, foot) : 0.0;
+        float tufts = heaps(p, ALTO_PITCH, fill, ALTO_SOFT, foot);
         float sheet = amt * smoothstep(0.1, 0.6, amt) * (0.75 + 0.5 * (hcNoise(p, 43000.0, foot) - 0.5));
-        alpha = max(mix(sheet * 0.8, tufts * 0.9, kind), lens * 0.92);
+        // (A film of the same cloud hangs between the heaps where they are dense.)
+        float film = fill * fill * 0.22;
+        alpha = max(mix(sheet * 0.8, film + (0.93 - film) * (1.0 - exp(-4.0 * tufts)), kind), lens * 0.92);
         // Tufts and lenses are lit on the side of the sun.
         if (alpha > 0.01) {
             vec3 side = sb - up * mu;
-            vec3 o = side / max(length(side), 1e-3) * 420.0;
-            float toSun = kind > 0.02 ? altoTufts(p + o, amt, foot) : 0.0;
-            shade = 1.0 - 0.55 * clamp(mix(0.0, toSun - tufts * 0.35, kind), 0.0, 1.0) - 0.15 * alpha;
+            vec3 o = side / max(length(side), 1e-3) * ALTO_PITCH * 0.4;
+            float toSun = heaps(p + o, ALTO_PITCH, fill, ALTO_SOFT, foot);
+            // Bright where the light comes in, grey in the thick of a heap and behind it.
+            shade = 1.05 - (0.4 * toSun * smoothstep(0.0, 0.5, tufts) + 0.35 * tufts) * kind - 0.12 * alpha;
             // Thick in the middle, bright at the rim, faintly and unevenly layered towards
             // it (in the middle, seen from above, layers would draw a target).
-            if (lens > 0.01) shade = mix(shade, 1.05 - 0.55 * lensH + 0.03 * sin(lensH * 14.0 + hcNoise(p, 21500.0, foot) * 14.0) * smoothstep(0.55, 0.15, lensH), lens);
+            if (lens > 0.01) shade = mix(shade, 1.05 - 0.55 * lensH + 0.03 * sin(lensH * 14.0 + hcNoise(p, 21500.0, foot) * 14.0) * smoothstep(0.55, 0.15, lensH)
+                                              + 0.22 * (hcNoise(pb * vec3(1.0, 1.0, 3.0), 43000.0, foot) - 0.5), lens);
         }
         forward = 0.55 + 1.3 * pow(max(cosT, 0.0), 10.0) * (1.0 - 0.6 * alpha);
     } else {
@@ -99,24 +135,15 @@ vec4 highCloud(int k, vec3 pw, float t, vec3 rd) {
         float fibre = smoothstep(0.4, 0.66, 0.5 + (fine - 0.5) * 2.3 + (hair - 0.5) * 1.5);
         float patches = smoothstep(0.42, 0.95, amt * 0.8 + (wide - 0.5) * 2.2 + (fine - 0.5) * 1.2);
         float streaks = patches * (0.12 + 0.88 * fibre);
-        // Ripples: grains and rows a couple of hundred metres across, in patches with
-        // much clear sky between them, melting into a film at their edges and far away.
+        // Ripples: tiny heaps in rows, in patches with much clear sky between them.
         float ripples = 0.0;
         if (kind > 0.55) {
-            float patchy = amt * 0.55 + (hcNoise(p, 86000.0, foot) - 0.5) * 2.6 + (hcNoise(p, 21500.0, foot) - 0.5) * 1.5;
-            float in01 = smoothstep(0.3, 0.75, patchy);
-            if (in01 > 0.0) {
-                // (Rows bend gently and come and go.)
-                float bendy = (hcNoise(p, 344000.0, foot) - 0.5) * 6000.0 + (hcNoiseG(p, 86000.0, foot) - 0.5) * 800.0;
-                float rows = 0.5 + 0.5 * sin((dot(p, n) + 0.35 * dot(p, e) + bendy) * (6.2832 / 620.0));
-                float grain = hcNoiseG(p, 2687.5, foot) * 0.5 + hcNoiseG(p.yzx + 311.0, 1720.0, foot) * 0.32 + hcNoise(p, 860.0, foot) * 0.18;
-                float g2 = (grain - 0.5) * 1.5 + 0.5 + (rows - 0.5) * 0.3 * smoothstep(0.4, 0.6, hcNoiseG(p, 21500.0, foot));
-                float seen = 1.0 - smoothstep(60.0, 260.0, foot);
-                ripples = in01 * mix(0.5, smoothstep(0.32, 0.72, g2) * 0.9 + 0.1, seen);
-            }
+            float fill = smoothstep(0.25, 1.15, amt * 0.55 + (hcNoise(p, 86000.0, foot) - 0.5) * 2.4 + (hcNoise(p, 32000.0, foot) - 0.5) * 0.9 + 0.12);
+            float film = fill * 0.3;
+            ripples = film + (1.0 - film) * heaps(p, CIRRO_PITCH, fill, CIRRO_SOFT, foot);
         }
         float veil = amt * (0.75 + 0.5 * (wide - 0.5));
-        alpha = streaks * 0.62 * wS + ripples * 0.33 * wR + veil * 0.34 * wV + veil * 0.05;
+        alpha = streaks * 0.62 * wS + ripples * 0.5 * wR + veil * 0.34 * wV + veil * 0.05;
         forward = 0.5 + 2.2 * pow(max(cosT, 0.0), 6.0);
         // Hexagonal ice crystals bend sunlight by at least 22 degrees: a halo, red
         // inside, and bright spots beside a low sun (flat crystals falling level).

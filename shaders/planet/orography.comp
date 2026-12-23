@@ -69,5 +69,5 @@ void main() {
         fog = sea;
         fogTop = min(h0, floorH + 60.0) + 150.0;
     }
-    imageStore(oOro, id, vec4(clamp(more - lee + breeze, -1.0, 1.0), clamp(wave / 260.0, -1.0, 1.0) * force, fogTop, fog));
+    imageStore(oOro, id, vec4(clamp(more - lee + breeze, -1.0, 1.0), tanh(wave / 300.0) * force, fogTop, fog));
 }
