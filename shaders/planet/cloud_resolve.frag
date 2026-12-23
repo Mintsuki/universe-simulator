@@ -58,6 +58,10 @@ void main() {
     ivec2 h0 = ivec2(floor(vec2(px - uSub) / float(uBlock) + 0.5));
     vec4 sum = vec4(0.0), sum2 = vec4(0.0), blend = vec4(0.0), mine = vec4(0.0, 0.0, 0.0, 1.0);
     float n = 0.0, wb = 0.0, dSum = 0.0, dW = 0.0, mineD = 1e30, turning = 0.0;
+    vec4 spare = vec4(0.0); // clouds well in front of whatever stands behind them: light, distance times opacity
+    float spareT = 0.0, spareW = 0.0;
+    vec4 wide = vec4(0.0);  // a softer mean, for where there is no past to go by
+    float wideW = 0.0;
     bool fresh = false;
     vec4 lookC[5]; // the looks that count: what and where
     ivec2 lookAt[5];
@@ -73,15 +77,23 @@ void main() {
             turning = max(turning, uFlash);
             if (at == px) { fresh = true; mine = c; mineD = d; }
             float z = texelFetch(uDepth, at, 0).r; // (reversed: near over distance)
-            if ((zHere > 0.0) != (z > 0.0) || (zHere > 0.0 && abs(z - zHere) > 0.12 * max(z, zHere) + 3.0 / uCamInfo.x * z * zHere)) continue;
-            if (d < 1e29 && d > limit) continue;
             vec2 off = vec2(at - px);
             float w = exp(-dot(off, off) * 2.2 / float(uBlock * uBlock));
+            if (d < 0.9 * tScene) {
+                spare += vec4(c.rgb, d * (1.0 - c.a)) * w;
+                spareT += c.a * w;
+                spareW += w;
+            }
+            if ((zHere > 0.0) != (z > 0.0) || (zHere > 0.0 && abs(z - zHere) > 0.12 * max(z, zHere) + 3.0 / uCamInfo.x * z * zHere)) continue;
+            if (d < 1e29 && d > limit) continue;
             sum += c;
             sum2 += c * c;
             n += 1.0;
             blend += c * w;
             wb += w;
+            float ww = exp(-dot(off, off) * 0.8 / float(uBlock * uBlock));
+            wide += c * ww;
+            wideW += ww;
             lookC[m] = c;
             lookAt[m++] = at;
             if (d < 1e29) {
@@ -92,13 +104,24 @@ void main() {
         }
     vec4 now = wb > 0.0 ? blend / wb : vec4(0.0, 0.0, 0.0, 1.0);
     float nowD = dW > 1e-5 ? dSum / dW : 1e30;
+    // A picture that has only just begun starts soft: exact pixels among guessed ones would
+    // stand out as a grid of dots, on blocks.
+    vec4 soft = wideW > 0.0 ? wide / wideW : now;
+    float softD = nowD;
     if (fresh) {
         now = mine;
         nowD = mineD;
+    } else if (wb == 0.0 && spareW > 0.0) {
+        // Nothing around here ended on the same surface, as in the one row of pixels at the
+        // horizon. With no past either, that row would show no clouds at all: a thin line.
+        now = vec4(spare.rgb, spareT) / spareW;
+        nowD = spareW - spareT > 1e-5 ? spare.a / (spareW - spareT) : 1e30;
+        soft = now;
+        softD = nowD;
     }
 
-    vec4 col = now;
-    float dist = nowD, looks = fresh ? 1.0 : 0.0;
+    vec4 col = soft;
+    float dist = softD, looks = 1.0;
     if (uHistory == 1) {
         // Where this bit of cloud was in the last picture.
         float tRef = nowD < 1e29 ? nowD : dW > 1e-5 ? dSum / dW : min(tScene, 40000.0);
@@ -120,6 +143,10 @@ void main() {
             // (While the view moves, the limits below see to that.)
             bool changed = motion < 0.2 && abs(hs - (tScene + moved)) > tScene * (0.004 + 0.05 * motion) + 3.0;
             if (!behind && !cut && !changed && info.b > 0.5) {
+                if (info.b < 1.5 && (fresh || wb > 0.0)) {
+                    now = fresh ? mix(soft, mine, 0.5) : soft;
+                    if (nowD > 1e29) nowD = softD;
+                }
                 vec4 past = motion < 0.002 ? texelFetch(uPrevCol, px, 0) : max(sharpFetch(puv), vec4(0.0));
                 past.a = min(past.a, 1.0);
                 float rough = 0.0;
@@ -156,9 +183,9 @@ void main() {
                 if (hd > 1e29) a = 0.0;
                 if (nowD > 1e29) b = 0.0;
                 dist = a + b > 1e-5 ? ((a > 0.0 ? hd * a : 0.0) + (b > 0.0 ? nowD * b : 0.0)) / (a + b) : 1e30;
-            } else looks = 1.0;
-        } else looks = 1.0;
-    } else looks = 1.0;
+            }
+        }
+    }
     // Next to nothing there: then there is no distance to remember either.
     if (1.0 - col.a < 0.0015 && max(col.r, max(col.g, col.b)) < 1e-4) dist = 1e30;
     else dist = min(dist, tScene);
