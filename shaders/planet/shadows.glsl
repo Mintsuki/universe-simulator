@@ -34,7 +34,9 @@ float shadowInCascade(int c, vec3 p, vec3 N, float ndl) {
         n += dot(b, vec4(1.0));
     }
     if (n < 0.5) return 1.0;
-    if (n > 15.5) return 0.0; // well inside
+    // Well inside, if the place itself is in the dark too: from the bottom of a sunlit hollow
+    // all the ground around is nearer to the sun.
+    if (n > 15.5 && all(lessThan(textureGather(uShadowMap, vec3(uv, layer)), vec4(zr)))) return 0.0;
     float gap = max(zr - sum / n, 0.0) * 2.0 * Z;
     float pr = clamp(gap * uSunAngR / (2.0 * R), 0.75 / SHADOW_SIZE, 14.0 / SHADOW_SIZE);
     float lit = 0.0;
