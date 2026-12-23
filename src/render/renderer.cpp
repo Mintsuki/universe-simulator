@@ -163,6 +163,16 @@ void Renderer::beginScene(FrameView& v) {
     lastTime_ = v.time;
     updateExposureFromReadback();
 
+    setView(v, exposure_);
+    bindSceneFbo();
+    glDepthMask(GL_TRUE);
+    glClearColor(0, 0, 0, 0);
+    glClearDepth(0.0);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glDepthFunc(GL_GREATER);
+}
+
+void Renderer::setView(FrameView& v, float exposureValue) {
     double aspect = (double)v.width / v.height;
     double f = 1.0 / std::tan(v.fovY * 0.5);
     mat4 P(0.0f);
@@ -192,17 +202,10 @@ void Renderer::beginScene(FrameView& v) {
     d.invViewProj = v.invViewProj;
     d.viewport = vec4((float)v.width, (float)v.height, 1.0f / v.width, 1.0f / v.height);
     d.camInfo = vec4((float)v.nearPlane, (float)std::tan(v.fovY * 0.5), (float)aspect, v.pixelSolidAngle);
-    d.exposureTime = vec4(exposure_, (float)std::fmod(v.time, 3600.0), starGain, (float)(v.frame % 1024));
+    d.exposureTime = vec4(exposureValue, (float)std::fmod(v.time, 3600.0), starGain, (float)(v.frame % 1024));
     glBindBuffer(GL_UNIFORM_BUFFER, ubo_);
     glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof d, &d);
     glBindBufferBase(GL_UNIFORM_BUFFER, 0, ubo_);
-
-    bindSceneFbo();
-    glDepthMask(GL_TRUE);
-    glClearColor(0, 0, 0, 0);
-    glClearDepth(0.0);
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-    glDepthFunc(GL_GREATER);
 }
 
 void Renderer::updateExposureFromReadback() {
@@ -265,7 +268,7 @@ void Renderer::updateExposureFromReadback() {
             target *= std::pow(2.0, (double)evBias);
             if (getenv("EXPO_DEBUG") && (lumFrame_ % 30) == 0)
                 LOGI("exposure %.3g: logAvg %.3g p98 %.3g max %.3g target %.3g", exposure_, logAvg, p98, v.back() / used, target);
-            target = std::clamp(target, 1e-14, 0.6);
+            target = std::clamp(target, 1e-20, 0.6); // (an accretion disk outshines the Sun's surface thousands of times)
             if (autoExposure) {
                 double gap = std::abs(std::log(target) - std::log(exposure_));
                 double k = 1.0 - std::exp(-dt_ * (1.5 + 1.2 * gap));
@@ -278,7 +281,7 @@ void Renderer::updateExposureFromReadback() {
         glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
     }
     if (!autoExposure) exposure_ = manualExposure;
-    exposure_ = std::max(exposure_, 1e-20f);
+    exposure_ = std::max(exposure_, 1e-24f);
 }
 
 void Renderer::endScene() {

@@ -40,6 +40,12 @@ public:
     void setSeed(const std::string& s);
     void gotoHome();
     void select(const Selection& s);
+    // The k-th nearest black hole or neutron star among the loaded ones (the
+    // current system's excepted); false if there is none.
+    bool findCompact(StarKind kind, int k, StarDesc& out) const;
+    // Camera at a distance (in GM/c^2) from a black hole or neutron star, at an
+    // angle above its equator.
+    void compactView(int body, double distM, double elevDeg, double azDeg);
     void startGoto();
     void lookAt(const dvec3& worldDir, const dvec3* up = nullptr);
     void attachToBody(int index);
@@ -99,6 +105,7 @@ private:
         dvec3 startOffset{0}; // camera relative to target at start
         double endDist = 1;
         dquat startRot, endRot;
+        dvec3 endDir{0};      // direction to arrive from (0: straight in)
     } travel_;
 
     Selection sel_;

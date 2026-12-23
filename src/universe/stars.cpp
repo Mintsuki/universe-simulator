@@ -2,6 +2,7 @@
 #include "universe/names.h"
 #include "core/rng.h"
 #include "core/jobs.h"
+#include "system/compact.h"
 #include <algorithm>
 #include <cstdio>
 
@@ -138,7 +139,7 @@ static void sampleStar(int cls, Rng& r, double youngRatio, StarDesc& s) {
         }
         break;
     default:
-        if (r.chance(0.04)) {
+        if (r.chance(0.04)) { // (finished in compactStar)
             s.kind = r.chance(0.6) ? StarKind::NeutronStar : StarKind::BlackHole;
             if (s.kind == StarKind::NeutronStar) {
                 s.mass = (float)r.range(1.2, 2.1);
@@ -163,6 +164,14 @@ static void sampleStar(int cls, Rng& r, double youngRatio, StarDesc& s) {
         }
         break;
     }
+}
+
+// Radius, temperature and visible light of a black hole or neutron star.
+static void compactStar(StarDesc& s) {
+    compact::Spec c = compact::spec(s.id, s.kind == StarKind::BlackHole, s.mass);
+    s.radius = (float)(c.radius / units::R_SUN);
+    s.temp = (float)c.temperature;
+    s.lum = (float)(c.luminosity / units::L_SUN);
 }
 
 std::vector<StarDesc> generateSector(const Galaxy& g, int cls, const ivec3& key) {
@@ -199,10 +208,53 @@ std::vector<StarDesc> generateSector(const Galaxy& g, int cls, const ivec3& key)
                     Rng sr(s.id);
                     sampleStar(cls, sr, yr, s);
                     s.metal = (float)(sr.normal() * 0.25 - 0.3 * glm::length(s.posLy) / g.radius + 0.1);
+                    if (s.kind == StarKind::BlackHole || s.kind == StarKind::NeutronStar) compactStar(s);
                     out.push_back(s);
                 }
             }
+    // Remnants of dead massive stars, from a stream of their own (so that the
+    // living stars are the same with or without them).
+    if (cls == 3) {
+        Rng q(hashCombine(sseed, 0xDEADull));
+        for (int z = 0; z < SUB; z++)
+            for (int y = 0; y < SUB; y++)
+                for (int x = 0; x < SUB; x++) {
+                    dvec3 p0 = base + dvec3(x, y, z) * sub;
+                    int n = q.poisson(g.starNorm * g.density(p0 + dvec3(sub * 0.5), nullptr) * 0.0026 * vol);
+                    for (int i = 0; i < n; i++) {
+                        StarDesc s;
+                        s.id = hashCombine(sseed, 0xDEADull, (uint64_t)idx++);
+                        s.galaxyId = g.id;
+                        s.cls = (uint8_t)cls;
+                        s.posLy = p0 + dvec3(q.uniform(), q.uniform(), q.uniform()) * sub;
+                        bool bh = q.chance(0.25);
+                        s.kind = bh ? StarKind::BlackHole : StarKind::NeutronStar;
+                        s.mass = (float)(bh ? q.logUniform(4.0, 40.0) : q.range(1.2, 2.0));
+                        compactStar(s);
+                        out.push_back(s);
+                    }
+                }
+    }
+    // The giant black hole at the centre of the galaxy.
+    if (cls == 5 && key == ivec3(0)) {
+        out.push_back(galacticCentre(g));
+    }
     return out;
+}
+
+StarDesc galacticCentre(const Galaxy& g) {
+    StarDesc s;
+    s.id = hashCombine(g.id, 0x5AB0ull);
+    s.galaxyId = g.id;
+    s.cls = 5;
+    s.posLy = dvec3(0.01);
+    s.kind = StarKind::BlackHole;
+    Rng r(s.id);
+    // Heavier in galaxies with bigger bulges.
+    double bulge = g.type == GalaxyType::Elliptical ? 25.0 : g.type == GalaxyType::Lenticular ? 5.0 : g.type == GalaxyType::Irregular ? 0.03 : 1.0;
+    s.mass = (float)std::clamp(5e6 * bulge * std::pow(g.radius / 50000.0, 2.0) * std::pow(10.0, r.normal() * 0.35), 5e4, 5e9);
+    compactStar(s);
+    return s;
 }
 
 StarField::StarField() : sh_(std::make_shared<Shared>()) {}

@@ -1,4 +1,6 @@
 #include "app/app.h"
+#include "system/compact.h"
+#include "render/compact_renderer.h"
 #include "world/world.h"
 #include "system/system.h"
 #include "render/system_renderer.h"
@@ -196,6 +198,35 @@ double App::selectionRadius() const {
     }
 }
 
+static bool isCompactBody(const Body& b) {
+    return b.type == BodyType::Star && (b.star.kind == StarKind::BlackHole || b.star.kind == StarKind::NeutronStar);
+}
+
+bool App::findCompact(StarKind kind, int k, StarDesc& out) const {
+    if (!world_->host) return false;
+    dvec3 camLy = world_->host->toLocalLy(cam_.pos);
+    std::vector<std::pair<double, const StarDesc*>> list;
+    for (auto& sec : world_->stars.sectors())
+        for (auto& st : sec->stars)
+            if (st.kind == kind && !(world_->system && world_->system->star.id == st.id)) list.push_back({glm::length(st.posLy - camLy), &st});
+    if (k >= (int)list.size()) return false;
+    std::sort(list.begin(), list.end(), [](auto& a, auto& b) { return a.first < b.first; });
+    out = *list[k].second;
+    return true;
+}
+
+void App::compactView(int i, double distM, double elevDeg, double azDeg) {
+    StarSystem& sys = *world_->system;
+    const Body& b = sys.bodies[i];
+    double el = elevDeg * PI / 180.0, az = azDeg * PI / 180.0, M = compact::gravRadius(b.mass);
+    dvec3 d = b.axisFrame * dvec3(std::cos(el) * std::cos(az), std::cos(el) * std::sin(az), std::sin(el));
+    dvec3 up = b.spinAxis;
+    cam_.pos = sys.bodyPos(i) + d * (distM * M);
+    cam_.vel = dvec3(0);
+    lookAt(-d, &up);
+    attachToBody(i);
+}
+
 void App::startGoto() {
     if (sel_.kind == Selection::None) return;
     BigPos target = selectionPos();
@@ -207,6 +238,21 @@ void App::startGoto() {
     case Selection::GalaxyK: endDist = R * 2.2; break;
     case Selection::StarK: endDist = std::max(R * 12.0, 0.02 * AU); break;
     default: endDist = R * 3.5; break;
+    }
+    travel_.endDir = dvec3(0);
+    if (sel_.kind == Selection::BodyK && world_->system) {
+        int i = world_->system->findById(sel_.id);
+        if (i >= 0 && isCompactBody(world_->system->bodies[i])) {
+            // From a little above the disk, far enough to see its bright part whole.
+            const Body& b = world_->system->bodies[i];
+            double M = compact::gravRadius(b.mass);
+            endDist = b.diskOuter > 0 ? 55.0 * M : std::max(b.radius * 6.0, 25.0 * M);
+            dvec3 ax = b.spinAxis, d = glm::normalize(off);
+            dvec3 flat = d - ax * glm::dot(d, ax);
+            if (glm::length(flat) < 1e-3) flat = glm::cross(ax, dvec3(0.31, 0.72, 0.62));
+            double el = 13.0 * PI / 180.0;
+            travel_.endDir = glm::normalize(flat) * std::cos(el) + ax * (std::sin(el) * (glm::dot(d, ax) < 0 ? -1.0 : 1.0));
+        }
     }
     if (d0 < 1e-3) off = cam_.orient * dvec3(0, 0, 1) * endDist, d0 = endDist;
     travel_.active = true;
@@ -227,6 +273,7 @@ void App::updateTravel(double dt) {
     double d = std::exp(lerpd(std::log(d0), std::log(travel_.endDist), e));
     BigPos target = selectionPos();
     dvec3 dir = travel_.startOffset / d0;
+    if (glm::length2(travel_.endDir) > 0) dir = glm::normalize(glm::mix(dir, travel_.endDir, e));
     cam_.pos = target + dir * d;
     // Turn towards the target during the first part of the trip.
     dquat start = travel_.startRot;
@@ -360,6 +407,13 @@ void App::updateCamera(double dt) {
     if (sys) {
         for (size_t i = 0; i < sys->bodies.size(); i++) {
             const Body& b = sys->bodies[i];
+            if (b.alive && isCompactBody(b)) {
+                // Nothing can hover closer: outside the ergosphere, or above the surface.
+                dvec3 rel = cam_.pos - sys->bodyPos((int)i);
+                double r = glm::length(rel), M = compact::gravRadius(b.mass);
+                double minR = b.star.kind == StarKind::BlackHole ? 2.35 * M : std::max(b.radius * 1.02, 2.35 * M);
+                if (r < minR) cam_.pos = sys->bodyPos((int)i) + rel / std::max(r, 1.0) * minR;
+            }
             if (!b.alive || b.type == BodyType::Star) continue;
             dvec3 rel = cam_.pos - sys->bodyPos((int)i);
             double r = glm::length(rel);
@@ -454,7 +508,7 @@ void App::handleEvent(const SDL_Event& e) {
         else if (k == SDLK_H) gotoHome();
         else if (k == SDLK_SPACE) world_->paused = !world_->paused;
         else if (k == SDLK_PERIOD) world_->timeWarp = std::min(world_->timeWarp * 10.0, 1e10);
-        else if (k == SDLK_COMMA) world_->timeWarp = std::max(world_->timeWarp / 10.0, 1e-3);
+        else if (k == SDLK_COMMA) world_->timeWarp = std::max(world_->timeWarp / 10.0, 1e-6);
         else if (k == SDLK_SLASH) world_->timeWarp = 1.0;
         else if (k == SDLK_BACKSPACE) world_->timeWarp = -world_->timeWarp;
         else if (k == SDLK_TAB) showUi_ = !showUi_;
@@ -864,7 +918,31 @@ void App::drawUi() {
                 ImGui::Text("%s", b.type == BodyType::Star ? starKindName(b.star.kind) : bodyTypeName(b.type));
                 ImGui::TextWrapped("%s", bodyTypeDescription(b));
                 ImGui::Separator();
-                if (b.type == BodyType::Star) {
+                if (isCompactBody(b)) {
+                    bool bh = b.star.kind == StarKind::BlackHole;
+                    double M = compact::gravRadius(b.mass), D = glm::length(sys.bodyPos(i) - cam_.pos);
+                    ImGui::Text("Mass %.4g M_sun", b.mass / M_SUN);
+                    if (bh) {
+                        ImGui::Text("Spin %.3f of the maximum", b.spin);
+                        ImGui::Text("Horizon radius %s", formatDistance(compact::horizon(b.spin) * M).c_str());
+                        ImGui::Text("Innermost stable orbit %s", formatDistance(compact::isco(b.spin) * M).c_str());
+                    } else {
+                        ImGui::Text("Radius %.1f km, surface %.2g K", b.radius / 1e3, b.temperature);
+                        if (b.rotPeriod < 0.1) ImGui::Text("Spins %.0f times a second", 1.0 / b.rotPeriod);
+                        else ImGui::Text("Spin period %.2f s", b.rotPeriod);
+                        ImGui::Text("Surface gravity %.2g g", b.gm() / (b.radius * b.radius) / std::sqrt(1.0 - 2.0 * M / b.radius) / 9.80665);
+                    }
+                    if (b.diskOuter > 0) {
+                        double Tm = 0;
+                        for (int k = 1; k < 60; k++) Tm = std::max(Tm, compact::diskTemperature(b.diskInner / M * (1.0 + 0.05 * k), bh ? b.spin : 0.0, b.mass, b.mdot));
+                        ImGui::Text("Accretion disk to %s, up to %.2g K", formatDistance(b.diskOuter).c_str(), Tm);
+                        ImGui::Text("Accreting at %.2g of the Eddington limit", b.eddington);
+                    } else ImGui::TextUnformatted("Not accreting");
+                    if (D / M < 1e4) {
+                        ImGui::Text("You hover at %.1f GM/c2", D / M);
+                        ImGui::Text("Your clock runs at %.1f%%", 100.0 * std::sqrt(std::max(1.0 - 2.0 * M / D, 0.0)));
+                    }
+                } else if (b.type == BodyType::Star) {
                     ImGui::Text("Class %s, %.0f K", b.star.spectralClass().c_str(), b.temperature);
                     ImGui::Text("Mass %.3g M_sun, radius %.3g R_sun", b.mass / M_SUN, b.radius / R_SUN);
                     ImGui::Text("Luminosity %.3g L_sun", b.luminosity / L_SUN);
@@ -980,7 +1058,7 @@ void App::drawUi() {
     ImGui::SetNextWindowPos(ImVec2((float)width_ * 0.5f, (float)height_ - 10), ImGuiCond_Always, ImVec2(0.5f, 1));
     ImGui::SetNextWindowBgAlpha(0.5f);
     ImGui::Begin("##time", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings);
-    if (ImGui::Button("<<")) world_->timeWarp = std::max(world_->timeWarp / 10.0, 1e-3);
+    if (ImGui::Button("<<")) world_->timeWarp = std::max(world_->timeWarp / 10.0, 1e-6);
     ImGui::SameLine();
     if (ImGui::Button(world_->paused ? " Play " : "Pause")) world_->paused = !world_->paused;
     ImGui::SameLine();
@@ -1013,6 +1091,23 @@ void App::drawUi() {
                 systemRenderer_->planets()->lodPixels = 1000.0f / detail;
         }
         ImGui::Checkbox("Orbits (O)", &systemRenderer_->showOrbits);
+        // Dead stars, near and far.
+        auto jump = [&](const StarDesc& s) {
+            Selection sl;
+            sl.kind = Selection::StarK;
+            sl.id = s.id;
+            sl.star = s;
+            select(sl);
+            startGoto();
+        };
+        StarDesc found;
+        ImGui::TextUnformatted("Go to the nearest:");
+        ImGui::SameLine();
+        if (ImGui::Button("Black hole") && findCompact(StarKind::BlackHole, 0, found)) jump(found);
+        ImGui::SameLine();
+        if (ImGui::Button("Neutron star") && findCompact(StarKind::NeutronStar, 0, found)) jump(found);
+        ImGui::SameLine();
+        if (ImGui::Button("Galactic centre") && world_->host) jump(galacticCentre(*world_->host));
         ImGui::Checkbox("Mountain shadows", &systemRenderer_->planets()->terrainShadows);
         ImGui::SameLine();
         ImGui::Checkbox("Cloud shadows", &systemRenderer_->planets()->cloudShadows);
@@ -1701,6 +1796,43 @@ void App::runScript() {
             ss >> u;
             systemRenderer_->planets()->terrainShadows = (u & 1) != 0;
             systemRenderer_->planets()->cloudShadows = (u & 2) != 0;
+        } else if (cmd == "compact") {
+            // compact <bh|ns|centre> <k> [disk]: jump to the k-th nearest black hole or neutron star
+            // (of those with "disk", "jet" or "bare"), or to the heart of the galaxy
+            std::string kind, need;
+            int k = 0;
+            ss >> kind >> k >> need;
+            StarDesc s;
+            bool ok = false;
+            if (kind == "centre") ok = world_->host.has_value(), s = ok ? galacticCentre(*world_->host) : s;
+            else
+                for (int j = 0, seen = 0; findCompact(kind == "bh" ? StarKind::BlackHole : StarKind::NeutronStar, j, s); j++) {
+                    compact::Spec c = compact::spec(s.id, kind == "bh", s.mass);
+                    if (need == "disk" && c.diskOuter <= 0) continue;
+                    if (need == "bare" && c.diskOuter > 0) continue;
+                    if (need == "jet" && (c.jet <= 0 || c.diskOuter <= 0)) continue;
+                    if (seen++ == k) { ok = true; break; }
+                }
+            if (ok) {
+                cam_.pos = world_->host->fromLocalLy(s.posLy) + dvec3(1e13, 0, 0);
+                world_->activateSystem(s);
+                const Body& b = world_->system->bodies[0];
+                double M = compact::gravRadius(b.mass);
+                LOGI("compact %s: %s, %.4g M_sun, spin %.3f, radius %.1f M, disk %.1f..%.4g M, %.2g Eddington, light %.3g L_sun, jet %.2g", kind.c_str(),
+                     b.name.c_str(), b.mass / M_SUN, b.spin, b.radius / M, b.diskInner / M, b.diskOuter / M, b.eddington, b.luminosity / L_SUN, b.jet);
+                Selection sl;
+                sl.kind = Selection::BodyK;
+                sl.id = b.id;
+                sl.body = 0;
+                select(sl);
+                compactView(0, 60.0, 12.0, 0.0);
+            } else LOGW("compact: none found");
+        } else if (cmd == "compactview") {
+            // compactview <body> <distance in GM/c^2> <angle above the disk deg> <azimuth deg>
+            int i;
+            double d, el, az;
+            ss >> i >> d >> el >> az;
+            if (world_->system && i < (int)world_->system->bodies.size()) compactView(i, d, el, az);
         } else if (cmd == "fps") {
             LOGI("fps %.1f (%.1f ms)", fps_, frameMs_);
         } else if (cmd == "info") {
@@ -1784,7 +1916,25 @@ int App::run() {
             // the star lighting the scene, so an orange dwarf's overcast is grey
             // rather than brown, but keep a hint of it.
             renderer_.whiteBalance = vec3(1.0f);
-            if (E > 0.05) {
+            // Next to an accretion disk the picture itself sets the exposure.
+            bool atDisk = false;
+            if (world_->system)
+                for (size_t i = 0; i < world_->system->bodies.size(); i++) {
+                    const Body& b = world_->system->bodies[i];
+                    if (b.alive && isCompactBody(b) &&
+                        glm::length(world_->system->bodyPos((int)i) - cam_.pos) < std::max(b.diskInner * 400.0, b.radius * 200.0))
+                        atDisk = true;
+                }
+            if (atDisk) {
+                renderer_.incidentIrradiance = 0.0;
+                // The eye adapts part of the way to its hot blue light too.
+                for (const Body& b : world_->system->bodies)
+                    if (b.alive && isCompactBody(b) && b.diskOuter > 0) {
+                        vec3 white = glm::mix(vec3(1.0f), blackbodyColor(b.temperature), 0.6f);
+                        renderer_.whiteBalance = glm::dot(white, vec3(0.2126f, 0.7152f, 0.0722f)) / white;
+                    }
+            }
+            if (E > 0.05 && !atDisk) {
                 StarSystem& sys = *world_->system;
                 double best = 0.0;
                 vec3 c(1.0f);
@@ -1838,7 +1988,8 @@ int App::run() {
             }
         }
         starRenderer_.render(renderer_, v, world_->stars, starBrightness_ * adapt, world_->system ? 0.02 : 0.0);
-        systemRenderer_->render(renderer_, v, *world_, sel_.kind == Selection::BodyK && world_->system ? world_->system->findById(sel_.id) : -1);
+        systemRenderer_->render(renderer_, v, *world_, sel_.kind == Selection::BodyK && world_->system ? world_->system->findById(sel_.id) : -1, galaxyRenderer_,
+                                starBrightness_ * adapt);
         systemRenderer_->renderPost(renderer_, v, *world_);
         renderer_.endScene();
 

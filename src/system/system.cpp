@@ -1,4 +1,5 @@
 #include "system/system.h"
+#include "system/compact.h"
 #include "universe/names.h"
 #include "core/rng.h"
 #include "core/log.h"
@@ -434,6 +435,20 @@ static Body makeStarBody(const StarDesc& s, Rng& r) {
     b.rotPeriod = s.kind == StarKind::NeutronStar ? r.range(0.05, 2.0) :
                   s.kind == StarKind::WhiteDwarf ? r.range(3600, 86400) :
                   r.range(10, 40) * DAY * std::max(1.0, (double)s.radius);
+    if (s.kind == StarKind::NeutronStar || s.kind == StarKind::BlackHole) {
+        compact::Spec c = compact::spec(s.id, s.kind == StarKind::BlackHole, s.mass);
+        b.radius = c.radius;
+        b.temperature = c.temperature;
+        b.luminosity = c.luminosity;
+        if (c.period > 0) b.rotPeriod = c.period;
+        b.spin = c.spin;
+        b.diskInner = c.diskInner;
+        b.diskOuter = c.diskOuter;
+        b.mdot = c.mdot;
+        b.eddington = c.eddington;
+        b.jet = (float)c.jet;
+        b.magTilt = c.magTilt;
+    }
     return b;
 }
 
@@ -458,7 +473,64 @@ std::unique_ptr<StarSystem> StarSystem::generate(const StarDesc& s, const BigPos
     bool circumbinary = false;
     double totalStarMass = A.mass;
     double totalLum = s.lum;
-    if (s.kind != StarKind::BlackHole && r.chance(binProb)) {
+    // Black holes and neutron stars fed by a companion, or at the heart of a galaxy.
+    bool isCompact = s.kind == StarKind::BlackHole || s.kind == StarKind::NeutronStar;
+    compact::Spec cs;
+    if (isCompact) cs = compact::spec(s.id, s.kind == StarKind::BlackHole, s.mass);
+    bool super = s.kind == StarKind::BlackHole && s.mass > compact::SUPERMASSIVE;
+    auto addStar = [&](double massSun, double a, double e, double inc, uint64_t salt, const char* tag, Rng& q) {
+        StarDesc c;
+        c.galaxyId = s.galaxyId;
+        c.posLy = s.posLy;
+        c.kind = StarKind::MainSequence;
+        c.mass = (float)massSun;
+        mainSequence(massSun, c.lum, c.radius, c.temp);
+        c.id = hashCombine(s.id, salt);
+        Body B = makeStarBody(c, q);
+        B.name = s.name() + tag;
+        double mu = units::G * (sys->bodies[0].mass + B.mass);
+        dvec3 rr, vv;
+        keplerToState(mu, a, e, inc, q.uniform() * TAU, q.uniform() * TAU,
+                      std::fmod(q.uniform() * TAU + t * std::sqrt(mu / (a * a * a)), TAU), rr, vv);
+        rr = sysRot * rr;
+        vv = sysRot * vv;
+        double fa = super ? 0.0 : B.mass / (A.mass + B.mass);
+        sys->bodies[0].pos -= rr * fa;
+        sys->bodies[0].vel -= vv * fa;
+        B.pos = rr * (1.0 - fa);
+        B.vel = vv * (1.0 - fa);
+        B.parent = 0;
+        B.sma = a;
+        B.ecc = e;
+        B.inc = inc;
+        B.axisFrame = quatFromZ(sysN);
+        B.spinAxis = sysN;
+        if (!super) { // so close to the hole it always shows it the same face
+            B.tidallyLocked = true;
+            B.rotPeriod = TAU / std::sqrt(mu / (a * a * a));
+        }
+        sys->bodies.push_back(B);
+    };
+    if (isCompact && (cs.donorMass > 0 || super)) {
+        Rng q(hashCombine(s.id, 0xD0Aull));
+        // The disk lies in the plane of the orbit, and the hole spins with it.
+        sys->bodies[0].axisFrame = quatFromZ(sysN);
+        sys->bodies[0].spinAxis = sysN;
+        if (super) {
+            // Young stars whipping round on long ellipses.
+            double scale = AU * std::cbrt(s.mass / 4e6);
+            for (int k = 0; k < 6; k++)
+                addStar(q.range(3.0, 16.0), q.logUniform(250.0, 2500.0) * scale, q.range(0.3, 0.85), q.range(0.0, PI), 50 + (uint64_t)k,
+                        (std::string(" S") + std::to_string(k + 1)).c_str(), q);
+        } else {
+            sepB = cs.separation;
+            addStar(cs.donorMass, sepB, 0.0, 0.0, 2, " B", q);
+            sys->bodies[0].name = s.name() + " A";
+            circumbinary = true;
+            totalStarMass += cs.donorMass * M_SUN;
+            totalLum += sys->bodies.back().star.lum;
+        }
+    } else if (s.kind != StarKind::BlackHole && r.chance(binProb)) {
         StarDesc c = s;
         double q = r.range(0.1, 0.95);
         c.mass = (float)std::max(0.08, s.mass * q);
@@ -508,6 +580,7 @@ std::unique_ptr<StarSystem> StarSystem::generate(const StarDesc& s, const BigPos
         inner = std::max(inner, 8.0 * sys->bodies[0].radius / AU);
     double lambda = remnant ? 1.2 : 6.0 * std::clamp(1.0 + s.metal, 0.4, 1.8);
     int nPlanets = std::min(r.poisson(lambda), 12);
+    if (super) nPlanets = 0;
     double a = inner * r.logUniform(1.0, 3.5);
     int pIdx = 0;
     double muStar = units::G * totalStarMass;

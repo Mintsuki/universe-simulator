@@ -108,6 +108,13 @@ struct Body {
     double luminosity = 0;    // W
     double temperature = 0;   // K (stars: photosphere; planets: mean surface)
 
+    // Black holes and neutron stars (see system/compact.h)
+    double spin = 0;                         // J c / (G M^2)
+    double diskInner = 0, diskOuter = 0;     // accretion disk (m), 0: none
+    double mdot = 0, eddington = 0;          // accretion rate (kg/s; fraction of the limit)
+    double magTilt = 0;                      // magnetic axis of a neutron star (rad from the spin)
+    float jet = 0;                           // brightness of jets or beams
+
     // Initial orbital elements (for information)
     double sma = 0, ecc = 0, inc = 0;
     double albedo = 0.3;

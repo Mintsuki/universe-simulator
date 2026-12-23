@@ -30,6 +30,8 @@ public:
     bool init();
     void resize(int w, int h);
     void beginScene(FrameView& v);
+    // Matrices and frame uniforms of a view (part of beginScene).
+    void setView(FrameView& v, float exposureValue);
     void endScene(); // bloom + tonemap into the default framebuffer
     void reloadShaders();
 

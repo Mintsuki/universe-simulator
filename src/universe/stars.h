@@ -45,6 +45,7 @@ struct StarClassInfo {
 extern const StarClassInfo kStarClasses[STAR_CLASSES];
 
 std::vector<StarDesc> generateSector(const Galaxy& g, int cls, const ivec3& key);
+StarDesc galacticCentre(const Galaxy& g); // its supermassive black hole
 
 struct StarSector {
     int cls;

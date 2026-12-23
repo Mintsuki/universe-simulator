@@ -7,6 +7,8 @@
 #include <memory>
 
 class PlanetRenderer;
+class CompactRenderer;
+class GalaxyRenderer;
 
 struct BodyScreenInfo {
     int index;
@@ -23,7 +25,7 @@ public:
     bool init(Renderer& r);
     void reload();
     // Opaque bodies, points, orbit lines. Call after the background.
-    void render(Renderer& r, const FrameView& v, World& w, int selectedBody);
+    void render(Renderer& r, const FrameView& v, World& w, int selectedBody, GalaxyRenderer& gal, float starGain);
     // Atmospheres and other screen-space passes that need the depth buffer.
     void renderPost(Renderer& r, const FrameView& v, World& w);
 
@@ -31,6 +33,7 @@ public:
     float orbitAlpha = 0.5f;
     const std::vector<BodyScreenInfo>& screenInfo() const { return screen_; }
     PlanetRenderer* planets() { return planets_.get(); }
+    CompactRenderer* compact() { return compact_.get(); }
     // Surface height (m above datum) under a planet-frame direction; 0 if unknown.
     double surfaceHeight(World& w, int body, const dvec3& dirBody);
 
@@ -44,6 +47,7 @@ private:
     int sphereIndexCount_ = 0;
     std::vector<BodyScreenInfo> screen_;
     std::unique_ptr<PlanetRenderer> planets_;
+    std::unique_ptr<CompactRenderer> compact_;
     void buildSphere();
 };
 

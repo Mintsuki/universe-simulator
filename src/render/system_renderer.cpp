@@ -1,6 +1,7 @@
 #include "render/system_renderer.h"
 #include "core/rng.h"
 #include "render/planet_renderer.h"
+#include "render/compact_renderer.h"
 #include "system/system.h"
 #include "core/log.h"
 #include <algorithm>
@@ -61,6 +62,8 @@ bool SystemRenderer::init(Renderer& r) {
 
     planets_ = std::make_unique<PlanetRenderer>();
     ok &= planets_->init(r);
+    compact_ = std::make_unique<CompactRenderer>();
+    ok &= compact_->init();
     return ok;
 }
 
@@ -73,6 +76,7 @@ void SystemRenderer::reload() {
     glare_.reload();
     ring_.reload();
     if (planets_) planets_->reload();
+    if (compact_) compact_->reload();
 }
 
 void SystemRenderer::buildSphere() {
@@ -126,13 +130,16 @@ double SystemRenderer::surfaceHeight(World& w, int body, const dvec3& dirBody) {
     return planets_->surfaceHeight(w.system->bodies[body], dirBody);
 }
 
-void SystemRenderer::render(Renderer& r, const FrameView& v, World& w, int selectedBody) {
+void SystemRenderer::render(Renderer& r, const FrameView& v, World& w, int selectedBody, GalaxyRenderer& gal, float starGain) {
     screen_.clear();
     if (planets_) planets_->beginFrame(v.frame);
     if (!w.system) return;
     StarSystem& sys = *w.system;
     double pxAngle = 2.0 * std::tan(v.fovY * 0.5) / v.height;
     double simT = w.simTime;
+
+    // A black hole or neutron star near enough to see its surroundings bent.
+    const int cidx = compact_->prepare(r, v, w, gal);
 
     struct PointV { float x, y, z, flux, r, g, b; };
     std::vector<PointV> points;
@@ -154,6 +161,8 @@ void SystemRenderer::render(Renderer& r, const FrameView& v, World& w, int selec
         BodyScreenInfo si{(int)i, vec2(0), (float)px, d, false};
         si.visible = v.project(rel, si.ndc);
         screen_.push_back(si);
+        // Traced through curved space further down.
+        if (cidx >= 0 && ((int)i == cidx || compact_->behind(w, v, (int)i))) continue;
 
         dvec3 lightDir(0, 0, 1);
         double E = sys.irradiance(b.pos, &lightDir);
@@ -281,6 +290,12 @@ void SystemRenderer::render(Renderer& r, const FrameView& v, World& w, int selec
     glBindVertexArray(0);
     glDisable(GL_CULL_FACE);
 
+    if (cidx >= 0) {
+        compact_->render(r, v, w, starGain);
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(GL_GREATER);
+    }
+
     // Rings: translucent, depth tested against bodies.
     glDepthMask(GL_FALSE);
     glEnable(GL_BLEND);
@@ -341,6 +356,11 @@ void SystemRenderer::render(Renderer& r, const FrameView& v, World& w, int selec
             double alt = glm::length(sys.bodyPos((int)i) - v.camPos) / b.radius - 1.0;
             nearFade = std::min(nearFade, (float)smoothstepd(0.15, 0.8, alt));
         }
+        // (Nor straight lines where space is visibly curved.)
+        if (cidx >= 0) {
+            double M = G * sys.bodies[cidx].mass / (C * C);
+            nearFade *= (float)smoothstepd(3.0e4, 3.0e5, glm::length(sys.bodyPos(cidx) - v.camPos) / M);
+        }
         for (size_t i = 0; i < sys.bodies.size(); i++) {
             const Body& b = sys.bodies[i];
             if (!b.alive || (b.type == BodyType::Star && i == 0)) continue;
@@ -398,6 +418,7 @@ void SystemRenderer::render(Renderer& r, const FrameView& v, World& w, int selec
     for (size_t i = 0; i < sys.bodies.size(); i++) {
         const Body& b = sys.bodies[i];
         if (!b.alive || b.type != BodyType::Star || b.luminosity <= 0) continue;
+        if (cidx >= 0 && (int)i != cidx && compact_->behind(w, v, (int)i)) continue;
         dvec3 rel = sys.bodyPos((int)i) - v.camPos;
         double d = glm::length(rel);
         double flux = b.luminosity / (4.0 * PI * d * d) * W_TO_SCENE;
@@ -405,6 +426,10 @@ void SystemRenderer::render(Renderer& r, const FrameView& v, World& w, int selec
         if (val < 0.05) continue;
         double size = std::clamp(0.012 * std::pow(val, 0.25), 0.01, 1.2);
         double angR = b.radius / d;
+        // The bright part of a disk is a few times the innermost orbit across; once
+        // it is clearly resolved it needs no glare to stand for it.
+        if (b.diskOuter > 0) angR = std::min(b.diskInner * 12.0, b.diskOuter) / d;
+        if ((int)i == cidx && angR / pxAngle > 12.0) continue;
         double tanHalf = std::tan(v.fovY * 0.5);
         size = std::max(size, angR / tanHalf * 4.0);
         glare_.set("uCenter", toF(rel));
