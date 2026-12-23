@@ -196,7 +196,10 @@ void main() {
         // Strides grow with distance. Through clear air they are long; on meeting a
         // cloud the ray backs up and walks through it in fine steps, so clouds
         // close by keep their small billows.
-        float t = t0 + jitter * clamp(t0 * 0.03, 25.0, 4000.0) * 2.5;
+        // (Starting anywhere within exactly two strides, or one of the double strides
+        // through clear weather: any more or less, and some depths are looked at more
+        // often than others, which shows as rings on a cloud deck seen from above.)
+        float t = t0 + jitter * 2.0 * clamp(t0 * 0.036, 45.0, 4000.0);
         int walk = 0; // fine steps left before striding again
         int lightAge = 0;
         float tLook = -1e9; // where the weather was last looked up
@@ -214,9 +217,10 @@ void main() {
             // Beyond ~80 km the atmosphere pass takes over with the flat cloud layer
             // (a volume would only alias at that distance).
             // (Detail only ever takes cloud away: no need for it while still searching.)
-            // (The weather changes over kilometres: looked up every few hundred metres.)
+            // (The weather changes over kilometres: looked up every few hundred metres,
+            // never at the same distance for all rays, which would show as rings.)
             float d;
-            if (t - tLook > 450.0 || t < tLook) {
+            if (t - tLook > 80.0 + 420.0 * fract(jitter * 7.13 + float(i) * 0.618034) || t < tLook) {
                 tLook = t;
                 d = cloudDensity(pb, r, walk > 0 ? detail : 0.0);
             } else {
@@ -228,13 +232,13 @@ void main() {
             d *= 1.0 - smoothstep(80000.0, 300000.0, t);
             if (d < 0.002) {
                 // Longer strides still where the weather has no cloud to run into.
-                t += dt * (walk == 0 && gClear > 0.5 ? 2.4 : 1.0);
+                t += dt * (walk == 0 && gClear > 0.5 ? 2.0 : 1.0);
                 walk = max(walk - 1, 0);
                 continue;
             }
             if (walk == 0) {
                 walk = 7;
-                t = max(t - dt * (0.65 + 0.35 * jitter), t0);
+                t = max(t - dt * (0.5 + 0.5 * fract(jitter * 5.71 + 0.31)), t0);
                 continue;
             }
             walk = 4;

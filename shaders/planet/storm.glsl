@@ -55,8 +55,10 @@ vec2 stormShape(vec4 S, float hf, vec4 n, vec4 n2, float big, float fibre) {
         float crown = P * sqrt(max(1.0 - dome * dome, 0.0));
         // Once it has hit the ceiling its top opens like a funnel into the anvil, but
         // for the dome in the middle that shoots through.
-        float over = clamp((z - 0.94) / 0.15, 0.0, 1.0);
-        float flared = z < 0.94 ? P + 1.1 * smoothstep(0.58, 0.94, z) * smoothstep(0.58, 0.94, z) : 0.55 * sqrt(max(1.0 - over * over, 0.0));
+        // (None of it with a ruler: levels waver with the billows.)
+        float zf = z + (big - 0.5) * 0.09;
+        float over = clamp((zf - 0.94) / 0.15, 0.0, 1.0);
+        float flared = zf < 0.94 ? P + 1.1 * smoothstep(0.58, 0.94, zf) * smoothstep(0.58, 0.94, zf) : 0.55 * sqrt(max(1.0 - over * over, 0.0));
         P = mix(crown, flared, open);
         float inside = S.r - (1.0 - P);
         // Billows stand out from it by a third of its radius, less at the base.

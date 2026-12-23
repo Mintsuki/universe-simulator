@@ -1968,7 +1968,7 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
             cloudCur_ = 1 - cloudCur_;
             mat3 bodyRot = mat3(glm::mat3_cast(b.orientation(simTime)));
             vec3 centerRel = vec3(sys.bodyPos(it.idx) - v.camPos);
-            bool history = cloudPrev_.body == b.id && cloudPrev_.frame + 1 == frame_ && !getenv("NO_CLOUD_TAA");
+            bool history = cloudPrev_.body == b.id && cloudPrev_.frame + 1 == frame_ && std::abs(simTime - cloudPrev_.time) < 20.0 && !getenv("NO_CLOUD_TAA");
             cloudRawFbo_.bind();
             GLenum bufs[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
             glDrawBuffers(2, bufs);
@@ -2109,6 +2109,7 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
             gpuProfile("cloud resolve");
             cloudPrev_.body = b.id;
             cloudPrev_.frame = frame_;
+            cloudPrev_.time = simTime;
             cloudPrev_.viewProj = v.viewProj;
             cloudPrev_.bodyRot = bodyRot;
             cloudPrev_.centerRel = centerRel;

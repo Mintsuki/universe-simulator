@@ -69,8 +69,9 @@ vec4 highCloud(int k, vec3 pw, float t, vec3 rd) {
             vec3 o = side / max(length(side), 1e-3) * 420.0;
             float toSun = kind > 0.02 ? altoTufts(p + o, amt, foot) : 0.0;
             shade = 1.0 - 0.55 * clamp(mix(0.0, toSun - tufts * 0.35, kind), 0.0, 1.0) - 0.15 * alpha;
-            // Thick in the middle, bright at the rim, faintly layered.
-            if (lens > 0.01) shade = mix(shade, 1.05 - 0.55 * lensH + 0.05 * sin(lensH * 22.0), lens);
+            // Thick in the middle, bright at the rim, faintly and unevenly layered towards
+            // it (in the middle, seen from above, layers would draw a target).
+            if (lens > 0.01) shade = mix(shade, 1.05 - 0.55 * lensH + 0.03 * sin(lensH * 14.0 + hcNoise(p, 21500.0, foot) * 14.0) * smoothstep(0.55, 0.15, lensH), lens);
         }
         forward = 0.55 + 1.3 * pow(max(cosT, 0.0), 10.0) * (1.0 - 0.6 * alpha);
     } else {

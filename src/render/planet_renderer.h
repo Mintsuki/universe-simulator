@@ -293,6 +293,7 @@ private:
     struct CloudHistory {
         uint64_t body = 0;
         uint32_t frame = 0;
+        double time = 0;
         mat4 viewProj{1.0f};
         mat3 bodyRot{1.0f};
         vec3 centerRel{0.0f};
