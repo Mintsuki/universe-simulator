@@ -1,5 +1,5 @@
 // Puts the clouds together at full resolution. Each frame the march
-// (clouds_volume.frag) sees one pixel of every 2x2 block, a different one each
+// (clouds_volume.frag) sees one pixel of every 2x2 or 3x3 block, a different one each
 // time; the rest come from the picture of the frames before, moved along with
 // camera, planet and wind.
 //   uRawCol: light, transmittance; uRawDist: distance (m, 1e30 none, negative for what turns fast)
@@ -15,6 +15,7 @@ uniform sampler2D uDepth;
 uniform sampler2D uRawCol, uRawDist;
 uniform sampler2D uPrevCol, uPrevInfo;
 uniform ivec2 uSub;           // the pixel of each block seen this frame
+uniform int uBlock;           // side of the blocks
 uniform int uHistory;         // the previous picture is valid
 uniform vec3 uCenterRel;
 uniform mat3 uBodyRot;
@@ -22,6 +23,7 @@ uniform mat4 uPrevViewProj;   // previous frame (rotation-only view, camera at o
 uniform mat3 uPrevBodyRot;
 uniform vec3 uPrevCenterRel;
 uniform vec3 uOffsetDelta;    // drift of the clouds since the previous frame (body frame, m)
+uniform float uFlash;         // lightning lights them up: 0..1
 
 const float NONE = 60000.0;
 
@@ -53,7 +55,7 @@ void main() {
     float limit = tScene * 1.02 + 2.0;
 
     // What this frame saw around here: only looks that ended on the same surface count.
-    ivec2 h0 = ivec2(floor(vec2(px - uSub) * 0.5 + 0.5));
+    ivec2 h0 = ivec2(floor(vec2(px - uSub) / float(uBlock) + 0.5));
     vec4 sum = vec4(0.0), sum2 = vec4(0.0), blend = vec4(0.0), mine = vec4(0.0, 0.0, 0.0, 1.0);
     float n = 0.0, wb = 0.0, dSum = 0.0, dW = 0.0, mineD = 1e30, turning = 0.0;
     bool fresh = false;
@@ -61,16 +63,17 @@ void main() {
         for (int i = -1; i <= 1; i++) {
             if (i * j != 0) continue; // (the nearest and its four neighbours)
             ivec2 h = clamp(h0 + ivec2(i, j), ivec2(0), rawMax);
-            ivec2 at = min(h * 2 + uSub, pxMax);
+            ivec2 at = min(h * uBlock + uSub, pxMax);
             vec4 c = texelFetch(uRawCol, h, 0);
             float d = texelFetch(uRawDist, h, 0).r;
             if (d < 0.0) { d = -d; turning = 1.0; }
+            turning = max(turning, uFlash);
             if (at == px) { fresh = true; mine = c; mineD = d; }
             float z = texelFetch(uDepth, at, 0).r; // (reversed: near over distance)
             if ((zHere > 0.0) != (z > 0.0) || (zHere > 0.0 && abs(z - zHere) > 0.12 * max(z, zHere) + 3.0 / uCamInfo.x * z * zHere)) continue;
             if (d < 1e29 && d > limit) continue;
             vec2 off = vec2(at - px);
-            float w = exp(-dot(off, off) * 0.55);
+            float w = exp(-dot(off, off) * 2.2 / float(uBlock * uBlock));
             sum += c;
             sum2 += c * c;
             n += 1.0;
@@ -112,17 +115,18 @@ void main() {
                 past.a = min(past.a, 1.0);
                 float rough = 0.0;
                 if (n > 2.5) {
-                    // Keep it within what can be seen around here, strictly when the view
-                    // moves, loosely when it rests (single looks are noisy).
+                    // While the view moves, keep it within what can be seen around here. (Not at
+                    // rest: now and then all the looks around agree by chance, and would wipe
+                    // out what the frames before had gathered: dark specks in bright cloud.)
                     vec4 mean = sum / n, dev = sqrt(max(sum2 / n - mean * mean, vec4(0.0)));
-                    float slack = mix(3.5, 1.3, max(smoothstep(0.5, 5.0, motion), turning));
+                    float slack = mix(3.0, 1.3, smoothstep(0.5, 5.0, motion));
                     rough = smoothstep(0.04, 0.3, dev.a); // looks that disagree: a thin edge, better smoothed
-                    past = clamp(past, mean - dev * slack - 0.004, mean + dev * slack + 0.004);
+                    past = mix(past, clamp(past, mean - dev * slack - 0.004, mean + dev * slack + 0.004), smoothstep(0.2, 2.0, motion));
                 }
                 looks = min(info.b + (fresh ? 1.0 : 0.0), 20.0);
-                float least = mix(0.055, 0.3, max(smoothstep(1.0, 8.0, motion), turning));
+                float least = mix(uBlock == 2 ? 0.055 : 0.11, 0.3, max(smoothstep(1.0, 8.0, motion), 0.6 * turning));
                 // (Pixels not seen this time lean on their neighbours only a little.)
-                float k = fresh ? max(1.0 / looks, least) : wb > 0.0 ? max(0.25 / (info.b * info.b), 0.008 + 0.06 * rough) : 0.0;
+                float k = fresh ? max(1.0 / looks, least) : wb > 0.0 ? max(0.25 / (info.b * info.b), 0.008 + 0.06 * max(rough, turning)) : 0.0;
                 col = mix(past, now, k);
                 float a = (1.0 - past.a) * (1.0 - k), b = (1.0 - now.a) * k;
                 if (hd > 1e29) a = 0.0;

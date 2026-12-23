@@ -25,6 +25,7 @@ bool PlanetRenderer::init(Renderer& r) {
     ok &= cloudNoiseGen_.loadCompute("planet/cloud_noise.comp");
     ok &= probe_.loadCompute("planet/weather_probe.comp");
     ok &= oro_.loadCompute("planet/orography.comp");
+    ok &= stormMap_.loadCompute("planet/storm.comp");
     ok &= precip_.loadGraphics("planet/precip.vert", "planet/precip.frag");
     ok &= bolt_.loadGraphics("planet/bolt.vert", "planet/bolt.frag");
     ok &= haze_.loadCompute("planet/haze_grid.comp");
@@ -117,6 +118,7 @@ void PlanetRenderer::reload() {
     cloudNoiseGen_.reload();
     probe_.reload();
     oro_.reload();
+    stormMap_.reload();
     precip_.reload();
     bolt_.reload();
     splash_.reload();
@@ -497,23 +499,54 @@ void PlanetRenderer::updateClouds(Renderer& r, PlanetGpu& pg, const Body& b, dou
                 stbi_write_png(path.c_str(), SIZE, SIZE, 4, px.data(), SIZE * 4);
             }
         }
-    } else if (pg.cloudFace < 6) {
-        // Continue building the back map; all its faces share one time.
-        renderFace(pg.clouds[1 - pg.cloudFront], pg.high[1 - pg.cloudFront], pg.cloudFace, pg.cloudBuildTime);
-        pg.cloudFace++;
-        if (pg.cloudFace == 6) {
-            glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
-            pg.high[1 - pg.cloudFront].bind(6);
-            glGenerateMipmap(GL_TEXTURE_CUBE_MAP);
-            pg.clouds[1 - pg.cloudFront].bind(6);
-            glGenerateMipmap(GL_TEXTURE_CUBE_MAP);
-            pg.cloudFront = 1 - pg.cloudFront;
-            pg.cloudTime = pg.cloudBuildTime;
-        }
-    } else if (std::abs(simTime - pg.cloudTime) > 900.0) {
-        pg.cloudBuildTime = simTime;
+        pg.nextValid = pg.backValid = false;
+        pg.cloudLeap = false;
+        pg.cloudBuildTime = simTime + 900.0;
         pg.cloudFace = 0;
+    } else {
+        // How far apart the maps are: a quarter of an hour, more when time flies.
+        double step = simTime - pg.cloudSeen, dir = step < 0.0 ? -1.0 : 1.0, gap = std::max(900.0, std::abs(step) * 16.0);
+        if (pg.cloudFace < 6) {
+            // Go on with the one being built; all its faces share one time.
+            renderFace(pg.clouds[pg.cloudBack], pg.high[pg.cloudBack], pg.cloudFace, pg.cloudBuildTime);
+            if (++pg.cloudFace == 6) {
+                glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
+                pg.high[pg.cloudBack].bind(6);
+                glGenerateMipmap(GL_TEXTURE_CUBE_MAP);
+                pg.clouds[pg.cloudBack].bind(6);
+                glGenerateMipmap(GL_TEXTURE_CUBE_MAP);
+                pg.backValid = true;
+            }
+        } else if (!pg.backValid) {
+            // Time has leapt away from what the maps cover: start afresh from now.
+            double from = std::min(pg.cloudTime, pg.nextValid ? pg.nextTime : pg.cloudTime), to = std::max(pg.cloudTime, pg.nextValid ? pg.nextTime : pg.cloudTime);
+            pg.cloudLeap = simTime < from - 2.0 * gap || simTime > to + 2.0 * gap;
+            pg.cloudBuildTime = pg.cloudLeap ? simTime : (pg.nextValid ? pg.nextTime : pg.cloudTime) + dir * gap;
+            pg.cloudFace = 0;
+        }
+        if (pg.backValid) {
+            if (pg.cloudLeap) {
+                std::swap(pg.cloudFront, pg.cloudBack);
+                pg.cloudTime = pg.cloudBuildTime;
+                pg.nextValid = pg.backValid = pg.cloudLeap = false;
+            } else if (!pg.nextValid) {
+                std::swap(pg.cloudNext, pg.cloudBack);
+                pg.nextTime = pg.cloudBuildTime;
+                pg.nextValid = true;
+                pg.backValid = false;
+            } else if ((simTime - pg.nextTime) * (pg.nextTime - pg.cloudTime) >= 0.0) {
+                // Past the next one: it becomes the last, and the new one the next.
+                int old = pg.cloudFront;
+                pg.cloudFront = pg.cloudNext;
+                pg.cloudNext = pg.cloudBack;
+                pg.cloudBack = old;
+                pg.cloudTime = pg.nextTime;
+                pg.nextTime = pg.cloudBuildTime;
+                pg.backValid = false;
+            }
+        }
     }
+    pg.cloudSeen = simTime;
     glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
     (void)full;
 }
@@ -724,8 +757,8 @@ void PlanetRenderer::updateCloudShadow(PlanetGpu& pg, const Body& b, const dvec3
     ensureCloudNoise();
     cloudShadow_.use();
     setAtmoUniforms(cloudShadow_, b);
-    cloudShadow_.set("uWeather", 6);
-    pg.cloudTex().bind(6);
+    setWeatherUniforms(cloudShadow_, pg, 6, 3, simTime);
+    setStormUniforms(cloudShadow_, b.id, 2);
     cloudShadow_.set("uHigh", 13);
     pg.highTex().bind(13);
     cloudShadow_.set("uCloudNoise", 4);
@@ -1105,7 +1138,7 @@ void PlanetRenderer::renderBody(Renderer& r, const FrameView& v, const StarSyste
 }
 
 bool PlanetRenderer::probeWeather(const Body& b, const std::vector<vec3>& dirs, std::vector<vec4>& out, std::vector<vec4>* high,
-                                  std::vector<AirProbe>* air) {
+                                  std::vector<AirProbe>* air, bool raw) {
     out.clear();
     auto it = planets_.find(b.id);
     if (it == planets_.end() || !it->second->cloudsReady || dirs.empty()) return false;
@@ -1128,8 +1161,8 @@ bool PlanetRenderer::probeWeather(const Body& b, const std::vector<vec3>& dirs, 
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, probeOut_);
     probe_.use();
     probe_.set("uCount", (int)dirs.size());
-    probe_.set("uWeather", 6);
-    it->second->cloudTex().bind(6);
+    setWeatherUniforms(probe_, *it->second, 6, 4, it->second->cloudSeen);
+    setStormUniforms(probe_, raw ? 0 : b.id, 5);
     probe_.set("uHigh", 13);
     it->second->highTex().bind(13);
     setAirUniforms(probe_, *it->second, b, it->second->cloudTime);
@@ -1385,7 +1418,7 @@ void PlanetRenderer::updateTwisters(const FrameView& v, const StarSystem& sys, d
         }
         std::vector<vec4> w;
         std::vector<AirProbe> air;
-        if (!probeWeather(b, dirs, w, nullptr, &air)) { twisterCells_.clear(); return; }
+        if (!probeWeather(b, dirs, w, nullptr, &air, true)) { twisterCells_.clear(); return; }
         for (size_t k = 0; k < twisterCells_.size(); k++) {
             TwisterCell& c = twisterCells_[k];
             c.odds = weather::vortexOdds(b, siteAt(b, *pg.macro, c.dir, w[k], air[k], sunB));
@@ -1498,7 +1531,7 @@ std::vector<PlanetRenderer::Twister> PlanetRenderer::findTwisters(const Body& b,
     }
     std::vector<vec4> w;
     std::vector<AirProbe> air;
-    if (!probeWeather(b, dirs, w, nullptr, &air)) return out;
+    if (!probeWeather(b, dirs, w, nullptr, &air, true)) return out;
     double expected = 0;
     for (size_t k = 0; k < cs.size(); k++) {
         TwisterCell& c = cs[k];
@@ -1578,9 +1611,16 @@ void PlanetRenderer::updateLightning(const FrameView& v, const StarSystem& sys, 
                 dirs.push_back(vec3(d));
             }
         std::vector<vec4> wx;
-        if (probeWeather(b, dirs, wx))
+        // Close by, the storms that stand there; farther off, where the map has them.
+        bool one = stormMapBody_ == b.id;
+        if (probeWeather(b, dirs, wx, nullptr, nullptr, true))
             for (size_t k = 0; k < wx.size(); k++)
-                if (wx[k].w > 0.25f) stormCells_.push_back({dvec3(dirs[k]), wx[k].w});
+                if (wx[k].w > 0.25f && !(one && glm::length(dvec3(dirs[k]) - stormN_) < stormHalf_)) stormCells_.push_back({dvec3(dirs[k]), wx[k].w});
+        if (one && b.type != BodyType::Titan) // (no lightning in methane)
+            for (const Storm& s : stormsNow_) {
+                double rain = s.look(simTime).rain;
+                if (rain > 0.2 && s.anvil) stormCells_.push_back({s.at(simTime, b.radius), (float)rain});
+            }
     }
     if (getenv("LIGHTNING_DEBUG") && frame_ % 60 == 0) {
         float imax = 0;
@@ -1838,7 +1878,9 @@ void PlanetRenderer::renderPrecipitation(Renderer& r, const FrameView& v, const 
 }
 
 void PlanetRenderer::ensureCloudTargets(int w, int h) {
-    if (w == cloudW_ && h == cloudH_) return;
+    const int B = fineClouds ? 2 : 3;
+    if (w == cloudW_ && h == cloudH_ && B == cloudBlock_) return;
+    cloudBlock_ = B;
     cloudW_ = w;
     cloudH_ = h;
     auto pair = [](Framebuffer& fbo, Texture& col, Texture& dist, int tw, int th, GLenum distFmt) {
@@ -1855,7 +1897,7 @@ void PlanetRenderer::ensureCloudTargets(int w, int h) {
         glDrawBuffers(2, bufs);
         fbo.complete();
     };
-    pair(cloudRawFbo_, cloudRawCol_, cloudRawDist_, (w + 1) / 2, (h + 1) / 2, GL_R32F);
+    pair(cloudRawFbo_, cloudRawCol_, cloudRawDist_, (w + B - 1) / B, (h + B - 1) / B, GL_R32F);
     for (int k = 0; k < 2; k++) pair(cloudFbo_[k], cloudCol_[k], cloudDist_[k], w, h, GL_RGBA16F);
     cloudPrev_ = CloudHistory(); // no valid history after a resize
 }
@@ -1866,6 +1908,9 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
     if (int at = localWx_.body ? sys.findById(localWx_.body) : -1; at >= 0)
         updateOrography(sys, at, glm::inverse(sys.bodies[at].orientation(simTime)) * (v.camPos - sys.bodyPos(at)), simTime);
     else oroBody_ = 0;
+    if (int at = localWx_.body ? sys.findById(localWx_.body) : -1; at >= 0)
+        updateStorms(sys, at, glm::inverse(sys.bodies[at].orientation(simTime)) * (v.camPos - sys.bodyPos(at)), simTime, v.time);
+    else stormMapBody_ = 0;
     updateTwisters(v, sys, simTime);
     updateLightning(v, sys, simTime);
     gpuProfile("weather");
@@ -1927,10 +1972,13 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
             cloudRawFbo_.bind();
             GLenum bufs[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
             glDrawBuffers(2, bufs);
-            glViewport(0, 0, (cloudW_ + 1) / 2, (cloudH_ + 1) / 2);
-            static const ivec2 order[4] = {{0, 0}, {1, 1}, {1, 0}, {0, 1}};
-            const ivec2 sub = order[frame_ & 3];
+            const int block = cloudBlock_;
+            glViewport(0, 0, (cloudW_ + block - 1) / block, (cloudH_ + block - 1) / block);
+            static const ivec2 order2[4] = {{0, 0}, {1, 1}, {1, 0}, {0, 1}};
+            static const ivec2 order3[9] = {{1, 1}, {0, 2}, {2, 0}, {0, 0}, {2, 2}, {0, 1}, {2, 1}, {1, 0}, {1, 2}};
+            const ivec2 sub = block == 2 ? order2[frame_ & 3] : order3[frame_ % 9];
             vec3 drift(0.0f);
+            float flash = 0.0f;
             // Dual-source blend factors with two draw buffers are invalid even when
             // blending is off.
             glDisable(GL_BLEND);
@@ -1944,8 +1992,8 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
             cloudVol_.set("uCenterRel", vec3(sys.bodyPos(it.idx) - v.camPos));
             cloudVol_.set("uSunDir", vec3(lightDir));
             cloudVol_.set("uBodyRot", mat3(glm::mat3_cast(b.orientation(simTime))));
-            cloudVol_.set("uWeather", 6);
-            pg.cloudTex().bind(6);
+            setWeatherUniforms(cloudVol_, pg, 6, 3, simTime);
+            setStormUniforms(cloudVol_, b.id, 2);
             cloudVol_.set("uCloudNoise", 4);
             cloudNoise_.bind(4);
             cloudVol_.set("uCloudR", (float)(b.radius + b.atm.cloudHeight));
@@ -1961,7 +2009,7 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
                 cloudVol_.set("uFogOn", fog ? 1 : 0);
                 if (fog) cloudVol_.set("uFogBand", vec2(relief_->lo - 20.0f, relief_->hi + 200.0f));
             }
-            cloudVol_.set("uSteps", 120); // at most: rays end early in cloud
+            cloudVol_.set("uSteps", 112); // at most: rays end early in cloud
             cloudVol_.set("uDensity", 0.04f);
             cloudVol_.set("uPxAngle", (float)(2.0 * std::tan(v.fovY * 0.5) / v.height));
             cloudVol_.set("uWeatherTexelM", (float)(b.radius * PI * 0.5 / 1024.0));
@@ -1974,9 +2022,11 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
                     fl[nf++] = vec4(vec3(f.posB), I * 0.03f); // ~3% of a sunlit cloud
                 }
                 cloudVol_.set("uFlashCount", nf);
+                for (int k = 0; k < nf; k++) flash = std::max(flash, std::min(fl[k].w * 60.0f, 1.0f));
                 if (nf) glUniform4fv(cloudVol_.loc("uFlashes"), nf, &fl[0].x);
             }
             cloudVol_.set("uSub", sub);
+            cloudVol_.set("uBlock", block);
             cloudVol_.set("uFrame", (int)(frame_ % 1024));
             // Cloud detail drifts with the wind at the camera (accumulated, so a
             // changing wind changes the speed, never the position).
@@ -2046,6 +2096,7 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
             cloudResolve_.set("uPrevInfo", 3);
             cloudDist_[prev].bind(3);
             cloudResolve_.set("uSub", sub);
+            cloudResolve_.set("uBlock", block);
             cloudResolve_.set("uHistory", history ? 1 : 0);
             cloudResolve_.set("uCenterRel", centerRel);
             cloudResolve_.set("uBodyRot", bodyRot);
@@ -2053,6 +2104,7 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
             cloudResolve_.set("uPrevBodyRot", cloudPrev_.bodyRot);
             cloudResolve_.set("uPrevCenterRel", cloudPrev_.centerRel);
             cloudResolve_.set("uOffsetDelta", drift);
+            cloudResolve_.set("uFlash", flash);
             r.drawFullscreen();
             gpuProfile("cloud resolve");
             cloudPrev_.body = b.id;

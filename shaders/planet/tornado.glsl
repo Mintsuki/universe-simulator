@@ -95,7 +95,7 @@ vec4 marchTornadoes(vec3 ro, vec3 rd, float tStop, mat3 toBody, float jitter, ou
         if (t1 <= t0) continue;
         const int N = 110;
         float coarse = (t1 - t0) / 40.0, t = t0;
-        vec4 W = textureLod(uWeather, up, 0.0);
+        vec4 W = max(textureLod(uWeather, up, 0.0), vec4(0.75, 0.0, 0.0, 0.0)); // (its storm is overhead)
         float mu = dot(up, sunB);
         vec3 Tsun = uHasAtm == 1 ? transmittanceToTop(length(G) + H * 0.5, mu) : vec3(1.0);
         Tsun *= smoothstep(-0.1, 0.05, mu) * (1.0 - 0.85 * smoothstep(0.2, 0.85, W.r));

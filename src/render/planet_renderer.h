@@ -9,6 +9,7 @@
 #include <unordered_map>
 #include <memory>
 #include <atomic>
+#include <algorithm>
 
 struct TerrainNode {
     int face = 0, level = 0, x = 0, y = 0;
@@ -41,19 +42,24 @@ struct PlanetGpu {
     Texture elevCube;         // ground level for the cloud base (PlanetMacro::elevCube)
     Texture reliefCube, seaCube; // what the wind meets (PlanetMacro::reliefCube, seaCube)
     bool lutReady = false;
-    Texture clouds[2];        // front is displayed while the back one is built face by face
-    Texture high[2];          // the clouds above (cirrus and the like)
+    // Weather maps for three moments: the last one, the next one, and the one after
+    // that being built face by face. What is shown lies between the first two.
+    Texture clouds[3];
+    Texture high[3];          // the clouds above (cirrus and the like)
     dvec3 cloudOffset{0.0};   // accumulated wind drift of the cloud detail (body frame, wrapped)
     dvec3 evo[4]{};           // drift of the patterns of a cloud against each other (cloud_shape.glsl)
     double offsetTime = -1.0;
     dvec3 sunB{1, 0, 0};      // direction of the sun (body frame)
     weather::Season season;
     double seasonTime = -1e30;
-    int cloudFront = 0;
+    int cloudFront = 0, cloudNext = 1, cloudBack = 2;
+    bool nextValid = false, backValid = false, cloudLeap = false;
+    double nextTime = 0, cloudSeen = -1e30;
+    float cloudMix(double t) const { return nextValid ? (float)std::clamp((t - cloudTime) / (nextTime - cloudTime), 0.0, 1.0) : 0.0f; }
     bool cloudsReady = false;
     double cloudTime = -1e30;  // time of the displayed map
     double cloudBuildTime = 0; // time of the map being built
-    int cloudFace = 6;         // next face of the back map (6 = idle)
+    int cloudFace = 6;         // next face of the map being built (6 = idle)
     const Texture& cloudTex() const { return clouds[cloudFront]; }
     const Texture& highTex() const { return high[cloudFront]; }
     uint32_t lastFrame = 0;
@@ -155,8 +161,28 @@ public:
         vec4 air;  // temperature (C), relative humidity, how much is water, its temperature
         vec4 past; // lifted (m), sunk (m), warmed by water, cooled by it
     };
+    // raw: how ripe the air is for storms, instead of the storms that are there.
     bool probeWeather(const Body& b, const std::vector<vec3>& dirs, std::vector<vec4>& out, std::vector<vec4>* high = nullptr,
-                      std::vector<AirProbe>* air = nullptr);
+                      std::vector<AirProbe>* air = nullptr, bool raw = false);
+    // Thunderstorms around the camera, one by one (planet_storms.cpp).
+    struct StormLook {
+        double radius = 0, top = 0;                        // of the tower (m; fraction of the cloud layer)
+        double anvil = 0, anvilRadius = 0, anvilOff = 0;   // thickness 0..1, radius, how far it trails off (m)
+        double rain = 0;                                   // 0..1
+    };
+    struct Storm {
+        int64_t x = 0, y = 0, slot = -1;
+        dvec3 dir{0, 0, 1}, drift{0.0};   // where it is born (body frame), how it moves (m/s)
+        double birth = 0, life = 0;       // s
+        double radius = 5000, top = 0.9, power = 0, seed = 0;
+        bool anvil = true;
+        double age(double t) const;       // 0..1
+        dvec3 at(double t, double bodyRadius) const;
+        StormLook look(double t) const;
+        const char* stage(double t) const;
+    };
+    const std::vector<Storm>& storms() const { return stormsNow_; }
+    void forceStorm(const Body& b, const dvec3& dirB, double simTime, double age, double power);
     const weather::Season* season(uint64_t id) const {
         auto it = planets_.find(id);
         return it == planets_.end() || !it->second->macro ? nullptr : &it->second->season;
@@ -168,6 +194,7 @@ public:
     float lodPixels = 640.0f; // split chunks wider than this on screen (64 cells each)
     int debugMode = 0;
     bool terrainShadows = true, cloudShadows = true, highClouds = true;
+    bool fineClouds = true; // look at every 4th pixel of the clouds each frame, not every 9th
     int chunkBudget = 24;
     int chunksDrawn = 0;
     int chunksGenerated = 0;
@@ -206,6 +233,16 @@ private:
         std::vector<vec2> h;  // level of ground or water (m above datum), 1 on water
         float lo = 0, hi = 0;
     };
+    void updateStorms(const StarSystem& sys, int index, const dvec3& camBody, double simTime, double now);
+    void setStormUniforms(Shader& s, uint64_t body, int unit);
+    void setWeatherUniforms(Shader& s, const PlanetGpu& pg, int unit, int unitNext, double t);
+    std::vector<Storm> storms_, stormsNow_;
+    Storm forcedStorm_;
+    Shader stormMap_;
+    Texture stormTex_;
+    uint64_t stormMapBody_ = 0;
+    double stormScan_ = -1e9, stormSim_ = 0, stormHalf_ = 0;
+    dvec3 stormN_{0, 0, 1}, stormE1_{1, 0, 0}, stormE2_{0, 1, 0}, stormSeen_{0, 0, 1}, stormAlong_{1, 0, 0};
     std::shared_ptr<ReliefPatch> relief_, reliefJob_;
     Shader oro_;
     Texture reliefTex_, oroTex_;
@@ -252,7 +289,7 @@ private:
     Framebuffer cloudRawFbo_, cloudFbo_[2];
     Shader cloudResolve_;
     int cloudCur_ = 0;
-    int cloudW_ = 0, cloudH_ = 0;
+    int cloudW_ = 0, cloudH_ = 0, cloudBlock_ = 0;
     struct CloudHistory {
         uint64_t body = 0;
         uint32_t frame = 0;

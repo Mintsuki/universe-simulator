@@ -1,5 +1,5 @@
 // Volumetric clouds, ray marched through the cloud shell (radius uCloudR to
-// uCloudR + uCloudThick) for one pixel of every 2x2 block; cloud_resolve.frag
+// uCloudR + uCloudThick) for one pixel of every small block; cloud_resolve.frag
 // puts the full picture together over the frames. The weather cube map gives cover,
 // cloud type (height and shape), precipitation and storm activity; tileable
 // Perlin-Worley noise shapes and erodes the cloud bodies. Lighting: a short
@@ -26,7 +26,8 @@ uniform int uSteps;
 uniform float uDensity;       // extinction (1/m) of the densest cloud
 uniform float uPxAngle;       // radians per full-resolution pixel
 uniform int uFrame;
-uniform ivec2 uSub;           // the pixel of each 2x2 block to look at
+uniform ivec2 uSub;           // the pixel of each block to look at ...
+uniform int uBlock;           // ... of 2x2 or 3x3
 uniform vec3 uCloudOffset;    // accumulated wind drift of the clouds (body frame, m, wrapped)
 uniform int uPrecip;          // march rain or snow shafts below the base
 uniform int uSnowShafts;
@@ -62,11 +63,11 @@ float precipDensity(vec3 pb, float r) {
     vec3 up = pb / r;
     vec3 src = pb + up * below - uRainWindB * (below / uRainFall);
     vec4 W = weatherAt(normalize(src));
-    gPrecipCover = W.r;
+    gPrecipCover = max(W.r, smoothstep(0.1, 0.6, W.b)); // (heavy rain has its cloud overhead)
     float p = W.b;
     if (p < 0.03) return 0.0;
     // It rains from the cloud masses themselves: shafts hang under dense cloud.
-    vec3 inCloud = src + up * (uCloudThick * 0.45 * cloudTop(W.g));
+    vec3 inCloud = src + up * (uCloudThick * (uStormOn == 1 ? 0.12 : 0.45 * cloudTop(W.g)));
     float cd = cloudShape(inCloud, length(inCloud), W, base, 0.0);
     if (cd < 0.03) return 0.0;
     vec4 n = textureLod(uCloudNoise, (src + gWind) / 4000.0, max(log2(gFoot / 31.0), 0.0));
@@ -140,7 +141,7 @@ vec4 marchFog(vec3 ro, vec3 rd, float tStop, mat3 toBody, float jitter, out floa
 }
 
 void main() {
-    ivec2 fp = min(ivec2(gl_FragCoord.xy) * 2 + uSub, ivec2(uViewport.xy) - 1);
+    ivec2 fp = min(ivec2(gl_FragCoord.xy) * uBlock + uSub, ivec2(uViewport.xy) - 1);
     float dmin = texelFetch(uDepth, fp, 0).r;
     vec2 ndc = (vec2(fp) + 0.5) / uViewport.xy * 2.0 - 1.0;
     vec3 rd = rayDirFromNdc(ndc);
@@ -203,7 +204,7 @@ void main() {
         for (int i = 0; i < uSteps && t < t1; i++) {
             // (Lengthening as the budget runs down, so that long shallow rays reach the
             // far clouds; where some ran out before, the edge between them was speckled.)
-            float dt = (walk > 0 ? clamp(t * 0.018, 14.0, 4000.0) : clamp(t * 0.036, 45.0, 4000.0)) * (1.0 + 0.05 * max(float(i) - 90.0, 0.0));
+            float dt = (walk > 0 ? clamp(t * 0.018, 14.0, 4000.0) : clamp(t * 0.036, 45.0, 4000.0)) * (1.0 + 0.09 * max(float(i) - 54.0, 0.0));
             vec3 p = ro + rd * t;
             float r = length(p);
             vec3 pb = toBody * p;
@@ -248,15 +249,17 @@ void main() {
                 // Optical depth towards the sun (coarse density, growing steps, the
                 // weather taken as constant over those few kilometres).
                 float od = 0.0;
-                bool brief = t > 40000.0 || T < 0.25; // far away or deep inside: fewer, longer steps
-                float ls = mix(4000.0, uCloudThick, smoothstep(0.6, 0.95, gW.g)) * (brief ? 0.1 : 0.06), grow = brief ? 3.0 : 2.7;
+                bool brief = t > (gStorm > 0.5 ? 70000.0 : 40000.0) || T < 0.25; // far away or deep inside: fewer, longer steps
+                float ls = mix(4000.0, uCloudThick, max(smoothstep(0.6, 0.95, gW.g), gStorm)) * (brief ? 0.1 : 0.06), grow = brief ? 3.0 : 2.7;
                 int NL = brief ? 2 : 3;
                 vec3 q = pb;
+                float inStorm = gStorm;
                 vec4 Ws = gW;
                 float Bs = gBase;
                 // Close by, the first step is short and sees the billows themselves, so that
                 // each one is lit on one side and shades the next.
-                float near = 1.0 - smoothstep(9000.0, 22000.0, t);
+                // (Storms show theirs from farther away.)
+                float near = 1.0 - mix(smoothstep(9000.0, 22000.0, t), smoothstep(25000.0, 60000.0, t), gStorm);
                 if (!brief && near > 0.0) ls *= mix(1.0, 0.45, near);
                 gKeepVig = true;
                 for (int k = 0; k < NL; k++) {
@@ -265,10 +268,10 @@ void main() {
                     ls *= grow;
                 }
                 od *= uDensity;
-                float hf = clamp((r - Bs) / uCloudThick / cloudTop(Ws.g), 0.0, 1.0);
+                float hf = clamp((r - Bs) / uCloudThick / mix(cloudTop(Ws.g), 0.8, inStorm), 0.0, 1.0);
                 // How much sky a place sees: hollows between billows are darker, and blue.
                 float open = 1.0;
-                if (t < 25000.0) open = mix(1.0, 0.42, smoothstep(0.0, 0.7, cloudShape(pb + up * mix(140.0, 420.0, hf), r + mix(140.0, 420.0, hf), Ws, Bs, 0.0)));
+                if (t < 25000.0 || (inStorm > 0.5 && !brief)) open = mix(1.0, 0.42, smoothstep(0.0, 0.7, cloudShape(pb + up * mix(140.0, 420.0, hf), r + mix(140.0, 420.0, hf), Ws, Bs, 0.0)));
                 gKeepVig = false;
                 float mu = dot(up, uSunDir);
                 vec3 Tsun = uHasAtm == 1 ? transmittanceToTop(r, mu) : vec3(1.0);
@@ -281,7 +284,7 @@ void main() {
                 float powder = mix(1.0 - exp(-sigma * 160.0 - od * 1.5), 1.0, 0.35 + 0.5 * max(cosT, 0.0));
                 // Sky light on the tops; inside and underneath, light that has scattered
                 // many times is grey.
-                vec3 amb = (mix(overcastAmbient(r, mu), skyAmbient(r, mu), 0.3 + 0.5 * hf) * mix(0.5, 1.05, hf) * open + vec3(0.002) * smoothstep(-0.1, 0.1, mu)) *
+                vec3 amb = (mix(overcastAmbient(r, mu), skyAmbient(r, mu), 0.3 + 0.5 * hf) * mix(mix(0.5, 0.26, inStorm), 1.05, hf) * open + vec3(0.002) * smoothstep(-0.1, 0.1, mu)) *
                            (1.0 - 0.4 * rain);
                 // Sunlit ground throws a little warm light up at the undersides.
                 amb += vec3(0.11, 0.105, 0.075) * Tsun * max(mu, 0.0) / PI * (1.0 - hf) * (1.0 - 0.75 * smoothstep(0.4, 0.95, Ws.r));

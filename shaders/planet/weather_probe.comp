@@ -9,13 +9,28 @@ uniform int uCount;
 
 #include "planet/airmass.glsl"
 #include "planet/orography.glsl"
+#include "planet/storm.glsl"
+uniform samplerCube uWeatherNext;
+uniform float uWeatherMix;
 
 void main() {
     uint i = gl_GlobalInvocationID.x;
     if (i >= uint(uCount)) return;
     vec3 d = normalize(dirs[i].xyz);
     vec4 o = oroAt(d);
-    result[i * 5u] = oroWeather(textureLod(uWeather, d, 0.0), o);
+    vec4 W = mix(textureLod(uWeather, d, 0.0), textureLod(uWeatherNext, d, 0.0), uWeatherMix);
+    W = oroWeather(W, o);
+    if (uStormOn == 1) {
+        float w;
+        vec4 S = stormAt(d, w);
+        float under = smoothstep(-0.15, 0.25, S.r) * smoothstep(0.3, 0.55, S.g), brim = smoothstep(0.1, 0.4, S.b);
+        W.a *= 1.0 - w;
+        W = stormWeather(W, S, w);
+        W.r = max(W.r, max(under, brim * 0.9));
+        W.g = max(W.g, 0.95 * under);
+        W.a = max(W.a, S.a * under);
+    }
+    result[i * 5u] = W;
     result[i * 5u + 1u] = textureLod(uHigh, d, 0.0);
     result[i * 5u + 2u] = o;
     if (uHasRelief == 1) {

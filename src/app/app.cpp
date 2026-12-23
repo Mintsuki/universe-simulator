@@ -885,6 +885,21 @@ void App::drawUi() {
                     std::string names = systemRenderer_->planets()->cloudNames(b);
                     if (!names.empty()) ImGui::Text("Clouds: %s", names.c_str());
                     if (wx.hail > 0.05f) ImGui::Text("Hail, stones of %.0f mm", wx.hailMm);
+                    {
+                        // The nearest thunderstorms, and how far through their life they are.
+                        dvec3 camB = glm::normalize(glm::inverse(b.orientation(world_->simTime)) * (cam_.pos - sys.bodyPos(bi)));
+                        dvec3 north = glm::normalize(dvec3(0, 0, 1) - camB * camB.z), east = glm::cross(north, camB);
+                        int shown = 0;
+                        for (auto& s : systemRenderer_->planets()->storms()) {
+                            if (!s.anvil || shown == 3) continue;
+                            dvec3 d = s.at(world_->simTime, b.radius) - camB;
+                            double far = glm::length(d) * b.radius;
+                            if (far > 120000.0) break;
+                            double az = std::fmod(std::atan2(glm::dot(d, east), glm::dot(d, north)) * 180.0 / PI + 360.0, 360.0);
+                            ImGui::Text("%s, %s, %.0f km to the %s", b.type == BodyType::Titan ? "Methane storm" : "Thunderstorm", s.stage(world_->simTime), far / 1000.0, compass[(int)std::lround(az / 45.0) % 8]);
+                            shown++;
+                        }
+                    }
                     const char* what[] = {"", "Tornado", "Waterspout", "Dust devil"};
                     for (auto& t : systemRenderer_->planets()->twisters()) {
                         if (t.distance > 60000.0 || t.grow < 0.05) continue;
@@ -1158,6 +1173,9 @@ void App::drawUi() {
         ImGui::Checkbox("Cloud shadows", &systemRenderer_->planets()->cloudShadows);
         ImGui::SameLine();
         ImGui::Checkbox("High clouds", &systemRenderer_->planets()->highClouds);
+        ImGui::SameLine();
+        ImGui::Checkbox("Fine clouds", &systemRenderer_->planets()->fineClouds);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Off: faster, but clouds take longer to sharpen when the view moves");
         float fov = (float)(cam_.fovY * 180.0 / PI);
         if (ImGui::SliderFloat("Field of view", &fov, 5, 120)) cam_.fovY = fov * PI / 180.0;
         ImGui::End();
@@ -1865,6 +1883,10 @@ void App::runScript() {
             ss >> u;
             systemRenderer_->planets()->terrainShadows = (u & 1) != 0;
             systemRenderer_->planets()->cloudShadows = (u & 2) != 0;
+        } else if (cmd == "fineclouds") {
+            int on;
+            ss >> on;
+            systemRenderer_->planets()->fineClouds = on != 0;
         } else if (cmd == "highclouds") {
             int u;
             ss >> u;
@@ -1907,6 +1929,62 @@ void App::runScript() {
             ss >> kind >> d >> ef;
             auto k = kind == "spout" ? weather::Vortex::Waterspout : kind == "devil" ? weather::Vortex::DustDevil : weather::Vortex::Tornado;
             systemRenderer_->planets()->forceTwister(k, d, kind == "none" ? -1.0 : ef);
+        } else if (cmd == "storm") {
+            // storm <distance m> <age 0..1> [power 0..1]: a thunderstorm ahead of the camera at that point of its life
+            double d = 40000, age = 0.45, power = 1.0;
+            ss >> d >> age >> power;
+            int bi = world_->system ? world_->system->findById(camFrameId_) : -1;
+            if (bi >= 0) {
+                const Body& b = world_->system->bodies[bi];
+                dquat qi = glm::inverse(b.orientation(world_->simTime));
+                dvec3 up = glm::normalize(qi * (cam_.pos - world_->system->bodyPos(bi))), f = qi * (cam_.orient * dvec3(0, 0, -1));
+                f = glm::normalize(f - up * glm::dot(f, up));
+                systemRenderer_->planets()->forceStorm(b, glm::normalize(up + f * (d / b.radius)), world_->simTime, age, power);
+            } else LOGW("storm: not near a planet");
+        } else if (cmd == "stormaim") {
+            // stormaim <distance m> <altitude m> <pitch>: stand that far from the best of the storms around, on its sunny
+            // side where the sky is clearest
+            double dist, alt, pitch;
+            ss >> dist >> alt >> pitch;
+            int bi = world_->system ? world_->system->findById(camFrameId_) : -1;
+            PlanetRenderer* pr = systemRenderer_->planets();
+            const PlanetRenderer::Storm* best = nullptr;
+            double bestS = -1e9;
+            for (auto& s : pr->storms()) {
+                double a = s.age(world_->simTime), q = s.power - std::abs(a - 0.5) * 3.0 + (s.anvil ? 1.0 : 0.0);
+                if (q > bestS) bestS = q, best = &s;
+            }
+            if (bi < 0 || !best) LOGW("stormaim: no storm around");
+            else {
+                const Body& b = world_->system->bodies[bi];
+                dquat q = b.orientation(world_->simTime);
+                dvec3 at = best->at(world_->simTime, b.radius), sun;
+                world_->system->irradiance(b.pos, &sun);
+                sun = glm::normalize(glm::inverse(q) * sun);
+                dvec3 e1 = glm::normalize(glm::cross(dvec3(0, 0, 1), at)), e2 = glm::cross(at, e1);
+                std::vector<vec3> dirs;
+                for (int k = 0; k < 24; k++)
+                    for (int j = 1; j <= 3; j++) {
+                        double az = k * PI / 12.0;
+                        dirs.push_back(vec3(glm::normalize(at + (e1 * std::cos(az) + e2 * std::sin(az)) * (dist * j / 3.0 / b.radius))));
+                    }
+                std::vector<vec4> w;
+                pr->probeWeather(b, dirs, w);
+                double top = -1e9;
+                dvec3 pos = at;
+                for (int k = 0; k < 24 && w.size() == dirs.size(); k++) {
+                    dvec3 d(dirs[k * 3 + 2]), side = glm::normalize(d - at * glm::dot(d, at));
+                    double score = 0.8 * glm::dot(side, sun) - w[k * 3].x * 0.4 - w[k * 3 + 1].x * 1.2 - w[k * 3 + 2].x * 1.6;
+                    if (score > top) top = score, pos = d;
+                }
+                LOGI("stormaim: %s storm, age %.2f, power %.2f, tower %.1f km across, lat %.2f lon %.2f", best->stage(world_->simTime), best->age(world_->simTime), best->power,
+                     2.0 * best->look(world_->simTime).radius / 1000.0, std::asin(at.z) * 180.0 / PI, std::atan2(at.y, at.x) * 180.0 / PI);
+                double ground = std::max(systemRenderer_->surfaceHeight(*world_, bi, pos), 0.0), p = pitch * PI / 180.0;
+                dvec3 up = q * pos, look = q * glm::normalize(at - pos * glm::dot(at, pos));
+                cam_.pos = world_->system->bodyPos(bi) + up * (b.radius + ground + alt);
+                lookAt(look * std::cos(p) + up * std::sin(p), &up);
+                attachToBody(bi);
+            }
         } else if (cmd == "findtwister") {
             // findtwister <body> <tornado|spout|devil> <distance m> <altitude m> [tries]: let the weather move on, two
             // hours at a time, until the dice bring one in daylight, and stand that far from the strongest

@@ -1,0 +1,54 @@
+// Map of the thunderstorms around the camera (a square of the tangent plane), from
+// the list the CPU keeps (planet_storms.cpp). See storm.glsl for how the clouds
+// are built from it.
+//   r: 1 - distance from the axis of the tower over its radius (negative outside)
+//   g: height of its top, as a fraction of the cloud layer
+//   b: anvil: thickness, 1 in the middle
+//   a: rain falling from it
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(rgba16f, binding = 0) uniform writeonly image2D oStorm;
+
+uniform int uSize;
+uniform float uHalfM;      // half width (m)
+uniform int uCells;
+uniform vec4 uCellA[40];   // place (m from the centre), radius of the tower (m), height of its top (fraction)
+uniform vec4 uCellB[40];   // middle of the anvil (m from the centre), its radius along the wind (m), thickness 0..1
+uniform vec4 uCellC[40];   // rain 0..1, a number of its own, how far it has turned and changed (rad), vigour 0..1
+uniform vec2 uAlong;       // direction the anvils trail off to
+
+void main() {
+    ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+    if (id.x >= uSize || id.y >= uSize) return;
+    vec2 q = ((vec2(id) + 0.5) / float(uSize) * 2.0 - 1.0) * uHalfM;
+    float f = -3.0, hsum = 0.0, wsum = 0.0, anvil = 0.0, rain = 0.0;
+    for (int i = 0; i < uCells; i++) {
+        vec4 A = uCellA[i], B = uCellB[i], C = uCellC[i];
+        vec2 d = q - A.xy;
+        float rho = length(d);
+        // (Under its whole anvil it is this storm that sets the height.)
+        if (rho < max(A.z * 4.0, B.w > 0.0 ? B.z * 3.0 : 0.0)) {
+            // A cluster of towers at different stages, not a cylinder: lobes that move round.
+            float th = atan(d.y, d.x), s = C.y * 6.2832;
+            float R = A.z * (1.0 + 0.2 * sin(2.0 * th + s + C.z * 0.5) + 0.15 * sin(3.0 * th + s * 2.7 - C.z) + 0.1 * sin(5.0 * th + s * 5.1 + C.z * 1.4));
+            float v = 1.0 - rho / R;
+            float w = exp(clamp(v, -3.0, 1.0) * 5.0) + 1e-6 * exp(-rho / 20000.0);
+            f = max(f, v);
+            hsum += A.w * w;
+            wsum += w;
+            // Rain falls from the middle, a little ahead of it.
+            float rr = length(d - uAlong * A.z * 0.15) / (A.z * 0.85);
+            rain = max(rain, C.x * (1.0 - smoothstep(0.55, 1.05, rr)));
+        }
+        if (B.w > 0.0) {
+            vec2 e = q - B.xy;
+            float along = dot(e, uAlong), across = dot(e, vec2(-uAlong.y, uAlong.x));
+            // Blunt towards the wind, long drawn out behind.
+            float len = B.z * (along < 0.0 ? 0.75 : 1.25);
+            float th = atan(across, along), s = C.y * 6.2832;
+            float r = length(vec2(along / len, across / (B.z * 0.72))) * (1.0 + 0.09 * sin(4.0 * th + s) + 0.07 * sin(9.0 * th + s * 3.0));
+            anvil = max(anvil, B.w * (1.0 - smoothstep(0.15, 1.0, r)));
+        }
+    }
+    float m = max(abs(q.x), abs(q.y)) / uHalfM, edge = 1.0 - smoothstep(0.88, 0.98, m);
+    imageStore(oStorm, id, vec4(mix(-3.0, f, edge), wsum > 0.0 ? hsum / wsum : 0.7, anvil * edge, rain * edge));
+}
