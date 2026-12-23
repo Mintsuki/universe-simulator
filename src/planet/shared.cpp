@@ -97,6 +97,10 @@ vec4 riverCarve(float h, float water, float macroElev, const RiverHit& best, flo
                 float texelM) {
     return glsl::riverCarve(h, water, macroElev, toG(best), plateauFrac, liquid, pond, texelM);
 }
+vec2 lakeShore(const OctaveSet& o, const Shape& s, float h, float water, float mask, float level) {
+    glsl::tlOct = &o;
+    return glsl::lakeShore(conv(s), h, water, mask, level);
+}
 float riverBandScale(const OctaveSet& o, const Shape& s) {
     glsl::tlOct = &o;
     return glsl::riverBandScale(conv(s));

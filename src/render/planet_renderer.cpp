@@ -371,6 +371,9 @@ void PlanetRenderer::generate(Renderer& r, PlanetGpu& pg, const Body& b, Terrain
     gen_.set("uDir0", vec3(n->dir0));
     gen_.setArr("uOff9", off9, 9);
     gen_.set("uLagrange", n->level >= 6 ? 1 : 0);
+    vec3 faces[18];
+    for (int f = 0; f < 6; f++) faces[f * 3] = vec3(cubeFace(f).n), faces[f * 3 + 1] = vec3(cubeFace(f).t), faces[f * 3 + 2] = vec3(cubeFace(f).b);
+    gen_.setArr("uFaces", faces, 18);
     gen_.set("uFaceN", vec3(cf.n));
     gen_.set("uFaceT", vec3(cf.t));
     gen_.set("uFaceB", vec3(cf.b));

@@ -274,33 +274,55 @@ void PlanetMacro::sample(const dvec3& dir, vec4& o0, vec4& o1) const {
 }
 
 void PlanetMacro::sample(const dvec3& dir, vec4& o0, vec4& o1, vec4& o2) const {
-    int f;
-    double a, b;
-    sphereToCube(dir, f, a, b);
-    double x = (a + 1.0) * 0.5 * N - 0.5, y = (b + 1.0) * 0.5 * N - 0.5;
-    int ix = (int)std::floor(x), iy = (int)std::floor(y);
-    double fx = x - ix, fy = y - iy;
-    auto bspline = [](double t, double w[4]) {
-        double t2 = t * t, t3 = t2 * t;
-        w[0] = (1 - 3 * t + 3 * t2 - t3) / 6.0;
-        w[1] = (4 - 6 * t2 + 3 * t3) / 6.0;
-        w[2] = (1 + 3 * t + 3 * t2 - 3 * t3) / 6.0;
-        w[3] = t3 / 6.0;
-    };
-    double wx[4], wy[4];
-    bspline(fx, wx);
-    bspline(fy, wy);
     dvec4 s0(0), s1(0), s2(0);
-    bool has2 = !d2.empty();
-    for (int j = 0; j < 4; j++)
-        for (int i = 0; i < 4; i++) {
-            int xx = std::clamp(ix - 1 + i, -PAD, N + PAD - 1), yy = std::clamp(iy - 1 + j, -PAD, N + PAD - 1);
-            size_t k = idx(f, xx, yy) * 4;
-            double w = wx[i] * wy[j];
-            s0 += w * dvec4(d0[k], d0[k + 1], d0[k + 2], d0[k + 3]);
-            s1 += w * dvec4(d1[k], d1[k + 1], d1[k + 2], d1[k + 3]);
-            if (has2) s2 += w * dvec4(d2[k], d2[k + 1], d2[k + 2], d2[k + 3]);
+    const bool has2 = !d2.empty();
+    // Adds one face's maps at (a, b), times w0.
+    auto add = [&](int f, double a, double b, double w0) {
+        double x = (a + 1.0) * 0.5 * N - 0.5, y = (b + 1.0) * 0.5 * N - 0.5;
+        int ix = (int)std::floor(x), iy = (int)std::floor(y);
+        auto bspline = [](double t, double w[4]) {
+            double t2 = t * t, t3 = t2 * t;
+            w[0] = (1 - 3 * t + 3 * t2 - t3) / 6.0;
+            w[1] = (4 - 6 * t2 + 3 * t3) / 6.0;
+            w[2] = (1 + 3 * t + 3 * t2 - 3 * t3) / 6.0;
+            w[3] = t3 / 6.0;
+        };
+        double wx[4], wy[4];
+        bspline(x - ix, wx);
+        bspline(y - iy, wy);
+        for (int j = 0; j < 4; j++)
+            for (int i = 0; i < 4; i++) {
+                int xx = std::clamp(ix - 1 + i, -PAD, N + PAD - 1), yy = std::clamp(iy - 1 + j, -PAD, N + PAD - 1);
+                size_t k = idx(f, xx, yy) * 4;
+                double w = wx[i] * wy[j] * w0;
+                s0 += w * dvec4(d0[k], d0[k + 1], d0[k + 2], d0[k + 3]);
+                s1 += w * dvec4(d1[k], d1[k + 1], d1[k + 2], d1[k + 3]);
+                if (has2) s2 += w * dvec4(d2[k], d2[k + 1], d2[k + 2], d2[k + 3]);
+            }
+    };
+    // Near the edges of the cube its faces blend (see macroSample in terrain_gen.comp).
+    int f0;
+    double a0, b0;
+    sphereToCube(dir, f0, a0, b0);
+    const double m = 3.0 / N;
+    auto in = [&](double v) { return smoothstepd(-m, m, 1.0 - std::abs(v)); };
+    double all = in(a0) * in(b0);
+    add(f0, a0, b0, all);
+    if (all < 1.0) {
+        for (int f = 0; f < 6; f++) {
+            const CubeFace& cf = cubeFace(f);
+            double c = glm::dot(dir, cf.n);
+            if (f == f0 || c < 0.3) continue;
+            double a = std::atan(glm::dot(dir, cf.t) / c) * 4.0 / units::PI, b = std::atan(glm::dot(dir, cf.b) / c) * 4.0 / units::PI;
+            double w = in(a) * in(b);
+            if (w <= 0.0) continue;
+            add(f, a, b, w);
+            all += w;
         }
+        s0 /= all;
+        s1 /= all;
+        s2 /= all;
+    }
     o0 = vec4(s0);
     o1 = vec4(s1);
     o2 = vec4(s2);
@@ -348,12 +370,101 @@ double PlanetMacro::height(const dvec3& dir, double* water, float texelM, int kL
     float h = m0.x + rel.x;
     if (shape.craterDensity > 0) h += sh::craterHeight(o, shape, sh::craterStart(shape), kEnd, texelM).x;
     float w = hasSea ? 0.0f : -1e6f;
-    if (m0.z > 0.5f) w = std::max(w, m0.y);
+    vec2 lake = sh::lakeShore(o, shape, h, w, m0.z, m0.w);
+    h = lake.x;
+    w = lake.y;
     vec4 carved = sh::riverCarve(h, w, m0.x, river, rel.w, hasSea, sh::pondMask(o, shape, texelM), texelM);
     if (water) *water = carved.y > -1e5f ? carved.y : -1e9;
     if (surfClass) *surfClass = std::clamp(m2.x - m2.y + carved.w, -1.0f, 1.0f);
     return carved.x;
 }
+
+std::string PlanetMacro::explain(const dvec3& dir) const {
+    vec4 m0, m1, m2;
+    sample(dir, m0, m1, m2);
+    double w, h = height(dir, &w), plain = height(dir, nullptr, 0.0f, 99, false);
+    sh::RiverHit river;
+    {
+        std::lock_guard<std::mutex> lock(riverCacheMutex);
+        sh::OctaveSet o;
+        sh::computeOctaves(dir, o);
+        float bandScale = sh::riverBandScale(o, shape);
+        for (const GpuRiverSeg& s : riverCache) river = sh::riverNearest(river, vec3(dir - riverCacheRef), vec3(dir), s.a, s.b, s.lv, s.ex, shape.radius, bandScale);
+    }
+    vec2 v = sh::riverValley(river);
+    char buf[512];
+    snprintf(buf, sizeof buf,
+             "height %.2f water %.2f | without rivers %.2f | macro %.2f lake %.3f level %.1f rough %.3f riverland %.3f marsh %.3f salt %.3f karst %.3f | river: %.1f m off, width %.1f level %.2f kind "
+             "%.0f band %.0f, plain %.2f weight %.3f front %.3f subdued %.3f | valley %.3f %.3f",
+             h, w, plain, m0.x, m0.z, m0.w, m1.z, m2.w, m2.y, m2.x, m2.z, river.a.y, river.a.z, river.a.w, river.b.w, river.b.z, river.c.x, river.c.y, river.d.x, river.d.y, v.x, v.y);
+    return buf;
+}
+
+// Smooth random curve through a value at every whole number, about -1..1.
+static double wander(double x, uint32_t seed) {
+    double f = std::floor(x), t = x - f;
+    auto at = [&](double i) { return (double)(hashCombine(seed, (uint64_t)(int64_t)i) >> 11) * 0x1.0p-52 - 1.0; };
+    return lerpd(at(f), at(f + 1.0), t * t * (3.0 - 2.0 * t));
+}
+
+// The bends of a river between two nodes, from the way it heads: each bend turns off the
+// valley's line and back again, one gently, the next so far that it doubles back, with
+// lengths, skews and shapes of their own. Straight and winding reaches take turns.
+struct RiverBends {
+    // At even steps along the channel (0..1): how far along the valley (0..1), and off its
+    // line (m, to the side of cross(up, along)); how far along at most so far (levels only
+    // fall); how sharply it bends there (0..1).
+    std::vector<float> along, off, down, sharp;
+    float far = 0.0f;
+    RiverBends(const RiverSeg& r, double length) {
+        const int STEPS = 16, n = std::max(r.halfWaves, 1), M = n * STEPS;
+        Rng g(hashCombine(r.seed, 0xbe7dull));
+        std::vector<double> x(M + 1, 0.0), y(M + 1, 0.0);
+        sharp.assign(M + 1, 0.0f);
+        double side = r.side;
+        // (A few bends alone have no room to double back, nor have the arms of a delta.)
+        const double mostTurn = r.kind == RIVER_DELTA || r.kind == RIVER_WETLAND ? 0.7 : n < 4 ? 0.9 : 1.95;
+        for (int i = 0; i < n; i++, side = -side) {
+            double u = lerpd(r.u0, r.u1, (i + 0.5) / n); // place along the river, in widths
+            double reach = std::clamp(0.5 + 0.75 * wander(u / 75.0, 0x51u) + 0.35 * wander(u / 210.0, 0x52u), 0.0, 1.0);
+            double turn = std::clamp(r.winding * lerpd(0.25, 1.9, reach) * std::exp(g.range(-0.5, 0.4)), 0.1, mostTurn);
+            // (Bends that hardly turn are long and shallow, tight ones shorter.)
+            double len = std::exp(g.range(-0.65, 0.65)) * lerpd(1.35, 0.95, std::min(turn / 1.5, 1.0));
+            double skew = std::exp(g.range(-0.4, 0.25)), twin = g.range(-0.1, 0.24) * std::min(turn, 1.0);
+            double drift = 0.0;
+            for (int k = 1; k <= STEPS; k++) {
+                double v = std::pow((k - 0.5) / STEPS, skew), way = i * STEPS + k - 0.5;
+                // (The whole belt swings a little, too, but leaves and arrives in line.)
+                drift = 0.35 * wander(u / 40.0 + (way / M - (i + 0.5) / n) * (r.u1 - r.u0) / 40.0, 0x53u) * std::sin(units::PI * way / M);
+                double heading = std::clamp(side * turn * (std::sin(units::PI * v) + twin * std::sin(3.0 * units::PI * v)) + drift, -2.05, 2.05);
+                int j = i * STEPS + k;
+                x[j] = x[j - 1] + std::cos(heading) * len / STEPS;
+                y[j] = y[j - 1] + std::sin(heading) * len / STEPS;
+                sharp[j] = (float)std::min(std::abs(std::sin(units::PI * v)) * turn / 1.4, 1.0);
+            }
+        }
+        // Fitted between the nodes: scaled to the length, and turned to end on the line.
+        double X = std::max(x[M], 1e-6), Y = y[M], scale = length / X;
+        along.resize(M + 1);
+        off.resize(M + 1);
+        down.resize(M + 1);
+        float most = 0.0f;
+        for (int j = 0; j <= M; j++) {
+            along[j] = (float)(x[j] / X);
+            off[j] = (float)((y[j] - Y * std::clamp(x[j] / X, 0.0, 1.0)) * scale);
+            most = std::max(most, std::clamp(along[j], 0.0f, 1.0f));
+            down[j] = most;
+            far = std::max(far, std::abs(off[j]));
+        }
+        along[M] = down[M] = 1.0f;
+        off[M] = 0.0f;
+    }
+    float at(const std::vector<float>& v, double q) const {
+        double p = std::clamp(q, 0.0, 1.0) * (v.size() - 1);
+        size_t k = std::min((size_t)p, v.size() - 2);
+        return (float)lerpd(v[k], v[k + 1], p - k);
+    }
+};
 
 void PlanetMacro::chunkRivers(int face, double a0, double a1, double b0, double b1, double texelM, const dvec3& c,
                               double radius, std::vector<GpuRiverSeg>& out, double subdivChunk) const {
@@ -408,29 +519,27 @@ void PlanetMacro::chunkRivers(int face, double a0, double a1, double b0, double 
         double lambda = 2.0 * segLen / std::max(r.halfWaves, 1);
         double fade = texelM > 0.0 ? std::clamp((lambda / texelM - 4.0) / 6.0, 0.0, 1.0) : 1.0;
         int nsub = (int)std::clamp(std::max(segLen / std::max(chunkSize * 0.2, texelM * 3.0), fade > 0.0 ? r.halfWaves * 12.0 : 0.0), 1.0, 1200.0);
-        Rng rr(r.seed);
-        double modPh = rr.range(0.0, 6.2831853);
-        double amp = r.meander * fade / radius;
-        auto curve = [&](double t) {
-            double t2 = t * t;
+        std::unique_ptr<RiverBends> bends;
+        if (fade > 0.0) bends = std::make_unique<RiverBends>(r, segLen);
+        // (q: way along the channel, 0..1.)
+        auto valleyAt = [&](double q) { return bends ? lerpd(q, bends->at(bends->down, q), fade) : q; };
+        auto curve = [&](double q) {
+            if (!bends) return glm::normalize(r.course(q));
+            double t = lerpd(q, bends->at(bends->along, q), fade), t2 = t * t;
             dvec3 p = r.course(t);
-            if (amp > 0.0) {
-                dvec3 tan = 0.5 * ((-r.prev + r.p1) + 2.0 * (2.0 * r.prev - 5.0 * r.p0 + 4.0 * r.p1 - r.next) * t +
-                                   3.0 * (-r.prev + 3.0 * r.p0 - 3.0 * r.p1 + r.next) * t2);
-                dvec3 across = glm::normalize(glm::cross(p, tan) + dvec3(1e-12));
-                double n = r.halfWaves;
-                double wave = std::sin(units::PI * n * t) + 0.22 * std::sin(2.0 * units::PI * n * t);
-                double envelope = 0.75 + 0.35 * std::sin(units::PI * t * n * 0.37 + modPh);
-                p += across * (amp * r.side * wave * envelope);
-            }
-            return glm::normalize(p);
+            dvec3 tan = 0.5 * ((-r.prev + r.p1) + 2.0 * (2.0 * r.prev - 5.0 * r.p0 + 4.0 * r.p1 - r.next) * t +
+                               3.0 * (-r.prev + 3.0 * r.p0 - 3.0 * r.p1 + r.next) * t2);
+            dvec3 across = glm::normalize(glm::cross(p, tan) + dvec3(1e-12));
+            return glm::normalize(p + across * (bends->at(bends->off, q) * fade / radius));
         };
-        // Width varies along the river (continuous across segments: keyed on the
-        // distance in channel widths).
-        auto widthAt = [&](double t) {
-            double w = lerpd(r.w0, r.w1, t);
-            double u = lerpd(r.u0, r.u1, t);
-            return (float)(w * (1.0 + 0.18 * std::sin(u / 7.0) + 0.08 * std::sin(u / 2.3 + 1.7)));
+        // Width varies along the river, irregularly and on many scales (continuous across
+        // segments: keyed on the distance in channel widths): narrows, long wide reaches,
+        // pools; a little more in the bends than between them.
+        auto widthAt = [&](double q) {
+            double w = lerpd(r.w0, r.w1, q), u = lerpd(r.u0, r.u1, q);
+            double v = 0.3 * wander(u / 85.0, 0x61u) + 0.27 * wander(u / 23.0, 0x62u) + 0.2 * wander(u / 7.0, 0x63u) + 0.1 * wander(u / 2.3, 0x64u);
+            if (bends) v += 0.2 * fade * (bends->at(bends->sharp, q) - 0.4);
+            return (float)(w * std::exp(v));
         };
         dvec3 prevP = curve(0.0);
         for (int k = 1; k <= nsub; k++) {
@@ -445,7 +554,7 @@ void PlanetMacro::chunkRivers(int face, double a0, double a1, double b0, double 
                 float wa = widthAt(t0), wb = widthAt(t);
                 g.a = vec4(vec3(prevP - c), wa);
                 g.b = vec4(vec3(p - c), wb);
-                g.lv = vec4(r.levelAt(t0), r.levelAt(t), (float)lerpd(r.u0, r.u1, t0),
+                g.lv = vec4(r.levelAt(valleyAt(t0)), r.levelAt(valleyAt(t)), (float)lerpd(r.u0, r.u1, t0),
                             (float)lerpd(r.u0, r.u1, t));
                 g.ex = vec4((float)lerpd(r.band0, r.band1, t0), (float)lerpd(r.band0, r.band1, t), (float)r.kind,
                             k == nsub ? r.sink : 0.0f);
@@ -514,10 +623,11 @@ static void fitRiverLevels(PlanetMacro& m) {
         sh::computeOctaves(d, o);
         macro = m0.x;
         water = m.hasSea ? 0.0f : -1e6f;
-        if (m0.z > 0.5f) water = std::max(water, m0.y);
         float h = m0.x + sh::surfaceRelief(o, m.shape, m0.x, m1.z, m1.y, 0.0f, kEnd, texel, valley, (float)smoothstepd(0.3, 0.7, m2.x), m2.z, m2.w).x;
         if (m.shape.craterDensity > 0) h += sh::craterHeight(o, m.shape, sh::craterStart(m.shape), kEnd, texel).x;
-        return h;
+        vec2 lake = sh::lakeShore(o, m.shape, h, water, m0.z, m0.w);
+        water = lake.y;
+        return lake.x;
     };
     // Branches of deltas in the sea or a lake keep the levels they were built with.
     auto fits = [&](const RiverSeg& r) { return r.kind != RIVER_DELTA || r.band0 <= 0.0f; };
@@ -1435,12 +1545,13 @@ std::shared_ptr<PlanetMacro> generatePlanetMacro(const Body& b, const std::atomi
                 // Meander wavelength ~12 channel widths; bends are larger on gentle
                 // lowland slopes than on steep upland ones.
                 double w = std::max(0.5 * (s.w0 + s.w1), 10.0);
-                double lambda = std::max(12.0 * w, 120.0);
+                Rng mr(s.seed ^ 0x3ea7ull);
+                // (Along the channel; no two rivers keep to quite the same.)
+                double lambda = std::max(13.0 * w, 120.0) * std::exp(mr.range(-0.3, 0.35));
                 s.halfWaves = std::max(1, (int)std::lround(2.0 * L / lambda));
                 double slope = s.l0 > -1e5f ? std::max(s.l0 - s.l1, 0.0f) / std::max(L, 1.0) : 1e-3;
-                Rng mr(s.seed ^ 0x3ea7ull);
                 double sinuosity = std::clamp(1.0 - std::log10(std::max(slope, 1e-6) * 1e4) * 0.35, 0.15, 1.2);
-                s.meander = (float)(w * (1.2 + 1.6 * mr.uniform()) * sinuosity);
+                s.winding = (float)(1.05 * std::sqrt(sinuosity));
                 // Keep the bend direction going across segment ends.
                 s.side = u ? u->side * ((u->halfWaves & 1) ? -1.0f : 1.0f) : (mr.uniform() < 0.5 ? -1.0f : 1.0f);
                 // Estuary: the channel widens into a funnel over its last ~25 widths.
@@ -1493,14 +1604,25 @@ std::shared_ptr<PlanetMacro> generatePlanetMacro(const Body& b, const std::atomi
     m->d0.assign((size_t)6 * S * S * 4, 0.0f);
     m->d1.assign((size_t)6 * S * S * 4, 0.0f);
     m->d2.assign((size_t)6 * S * S * 4, 0.0f);
-    float maxFlow = 1;
-    for (float x : flow) maxFlow = std::max(maxFlow, x);
+    std::vector<float> lakeLevel(C, -1e30f);
+    for (int i = 0; i < C; i++)
+        if (lake[i] > 0.0f) lakeLevel[i] = water[i];
+    for (int it = 0; it < 5; it++) {
+        std::vector<float> next = lakeLevel;
+        for (int i = 0; i < C; i++) {
+            if (lakeLevel[i] > -1e29f) continue;
+            for (int k = 0; k < 8; k++) next[i] = std::max(next[i], lakeLevel[nb[(size_t)i * 8 + k]]);
+        }
+        lakeLevel.swap(next);
+    }
+    for (int i = 0; i < C; i++)
+        if (lakeLevel[i] < -1e29f) lakeLevel[i] = h[i];
     auto put = [&](int f, int x, int y, int i) {
         size_t k = m->idx(f, x, y) * 4;
         m->d0[k + 0] = h[i];
         m->d0[k + 1] = water[i];
         m->d0[k + 2] = lake[i];
-        m->d0[k + 3] = std::log1p(flow[i]) / std::log1p(maxFlow);
+        m->d0[k + 3] = lakeLevel[i];
         float extra = F[i].extra;
         if (earthlike) extra = sediment[i];
         m->d1[k + 0] = temp[i];
@@ -1678,7 +1800,7 @@ std::shared_ptr<PlanetMacro> generatePlanetMacro(const Body& b, const std::atomi
                 s.u1 = uAt[j];
                 double wm = std::max(0.5 * (s.w0 + s.w1), 5.0);
                 s.halfWaves = std::max(1, (int)std::lround(2.0 * len / std::max(12.0 * wm, 120.0)));
-                s.meander = (float)(wm * S.meanderK * fr.range(0.8, 1.4));
+                s.winding = (float)(S.meanderK * fr.range(0.6, 1.1));
                 s.side = fr.chance(0.5) ? 1.0f : -1.0f;
                 s.kind = kind;
                 s.band0 = band[pj];
@@ -1882,7 +2004,7 @@ std::shared_ptr<PlanetMacro> generatePlanetMacro(const Body& b, const std::atomi
                     u = ws.u1;
                     double wm = std::max(0.5 * (ws.w0 + ws.w1), 5.0);
                     ws.halfWaves = std::max(1, (int)std::lround(2.0 * len / std::max(12.0 * wm, 120.0)));
-                    ws.meander = (float)(wm * 0.8);
+                    ws.winding = 0.6f;
                     ws.side = er.chance(0.5) ? 1.0f : -1.0f;
                     ws.kind = RIVER_DRY;
                     ws.seed = (uint32_t)hashCombine(ms.seed, (uint64_t)(i + 77));
@@ -1895,6 +2017,10 @@ std::shared_ptr<PlanetMacro> generatePlanetMacro(const Body& b, const std::atomi
     // Drop the reaches that ended up under water.
     m->rivers.erase(std::remove_if(m->rivers.begin(), m->rivers.end(), [](const RiverSeg& r) { return r.kind < 0; }), m->rivers.end());
 
+    JobSystem::get().parallelFor((int)m->rivers.size(), [&](int i) {
+        RiverSeg& r = m->rivers[i];
+        r.meander = RiverBends(r, std::acos(std::clamp(glm::dot(r.p0, r.p1), -1.0, 1.0)) * b.radius).far;
+    });
     fitRiverLevels(*m);
 
     // ---------------- River bins ----------------

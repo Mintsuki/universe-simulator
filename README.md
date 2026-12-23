@@ -305,6 +305,8 @@ flicker FRAMES LABEL [MAP.png]                      (does the picture hold still
 seams I [N]               (do the terrain chunks on screen meet along their edges?)
 riverlevels I [SAMPLES]   (does the water of the rivers stand above the land beside it?)
 validate I                (is the terrain on screen the same as the CPU computes?)
+groundmap I LAT LON KM FILE.png                     (the ground there from above; explains its
+                           sharpest jumps in the log)
 ```
 
 `shot` writes PNG, or uncompressed PPM when the name ends in `.ppm` (handy for

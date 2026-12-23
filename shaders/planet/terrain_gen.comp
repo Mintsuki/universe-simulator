@@ -49,7 +49,8 @@ uniform int uRiverCount;
 uniform float uTexelM;     // chunk texel size in metres
 uniform int uGenDebug;
 
-const int PAD = 2;
+const int PAD = 4;           // PlanetMacro::PAD
+uniform vec3 uFaces[18];     // normal, tangent and bitangent of each cube face
 
 vec3 gOff;
 
@@ -66,25 +67,48 @@ vec4 bsw(float t) {
     return vec4(1.0 - 3.0 * t + 3.0 * t2 - t3, 4.0 - 6.0 * t2 + 3.0 * t3, 1.0 + 3.0 * t + 3.0 * t2 - 3.0 * t3, t3) / 6.0;
 }
 
-void macroSample(vec2 ab, out vec4 m0, out vec4 m1, out vec4 m2) {
+// Adds one face's maps at ab, times w0.
+void macroFace(int face, vec2 ab, float w0, inout vec4 m0, inout vec4 m1, inout vec4 m2) {
     vec2 x = (ab + 1.0) * 0.5 * float(uMacroN) - 0.5;
     vec2 ixf = floor(x);
     vec2 f = x - ixf;
     ivec2 ix = ivec2(ixf);
     vec4 wx = bsw(f.x), wy = bsw(f.y);
-    m0 = vec4(0.0);
-    m1 = vec4(0.0);
-    m2 = vec4(0.0);
     int S = uMacroN + 2 * PAD;
     for (int j = 0; j < 4; j++) {
         for (int i = 0; i < 4; i++) {
             ivec2 tc = clamp(ix + ivec2(i - 1, j - 1) + PAD, ivec2(0), ivec2(S - 1));
-            float w = wx[i] * wy[j];
-            m0 += w * texelFetch(uMacro0, ivec3(tc, uFace), 0);
-            m1 += w * texelFetch(uMacro1, ivec3(tc, uFace), 0);
-            m2 += w * texelFetch(uMacro2, ivec3(tc, uFace), 0);
+            float w = wx[i] * wy[j] * w0;
+            m0 += w * texelFetch(uMacro0, ivec3(tc, face), 0);
+            m1 += w * texelFetch(uMacro1, ivec3(tc, face), 0);
+            m2 += w * texelFetch(uMacro2, ivec3(tc, face), 0);
         }
     }
+}
+
+// The maps at a point of this chunk's face (ab) in direction d. The cells of two faces do not
+// line up across their common edge, so near one the faces blend, half and half on the edge
+// itself: both come to the same there, and no step is left (PlanetMacro::sample does the same).
+void macroSample(vec2 ab, vec3 d, out vec4 m0, out vec4 m1, out vec4 m2) {
+    m0 = m1 = m2 = vec4(0.0);
+    float m = 3.0 / float(uMacroN); // a cell and a half
+    vec2 e = smoothstep(vec2(-m), vec2(m), 1.0 - abs(ab));
+    float all = e.x * e.y;
+    if (all > 0.0) macroFace(uFace, ab, all, m0, m1, m2);
+    if (all >= 1.0) return;
+    for (int f = 0; f < 6; f++) {
+        float c = dot(d, uFaces[f * 3]);
+        if (f == uFace || c < 0.3) continue;
+        vec2 q = atan(vec2(dot(d, uFaces[f * 3 + 1]), dot(d, uFaces[f * 3 + 2])) / c) * (4.0 / PI);
+        vec2 g = smoothstep(vec2(-m), vec2(m), 1.0 - abs(q));
+        float w = g.x * g.y;
+        if (w <= 0.0) continue;
+        macroFace(f, q, w, m0, m1, m2);
+        all += w;
+    }
+    m0 /= all;
+    m1 /= all;
+    m2 /= all;
 }
 
 void main() {
@@ -105,7 +129,7 @@ void main() {
     }
 
     vec4 m0, m1, m2;
-    macroSample(ab, m0, m1, m2);
+    macroSample(ab, normalize(uDir0 + gOff), m0, m1, m2);
     PlanetShape P;
     P.radius = uRadius;
     P.mountainHeight = uMountainHeight;
@@ -140,7 +164,9 @@ void main() {
     h += cr.x;
 
     float water = uLiquid != 0 ? 0.0 : -1e6;
-    if (m0.z > 0.5) water = max(water, m0.y);
+    vec2 lake = lakeShore(P, h, water, m0.z, m0.w);
+    h = lake.x;
+    water = lake.y;
 
     vec4 carved = riverCarve(h, water, m0.x, river, rel.w, uLiquid != 0, pondMask(P, uTexelM), uTexelM);
     h = carved.x;

@@ -2009,6 +2009,59 @@ void App::runScript() {
                     LOGI("lodcheck macro %.0f rough %.2f: %s", a.x, b.z, line.c_str());
                 }
             }
+        } else if (cmd == "groundmap") {
+            // groundmap <body> <lat> <lon> <width km> <picture>: the ground there from above, as the CPU
+            // computes it; logs its sharpest jumps and what they are made of
+            int i;
+            double lat, lon, km;
+            std::string path;
+            ss >> i >> lat >> lon >> km >> path;
+            const PlanetMacro* m = world_->system ? systemRenderer_->planets()->macro(world_->system->bodies[i].id) : nullptr;
+            if (m) {
+                const int N = 240;
+                const double R = m->shape.radius, step = km * 1000.0 / N / R;
+                lat *= PI / 180.0;
+                lon *= PI / 180.0;
+                dvec3 c(std::cos(lat) * std::cos(lon), std::cos(lat) * std::sin(lon), std::sin(lat)), e = glm::normalize(glm::cross(dvec3(0, 0, 1), c)), n = glm::cross(c, e);
+                std::vector<float> h((size_t)N * N), w((size_t)N * N);
+                auto dir = [&](int x, int y) { return glm::normalize(c + e * ((x - N / 2) * step) + n * ((N / 2 - y) * step)); };
+                for (int y = 0; y < N; y++)
+                    for (int x = 0; x < N; x++) {
+                        double wl;
+                        h[(size_t)y * N + x] = (float)m->height(dir(x, y), &wl);
+                        w[(size_t)y * N + x] = (float)wl;
+                    }
+                std::vector<uint8_t> px((size_t)N * N * 3);
+                struct Jump {
+                    float d;
+                    int x, y, dx, dy;
+                };
+                std::vector<Jump> jumps;
+                for (int y = 1; y + 1 < N; y++)
+                    for (int x = 1; x + 1 < N; x++) {
+                        size_t k = (size_t)y * N + x;
+                        for (int s = 0; s < 2; s++) {
+                            // (The step here against those on both sides of it: slopes do not count.)
+                            size_t o = s ? N : 1;
+                            if (s ? y + 2 >= N : x + 2 >= N) continue;
+                            float d = std::abs(h[k + o] - h[k]) - std::max(std::abs(h[k] - h[k - o]), std::abs(h[k + 2 * o] - h[k + o]));
+                            if (d > 0.5f) jumps.push_back({d, x, y, s ? 0 : 1, s});
+                        }
+                        float light = std::clamp(0.7f + (h[k - 1] - h[k + 1] + h[k - N] - h[k + N]) * 0.5f / (float)(step * R), 0.25f, 1.2f), t = std::clamp(std::max(h[k], 0.0f) / 150.0f, 0.0f, 1.0f);
+                        vec3 col = h[k] < w[k] ? glm::mix(vec3(0.35f, 0.65f, 0.8f), vec3(0.05f, 0.15f, 0.4f), std::clamp((w[k] - h[k]) / 40.0f, 0.0f, 1.0f)) : glm::mix(vec3(0.35f, 0.55f, 0.3f), vec3(0.75f, 0.68f, 0.5f), t) * light;
+                        for (int q = 0; q < 3; q++) px[k * 3 + q] = (uint8_t)(std::clamp(col[q], 0.0f, 1.0f) * 255.0f);
+                    }
+                stbi_write_png(path.c_str(), N, N, 3, px.data(), N * 3);
+                std::sort(jumps.begin(), jumps.end(), [](const Jump& a, const Jump& b) { return a.d > b.d; });
+                LOGI("saved %s: %zu jumps", path.c_str(), jumps.size());
+                for (size_t k = 0, shown = 0; k < jumps.size() && shown < 3; k += std::max<size_t>(jumps.size() / 40, 1), shown++) {
+                    const Jump& j = jumps[k];
+                    dvec3 a = dir(j.x, j.y), b = dir(j.x + j.dx, j.y + j.dy);
+                    LOGI("  jump of %.1f m at pixel %d %d", j.d, j.x, j.y);
+                    LOGI("    here:  %s", m->explain(a).c_str());
+                    LOGI("    there: %s", m->explain(b).c_str());
+                }
+            }
         } else if (cmd == "noon") {
             // noon <body> <lat> <lon>: move time on to when the sun stands highest there
             int i;
@@ -2035,9 +2088,9 @@ void App::runScript() {
             if (world_->system) systemRenderer_->planets()->checkSeams(world_->system->bodies[i], show);
         } else if (cmd == "riverlevels") {
             // riverlevels <body> [samples]: does the water of the rivers stand above the land beside it?
-            int i, count = 3000;
+            int i, count = 800;
             ss >> i;
-            if (!(ss >> count)) count = 3000;
+            if (!(ss >> count)) count = 800;
             const PlanetMacro* m = world_->system ? systemRenderer_->planets()->macro(world_->system->bodies[i].id) : nullptr;
             if (m && !m->rivers.empty()) {
                 const double R = m->shape.radius;
@@ -2089,6 +2142,36 @@ void App::runScript() {
                 }
                 LOGI("riverlevels: %d places; land within 1 km lower than the water by 0.3/1/3/10/30 m: %d %d %d %d %d; right at the bank: %d %d %d %d %d", n, over[0], over[1],
                      over[2], over[3], over[4], overEdge[0], overEdge[1], overEdge[2], overEdge[3], overEdge[4]);
+                {
+                    // Along lines across the lakes: where the water ends, does land rise there?
+                    int shores = 0, walls = 0;
+                    double worst = 0.0;
+                    dvec3 worstAt(0, 0, 1);
+                    Rng g(77);
+                    for (int tries = 0, lines = 0; tries < 60000 && lines < 80; tries++) {
+                        dvec3 p = glm::normalize(dvec3(g.range(-1, 1), g.range(-1, 1), g.range(-1, 1))), e = glm::normalize(glm::cross(p, dvec3(g.range(-1, 1), g.range(-1, 1), g.range(-1, 1))));
+                        vec4 a, b;
+                        m->sample(p, a, b);
+                        if (a.z < 0.1f || a.z > 0.6f || a.x < 0.0f) continue;
+                        lines++;
+                        double lastW = -1e9, lastH = 0.0;
+                        for (int k = -150; k <= 150; k++) {
+                            dvec3 d = glm::normalize(p + e * (k * 200.0 / R));
+                            double w, h = m->height(d, &w, 0.0f, 99, false);
+                            if (k > -150 && (h < w) != (lastH < lastW)) {
+                                // (Between two looks 200 m apart, the land may slope a little.)
+                                double water = std::max(h < w ? w : -1e9, lastH < lastW ? lastW : -1e9), land = h < w ? lastH : h;
+                                shores++;
+                                if (water - land > 5.0) walls++;
+                                if (water - land > worst) worst = water - land, worstAt = d;
+                            }
+                            lastW = w;
+                            lastH = h;
+                        }
+                    }
+                    LOGI("  shores of lakes: %d looked at, %d end in a wall, at worst %.1f m at lat %.4f lon %.4f", shores, walls, worst, std::asin(worstAt.z) * 180.0 / PI,
+                         std::atan2(worstAt.y, worstAt.x) * 180.0 / PI);
+                }
                 std::sort(depth.begin(), depth.end());
                 if (n) LOGI("  valley depth: 10%% %.0f m, half %.0f m, 90%% %.0f m, deepest %.0f m", depth[n / 10], depth[n / 2], depth[n * 9 / 10], depth[n - 1]);
                 std::sort(bad.begin(), bad.end(), [](const Bad& a, const Bad& b) { return a.edge > b.edge; });

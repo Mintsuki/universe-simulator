@@ -354,13 +354,47 @@ vec4 surfaceRelief(PlanetShape P, float elev, float rough, float moist, float sa
     h *= 1.0f - panFlat;
     // On worlds with seas, keep land above water: hollows may dip to 30% of the
     // macro elevation, so the coastlines and drainage of the macro map hold.
-    if (liquidWorld && elev > 0.0f) {
-        // Smooth floor: unchanged above lo + k, easing onto lo below it.
-        float lo = -0.7f * elev, k = 15.0f;
+    if (liquidWorld && elev > -300.0f) {
+        // Smooth floor: unchanged above lo + k, easing onto lo below it. Off the coast it
+        // sinks away quickly, but not at once: the shore would be a cliff wherever a hollow
+        // meets the line where the macro elevation is zero.
+        float lo = elev > 0.0f ? -0.7f * elev : 9.0f * elev, k = 15.0f;
         float d = h - lo;
         h = lo + (d > k ? d : k * exp(d / k - 1.0f));
     }
     return vec4(h, max(pl.y, tAmt * 0.5f), v.y, pl.z);
+}
+
+// ---- Lakes. The macro map knows them only by its cells (some 30 km): mask is their share
+// around a point, level the water level of the lake nearest to it. The shore is where the
+// ground rises through that level; where it does not by itself, it is raised to, gently,
+// as the mask runs out (else the water would end in a wall). Returns (height, water level).
+vec2 lakeShore(PlanetShape P, float h, float water, float mask, float level) {
+    if (mask <= 0.0f || level < -1e5f) return vec2(h, water);
+    // Bays and headlands: the mask alone would draw every lake as a smooth oval.
+    int k = int(log2(P.radius / 24000.0f));
+    OctPt o0 = octavePoint(k);
+    OctPt o1 = octavePoint(k + 1);
+    OctPt o2 = octavePoint(k + 3);
+    OctPt o3 = octavePoint(k + 5);
+    float ragged = 0.26f * gnoise(o0.base, o0.p, mod289f(P.seed + 751.0f)) + 0.17f * gnoise(o1.base, o1.p, mod289f(P.seed + 752.0f)) +
+                   0.09f * gnoise(o2.base, o2.p, mod289f(P.seed + 753.0f)) + 0.04f * gnoise(o3.base, o3.p, mod289f(P.seed + 754.0f));
+    mask = max(mask + ragged * smoothstep(0.02f, 0.2f, mask) * (1.0f - smoothstep(0.4f, 0.6f, mask)), 0.001f);
+    float lowest;
+    if (mask > 0.5f) lowest = level - 60.0f - 2000.0f * (mask - 0.5f);
+    else {
+        float out01 = 1.0f - smoothstep(0.0f, 0.22f, mask);
+        lowest = level + mix(4.0f, -60.0f, smoothstep(0.3f, 0.5f, mask)) - 900.0f * out01 * out01 / max(1.02f - out01, 0.02f);
+    }
+    // No hills in the middle of it: rivers find water there.
+    float highest = level + mix(90.0f, -5.0f, smoothstep(0.18f, 0.42f, mask)) + 4000.0f * max(0.18f - mask, 0.0f) / max(mask, 0.004f);
+    float up = highest - h;
+    h = highest - 0.5f * (0.93f * up + 1.07f * sqrt(up * up + 60.0f));
+    // (Soft limits: no crease along the shore; and beyond them a little of the relief
+    // is left, turned over, so that the land is not ironed flat.)
+    float d = h - lowest;
+    h = lowest + 0.5f * (0.93f * d + 1.07f * sqrt(d * d + 60.0f));
+    return vec2(h, mask > 0.24f ? max(water, level) : water);
 }
 
 // ---- Rivers (segments from PlanetMacro::chunkRivers, offsets from a reference

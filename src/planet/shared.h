@@ -49,6 +49,7 @@ vec2 riverValley(const RiverHit& best);
 // (height, water level, wetness, surface class)
 vec4 riverCarve(float h, float water, float macroElev, const RiverHit& best, float plateauFrac, bool liquid, float pond,
                 float texelM);
+vec2 lakeShore(const OctaveSet& o, const Shape& s, float h, float water, float mask, float level);
 float riverBandScale(const OctaveSet& o, const Shape& s);
 float pondMask(const OctaveSet& o, const Shape& s, float texelM);
 float duneHeight(const OctaveSet& o, const Shape& s, int kStart, int kEnd, float sandiness);

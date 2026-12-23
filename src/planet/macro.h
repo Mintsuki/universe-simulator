@@ -20,9 +20,10 @@ struct RiverSeg {
     float s0 = 0, s1 = 0;// distance along the river from its source (m)
     float u0 = 0, u1 = 0;// the same in channel widths (integral of ds / width): smooth
                          // coordinates for features scaled to the river's size
-    float meander = 0;   // meander amplitude (m)
-    int halfWaves = 1;   // meander half-waves along the segment (offset 0 at both ends)
+    float winding = 0.7f;// how far bends typically turn off the way of the valley (rad)
+    int halfWaves = 1;   // bends along the segment (it starts and ends on the valley's line)
     float side = 1;      // which way the first bend goes (carries on downstream)
+    float meander = 0;   // farthest it strays from that line (m)
     float band0 = 0, band1 = 0; // half-width (m) of the land a delta distributary builds,
                          // or of the wetland an inland delta floods, at the ends
     int kind = 0;        // RiverKind
@@ -78,7 +79,7 @@ struct GpuRiverSeg {     // std430 layout used by the chunk generator
 
 class PlanetMacro {
 public:
-    static constexpr int PAD = 2;
+    static constexpr int PAD = 4;
     static constexpr int NB = 48; // river bins per face side
     int N = 256;
     int S = 260;
@@ -89,7 +90,7 @@ public:
     float minSurf = 0;     // lowest rendered surface: max(ground, water), before detail
     sh::Shape shape;
     // Interleaved RGBA, (6 * S * S) texels each, with PAD texels of border per face.
-    std::vector<float> d0; // elevation, water level, lake mask, river flow
+    std::vector<float> d0; // elevation, water level, lake mask, level of the nearest lake
     std::vector<float> d1; // temperature C, moisture, roughness, extra
     std::vector<float> d2; // salt (brine lakes, salt pans), marsh, karst, country along rivers
     std::vector<RiverSeg> rivers;
@@ -142,6 +143,8 @@ public:
     }
     double height(const dvec3& dir, double* water = nullptr, float texelM = 0.0f, int kLimit = 99, bool rivers = true,
                   float* surfClass = nullptr) const;
+    // The parts height() at a point is made of, in words (for finding out why it jumps).
+    std::string explain(const dvec3& dir) const;
     // River sub-segments relevant to a chunk, as offsets from centerDir.
     // subdivChunk: chunk size (m) whose meander subdivision to use; < 0: this region's.
     void chunkRivers(int face, double a0, double a1, double b0, double b1, double texelM, const dvec3& centerDir,
