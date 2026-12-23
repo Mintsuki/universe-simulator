@@ -1,0 +1,73 @@
+// What the land around the camera does to clouds and fog, a kilometre to the
+// texel (see orography.glsl): slopes facing the wind, lees and standing waves
+// behind ridges, caps on summits, breezes along shores, and fog in the valleys.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(rgba16f, binding = 0) uniform writeonly image2D oOro;
+
+uniform sampler2D uMap;        // r: ground or water level (m above datum), g: 1 on water
+uniform samplerCube uElevCube; // ground level for the cloud base
+uniform int uSize;
+uniform float uHalfM;          // half width (m)
+uniform float uHalf;           // the same over the planet's radius
+uniform vec3 uN, uE1, uE2;
+uniform vec2 uDir;             // where the wind goes, along uE1 and uE2
+uniform float uU;              // its speed at the height of the clouds (m/s)
+uniform float uBaseMin;        // lowest cloud base (m above datum)
+uniform float uHumid;          // relative humidity
+uniform float uBreeze;         // 1 on a warm afternoon .. -1 at night
+uniform float uFogLand, uFogSea;
+
+float level(vec2 uv, float lod) { return textureLod(uMap, uv, lod).r; }
+
+void main() {
+    ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+    if (id.x >= uSize || id.y >= uSize) return;
+    vec2 uv = (vec2(id) + 0.5) / float(uSize);
+    vec2 perM = uDir * 0.5 / uHalfM;
+    float h0 = level(uv, 1.0), mean = level(uv, 5.0);
+    float force = smoothstep(2.0, 9.0, uU);
+    float asc = 0.0, desc = 0.0, wave = 0.0;
+    // Air swings on behind a ridge like a spring, once every 2 pi U / N (N, how
+    // stiffly it is layered, about 0.012 per second).
+    float k = 0.012 / clamp(uU, 9.0, 30.0);
+    for (int i = 1; i <= 40; i++) {
+        float x = float(i) * 1000.0;
+        float h = level(uv - perM * x, 1.0);
+        asc = max(asc, (h0 - h) * exp(-x / 28000.0));
+        desc = max(desc, (h - h0) * exp(-x / 32000.0));
+        wave -= (h - mean) * sin(k * x) * exp(-x / 20000.0) * k * 1000.0;
+    }
+    float lee = smoothstep(200.0, 1000.0, desc) * force * smoothstep(1.0, 0.75, uHumid);
+    float wet = smoothstep(0.4, 0.78, uHumid);
+    float more = smoothstep(150.0, 900.0, asc) * force * 0.65 * (1.0 - lee);
+    // Air pushed over a summit that reaches the level where it condenses: a cap.
+    vec2 q = uv * 2.0 - 1.0;
+    float base = max(uBaseMin, textureLod(uElevCube, normalize(uN + (uE1 * q.x + uE2 * q.y) * uHalf), 0.0).r + 700.0);
+    float top = level(uv, 0.0);
+    more = max(more, smoothstep(-450.0, 200.0, top - base) * smoothstep(150.0, 600.0, top - mean) * (0.3 + 0.5 * force)) * wet;
+    // By day the shore draws in air from the water: cumulus lines up a way inland and
+    // the sky over the water clears. By night it is the other way round.
+    float wHere = textureLod(uMap, uv, 2.5).g, wNear = textureLod(uMap, uv, 5.0).g;
+    float shore = clamp(wNear * (1.0 - wNear) * 4.0, 0.0, 1.0);
+    float breeze = shore * mix(0.35, -0.55, wHere) * uBreeze * wet;
+    // Cold air drains into the valleys at night and fog fills them. (The floor: a
+    // soft minimum of the land around.)
+    float sw = 0.0, sh = 0.0;
+    for (int y = -4; y <= 4; y++)
+        for (int x = -4; x <= 4; x++) {
+            float h = level(uv + vec2(x, y) * 1.6 / float(uSize), 1.0);
+            float w = exp(clamp((h0 - h) / 90.0, -40.0, 40.0));
+            sw += w;
+            sh += w * (h - h0);
+        }
+    float floorH = h0 + sh / sw, depth = mean - floorH;
+    float fogTop = floorH + clamp(depth * 0.4, 45.0, 190.0);
+    float fog = uFogLand * (0.12 + 0.88 * smoothstep(40.0, 260.0, depth));
+    // Fog that comes with warm air over cold water rolls some way ashore.
+    float sea = uFogSea * smoothstep(0.1, 0.5, textureLod(uMap, uv, 3.0).g);
+    if (sea > fog) {
+        fog = sea;
+        fogTop = min(h0, floorH + 60.0) + 150.0;
+    }
+    imageStore(oOro, id, vec4(clamp(more - lee + breeze, -1.0, 1.0), clamp(wave / 260.0, -1.0, 1.0) * force, fogTop, fog));
+}

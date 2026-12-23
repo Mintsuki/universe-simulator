@@ -79,13 +79,24 @@ public:
     std::vector<RiverSeg> rivers;
     std::vector<RiverMouth> mouths;
     std::vector<std::vector<uint32_t>> bins; // [face * NB * NB]
-    // Ground (or sea) level for weather: 6 GL cube faces of ELEV_N^2, metres, the
-    // coarse relief max-filtered and smoothed, so cloud bases can follow highlands.
-    static constexpr int ELEV_N = 128;
+    // Ground level for the cloud base: 6 GL cube faces of ELEV_N^2, metres. The
+    // level of the land for a hundred kilometres around, so that plateaus lift the
+    // clouds while peaks stand up into them; higher over dry country, where air
+    // must rise farther before it condenses.
+    static constexpr int ELEV_N = 256;
     std::vector<float> elevCube;
     float elevMax = 0;
-    // That map at a direction (nearest texel).
+    // What the wind meets, on the same faces: mean ground or sea level (m), climate
+    // moisture (0..1), temperature (C), and how far peaks stand above the mean (m).
+    std::vector<vec4> reliefCube;
+    // Seas and lakes, on the same faces: how much of the texel is water, and the
+    // yearly mean temperature of that water (C), with the warm and cold currents
+    // along the coasts.
+    std::vector<vec2> seaCube;
+    // Those maps at a direction.
     float weatherGround(const dvec3& dir) const;
+    vec4 relief(const dvec3& dir) const;
+    vec2 sea(const dvec3& dir) const;
     // Radius of the cloud base above a direction: the set height, or ~700 m above
     // high ground.
     double cloudBaseR(const dvec3& dir, double radius, double cloudHeight) const {

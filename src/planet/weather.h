@@ -4,8 +4,11 @@
 #pragma once
 
 #include "core/math.h"
+#include <memory>
 
 struct Body;
+class StarSystem;
+class PlanetMacro;
 
 namespace weather {
 
@@ -19,10 +22,32 @@ struct Cyclone {
     float radius;   // angular e-folding radius (rad)
     float twist;    // signed rotation (rad) of the cloud pattern at the centre
     float vmax;     // peak wind speed (m/s)
+    float strength; // 0..~1.2: how well the sea has fed it so far (already in vmax)
 };
 
-// The storm systems of one epoch (epochs are k or k + 0.5).
-void cyclones(const Body& b, double epoch, Cyclone out[CYCLONES]);
+// The seasons, from the tilt of the axis and the orbit: how far temperatures
+// stand from their yearly mean, by latitude (south pole to north pole). Land
+// follows the sun within weeks and swings widely, lakes lag behind, and the sea
+// takes months and hardly changes.
+constexpr int SEASON_N = 33;
+struct Season {
+    vec4 t[SEASON_N]{};      // C: land, sea, lakes; and the trend of the land (-1 cooling .. 1 warming)
+    double tilt = 0;         // obliquity to the orbit (rad)
+    double declination = 0;  // latitude the sun stands over (rad)
+    double airDecl = 0;      // the same as the air has followed it (rad)
+    double phase = 0;        // 0 northern spring equinox, 0.25 summer solstice, ...
+    double year = 0;         // s
+    vec4 at(double lat) const;
+};
+Season season(const StarSystem& sys, int index);
+
+// Tells the model what lies under the weather of a body (its climate and seas).
+void setSurface(uint64_t body, std::shared_ptr<const PlanetMacro> macro, const Season& season);
+
+// The storm systems of one epoch (epochs are k or k + 0.5) at time t. Tropical
+// storms grow over warm seas (above 26 C) and die over land and cold water;
+// the depressions of the middle latitudes are deeper in winter and over water.
+void cyclones(const Body& b, double epoch, double t, Cyclone out[CYCLONES]);
 
 // Zonal angular speed (rad/s) at a latitude: easterly trades, westerlies,
 // polar easterlies.
@@ -46,7 +71,9 @@ struct VortexOdds {
 };
 struct Site {
     float cover = 0, type = 0, precip = 0, storm = 0; // weather map
-    float tempC = 15, rough = 0.2f;
+    float tempC = 15, rough = 0.2f; // (of the air)
+    float humidity = 0.7f;
+    float waterC = 15;    // of the water, where there is any
     double latitude = 0;  // rad
     double sunUp = 0;     // sine of the sun's elevation
     bool water = false;

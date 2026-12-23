@@ -849,7 +849,8 @@ void App::drawUi() {
                 const auto& wx = systemRenderer_->planets()->localWeather();
                 if (wx.body == b.id) {
                     static const char* compass[8] = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"};
-                    const char* sky = wx.w.w > 0.5f ? "thunderstorm"
+                    const char* sky = wx.fog > 0.35 && wx.w.w < 0.5f ? "fog"
+                                      : wx.w.w > 0.5f ? "thunderstorm"
                                       : wx.w.z > 0.35f ? (wx.snow ? "snow" : "rain")
                                       : wx.w.z > 0.08f ? (wx.snow ? "light snow" : "showers")
                                       : wx.w.x > 0.75f ? "overcast"
@@ -860,6 +861,25 @@ void App::drawUi() {
                     const char* fluid = b.type == BodyType::Titan && wx.w.z > 0.08f && !wx.snow ? "methane " : "";
                     ImGui::Text("Weather: %s%s, %.0f C, wind %.0f m/s from %s", fluid, sky, wx.groundTempC, wx.windSpeed,
                                 compass[(int)std::lround(wx.windFromDeg / 45.0) % 8]);
+                    if (b.surf.liquid == 1 && b.type != BodyType::Desert) {
+                        std::string water = wx.water > -1e8 ? wx.waterC <= (wx.water > 1.0 ? 0.3 : -1.5) ? ", ice on the water" : ", water " + std::to_string((int)std::lround(wx.waterC)) + " C" : "";
+                        ImGui::Text("Humidity %.0f%%%s", wx.humidity * 100.0, water.c_str());
+                        // Where the air comes from, when it matters.
+                        const char* why = wx.sink > 500.0 && wx.humidity < 0.55 ? "Foehn: air sinking off the mountains, warm and dry"
+                                          : wx.lift > 400.0 && wx.w.x > 0.45f  ? (wx.snow ? "Air rising over the mountains: cloud and snow" : "Air rising over the mountains: cloud and rain")
+                                          : wx.heat > 0.9 && wx.w.x > 0.3f     ? "Cold air over warmer water: showers"
+                                          : wx.chill > 0.9 && wx.w.x > 0.3f    ? "Warm air over cold water: low cloud and fog"
+                                                                               : nullptr;
+                        if (why) ImGui::TextColored(ImVec4(0.7f, 0.85f, 1.0f, 1.0f), "%s", why);
+                    }
+                    if (const weather::Season* se = systemRenderer_->planets()->season(b.id); se && se->tilt > 0.03 && se->year > 0) {
+                        dvec3 camB = glm::normalize(glm::inverse(b.orientation(world_->simTime)) * (cam_.pos - sys.bodyPos(bi)));
+                        double ph = std::fmod(se->phase + (camB.z < 0 ? 0.5 : 0.0), 1.0) * 4.0;
+                        static const char* names4[4] = {"spring", "summer", "autumn", "winter"};
+                        double part = ph - std::floor(ph);
+                        ImGui::Text("Season: %s%s, %+.0f C (year of %.0f days)", part < 0.33 ? "early " : part > 0.67 ? "late " : "", names4[(int)ph % 4],
+                                    se->at(std::asin(camB.z)).x, se->year / 86400.0);
+                    }
                     std::string names = systemRenderer_->planets()->cloudNames(b);
                     if (!names.empty()) ImGui::Text("Clouds: %s", names.c_str());
                     if (wx.hail > 0.05f) ImGui::Text("Hail, stones of %.0f mm", wx.hailMm);
@@ -1929,6 +1949,166 @@ void App::runScript() {
                 script_.push_front("wait 14"); // for the new weather map
                 script_.push_front("advance 7200");
             } else if (!found) LOGW("findtwister: none");
+        } else if (cmd == "season") {
+            // season <body> <phase>: go on to that time of the year (0 northern spring, 0.25 summer, 0.5 autumn, 0.75 winter)
+            int i;
+            double phase;
+            ss >> i >> phase;
+            weather::Season se = weather::season(*world_->system, i);
+            double left = std::fmod(phase - se.phase + 2.0, 1.0);
+            if (se.year <= 0 || left < 0.004 || left > 0.985) LOGI("season: tilt %.1f deg, year %.1f days, now at %.2f", se.tilt * 180.0 / PI, se.year / 86400.0, se.phase);
+            else {
+                // (A few weeks a frame: the bodies are moved in small steps, only so many at a time.)
+                world_->simTime += std::min(left * se.year, 20.0 * 86400.0);
+                std::ostringstream o;
+                o << "season " << i << " " << phase;
+                script_.push_front(o.str());
+                scriptWait_ = 1;
+            }
+        } else if (cmd == "airstats") {
+            // airstats <body>: how the weather differs with what the air has crossed (checks the model)
+            int i;
+            ss >> i;
+            const Body& b = world_->system->bodies[i];
+            PlanetRenderer* pr = systemRenderer_->planets();
+            const PlanetMacro* mac = pr->macro(b.id);
+            std::vector<vec3> dirs;
+            for (int y = 0; y < 180; y++) {
+                double la = (y + 0.5 - 90.0) * PI / 180.0;
+                int n = std::max((int)(360.0 * std::cos(la)), 1);
+                for (int x = 0; x < n; x++) {
+                    double lo = 2.0 * PI * x / n;
+                    dirs.push_back(vec3((float)(std::cos(la) * std::cos(lo)), (float)(std::cos(la) * std::sin(lo)), (float)std::sin(la)));
+                }
+            }
+            std::vector<vec4> w, hi;
+            std::vector<PlanetRenderer::AirProbe> air;
+            if (!mac || !pr->probeWeather(b, dirs, w, &hi, &air)) LOGW("airstats: no weather yet");
+            else {
+                struct Bin { const char* name; int n = 0; double cover = 0, type = 0, rain = 0, storm = 0, rh = 0, T = 0; };
+                Bin bins[] = {{"all land"}, {"land, air risen > 500 m"}, {"land, air sunk > 500 m"}, {"land, neither"}, {"all sea"}, {"sea above 26 C"}, {"sea 10..26 C"}, {"sea below 10 C"},
+                              {"sea, colder air above"}, {"sea, warmer air above"}};
+                for (size_t k = 0; k < dirs.size(); k++) {
+                    const auto& a = air[k];
+                    auto add = [&](int j) {
+                        Bin& q = bins[j];
+                        q.n++, q.cover += w[k].x, q.type += w[k].y, q.rain += w[k].z, q.storm += w[k].w, q.rh += a.air.y, q.T += a.air.x;
+                    };
+                    if (a.air.z < 0.5f) {
+                        add(0);
+                        add(a.past.x > 500 && a.past.y < 200 ? 1 : a.past.y > 500 && a.past.x < 200 ? 2 : 3);
+                    } else {
+                        add(4);
+                        add(a.air.w > 26 ? 5 : a.air.w > 10 ? 6 : 7);
+                        if (a.past.z > 0.6f) add(8);
+                        if (a.past.w > 0.6f) add(9);
+                    }
+                }
+                for (Bin& q : bins)
+                    if (q.n) LOGI("airstats %-24s %6d places: cover %.2f, type %.2f, rain %.3f, thunder %.3f, humidity %.0f%%, air %.1f C", q.name, q.n, q.cover / q.n, q.type / q.n,
+                                  q.rain / q.n, q.storm / q.n, 100.0 * q.rh / q.n, q.T / q.n);
+                double ea, eb, wa, fa, fb;
+                weather::epochs(world_->simTime, ea, eb, wa, fa, fb);
+                for (int set = 0; set < 2; set++) {
+                    weather::Cyclone cs[weather::CYCLONES];
+                    weather::cyclones(b, set ? eb : ea, world_->simTime, cs);
+                    for (int k = 0; k < weather::CYCLONES; k++) {
+                        double la = std::asin(cs[k].center.z), an = weather::zonalOmega(b, la) * (set ? fb : fa) * weather::PERIOD;
+                        dvec3 c(cs[k].center);
+                        dvec3 now(c.x * std::cos(an) - c.y * std::sin(an), c.x * std::sin(an) + c.y * std::cos(an), c.z);
+                        vec2 sea = mac->sea(now);
+                        LOGI("airstats %s at lat %.0f lon %.0f: strength %.2f, winds %.0f m/s, %.0f%% water of %.1f C", k >= 5 ? "tropical storm" : "depression", la * 180.0 / PI,
+                             std::atan2(now.y, now.x) * 180.0 / PI, cs[k].strength, cs[k].vmax, sea.x * 100.0, sea.y);
+                    }
+                }
+                if (const weather::Season* se = pr->season(b.id))
+                    for (int d = -75; d <= 75; d += 25) {
+                        vec4 a = se->at(d * PI / 180.0);
+                        LOGI("airstats season at lat %d: land %+.1f C, sea %+.1f C, lakes %+.1f C, trend %+.2f", d, a.x, a.y, a.z, a.w);
+                    }
+            }
+        } else if (cmd == "oroview") {
+            // oroview <body> <windward|lee|fog|peak|lake|woods> <distance m> <altitude m> <pitch>: high mountains in the wind, seen from
+            // the side the wind comes from or goes to; or a valley at sunrise; or a summit in the clouds
+            int i;
+            std::string kind;
+            double dist, alt, pitch;
+            ss >> i >> kind >> dist >> alt >> pitch;
+            const Body& b = world_->system->bodies[i];
+            PlanetRenderer* pr = systemRenderer_->planets();
+            const PlanetMacro* mac = pr->macro(b.id);
+            dvec3 sun;
+            world_->system->irradiance(b.pos, &sun);
+            dquat q = b.orientation(world_->simTime);
+            dvec3 sunB = glm::normalize(glm::inverse(q) * sun);
+            std::vector<vec3> dirs;
+            for (int k = 0; k < 40000; k++) {
+                double z = 1.0 - 2.0 * (k + 0.5) / 40000.0, a = k * 2.399963, c = std::sqrt(1.0 - z * z);
+                dvec3 d(c * std::cos(a), c * std::sin(a), z);
+                double up = glm::dot(d, sunB);
+                dvec3 later(sunB.x * std::cos(0.05) + sunB.y * std::sin(0.05), -sunB.x * std::sin(0.05) + sunB.y * std::cos(0.05), sunB.z); // (it goes west)
+                bool ok = kind == "fog" ? up > 0.1 && up < 0.2 && glm::dot(d, later) > up : up > 0.35;
+                if (ok && std::abs(z) < 0.93) dirs.push_back(vec3(d));
+            }
+            std::vector<vec4> w;
+            std::vector<PlanetRenderer::AirProbe> air;
+            if (mac && kind == "woods") {
+                // Wooded hills of the northern middle latitudes, the same whatever the time, at noon.
+                double best = -1e9;
+                dvec3 at(0, 0, 1);
+                for (int k = 0; k < 40000; k++) {
+                    double z = 1.0 - 2.0 * (k + 0.5) / 40000.0, a = k * 2.399963, c = std::sqrt(1.0 - z * z);
+                    if (z < 0.5 || z > 0.85) continue;
+                    dvec3 d(c * std::cos(a), c * std::sin(a), z);
+                    vec4 r = mac->relief(d);
+                    double s = r.x > 80.0f && mac->sea(d).x < 0.1f ? r.y - std::abs(r.z - 7.5) * 0.12 + std::min(r.w / 800.0, 1.0) : -1e8;
+                    if (s > best) best = s, at = d;
+                }
+                double ahead = std::atan2(sunB.y, sunB.x) - std::atan2(at.y, at.x);
+                world_->simTime += std::fmod(ahead / (2.0 * PI) + 2.05, 1.0) * std::abs(b.rotPeriod);
+                vec4 r = mac->relief(at), se = pr->season(b.id)->at(std::asin(at.z));
+                LOGI("oroview woods: lat %.1f lon %.1f, mean %.1f C, now %+.1f C (trend %+.2f), moisture %.2f", std::asin(at.z) * 180.0 / PI, std::atan2(at.y, at.x) * 180.0 / PI, r.z, se.x, se.w, r.y);
+                std::ostringstream o;
+                o << "surface " << i << " " << alt << " " << std::asin(at.z) * 180.0 / PI << " " << std::atan2(at.y, at.x) * 180.0 / PI << " " << pitch;
+                script_.push_front(o.str());
+            } else if (!mac || !pr->probeWeather(b, dirs, w, nullptr, &air)) LOGW("oroview: no weather yet");
+            else {
+                double best = -1e9;
+                size_t at = 0;
+                for (size_t k = 0; k < dirs.size(); k++) {
+                    vec4 r = mac->relief(dvec3(dirs[k]));
+                    if (kind != "lake" && (r.x < 100.0f || air[k].air.z > 0.3f)) continue;
+                    double relief = std::min(r.w / 1200.0, 1.5) + std::min(r.x / 2500.0, 1.0), rh = air[k].air.y, U = glm::length(weather::wind(b, dvec3(dirs[k]), world_->simTime, 1.0));
+                    double s = kind == "fog"    ? relief + 1.5 * smoothstepd(0.5, 0.75, rh) - 3.5 * w[k].x - 0.5 * std::max(U - 3.0, 0.0) + (air[k].air.x > -5.0f ? 0.5 : 0.0)
+                               : kind == "lake" ? (air[k].air.z > 0.2f && r.x > 5.0f ? air[k].past.z + air[k].air.z : -1e8)
+                               : kind == "lee"  ? air[k].past.y / 1000.0 + relief * 0.3 + std::min(U / 15.0, 1.0)
+                                                : air[k].past.x / 1000.0 + relief * 0.5 + 1.5 * smoothstepd(0.5, 0.8, rh) + std::min(U / 15.0, 1.0);
+                    if (s > best) best = s, at = k;
+                }
+                // The highest ground around there.
+                dvec3 c(dirs[at]), top = c, e1 = glm::normalize(glm::cross(dvec3(0, 0, 1), c)), e2 = glm::cross(c, e1);
+                double hTop = -1e9;
+                for (int y = -20; y <= 20; y++)
+                    for (int x = -20; x <= 20; x++) {
+                        dvec3 d = glm::normalize(c + (e1 * (double)x + e2 * (double)y) * (2000.0 / b.radius));
+                        double wl, h = mac->height(d, &wl, 0.0f, 99, false);
+                        if (kind == "fog" ? -h > hTop && wl < h : h > hTop) hTop = kind == "fog" ? -h : h, top = d;
+                    }
+                dvec3 wd = weather::wind(b, top, world_->simTime, 1.0), side = glm::normalize(wd - top * glm::dot(wd, top));
+                if (kind == "fog") { // look towards the light
+                    side = -glm::normalize(sunB - top * glm::dot(sunB, top));
+                } else if (kind == "windward" || kind == "peak") side = -side;
+                dvec3 pos = glm::normalize(top + side * (dist / b.radius)), look = glm::normalize(top - pos * glm::dot(top, pos));
+                if (dist < 1.0) look = side;
+                double ground = std::max(systemRenderer_->surfaceHeight(*world_, i, pos), 0.0);
+                LOGI("oroview %s: summit or valley at %.0f m, camera ground at %.0f m, cloud base %.0f m, air risen %.0f sunk %.0f m, humidity %.0f%%, cover %.2f, wind %.0f m/s", kind.c_str(),
+                     std::abs(hTop), ground, mac->cloudBaseR(top, b.radius, b.atm.cloudHeight) - b.radius, air[at].past.x, air[at].past.y, air[at].air.y * 100.0, w[at].x, glm::length(wd));
+                dvec3 up = q * pos;
+                cam_.pos = world_->system->bodyPos(i) + up * (b.radius + ground + alt);
+                double p = pitch * PI / 180.0;
+                lookAt(q * look * std::cos(p) + up * std::sin(p), &up);
+                attachToBody(i);
+            }
         } else if (cmd == "findsnow") {
             // findsnow <body> <altitude m> <pitch> [tries]: let the weather move on, 4 hours at a time, until
             // it snows on frozen land in daylight, and stand there
@@ -1951,11 +2131,14 @@ void App::runScript() {
             std::vector<vec4> w;
             double best = 0;
             dvec3 at(0, 0, 1);
-            if (mac && systemRenderer_->planets()->probeWeather(b, dirs, w))
+            std::vector<PlanetRenderer::AirProbe> air;
+            if (mac && systemRenderer_->planets()->probeWeather(b, dirs, w, nullptr, &air))
                 for (size_t k = 0; k < w.size(); k++) {
                     vec4 m0, m1;
                     mac->sample(dvec3(dirs[k]), m0, m1);
-                    if (m0.x < 30.0f || m1.x > -1.5f) continue;
+                    // (Cold now, air and ground, whatever the yearly mean.)
+                    const weather::Season* se = systemRenderer_->planets()->season(b.id);
+                    if (m0.x < 30.0f || air[k].air.x > -2.0f || (se && m1.x + se->at(std::asin(dirs[k].z)).x > -2.0f)) continue;
                     double s = w[k].z + m1.z * 0.3; // hills make a better view
                     if (w[k].z > 0.4 && s > best) { best = s; at = dvec3(dirs[k]); }
                 }

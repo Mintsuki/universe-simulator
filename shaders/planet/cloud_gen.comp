@@ -5,7 +5,9 @@
 //   r: high ice cloud, g: its kind (0 cirrus .. 0.5 cirrostratus .. 1 cirrocumulus),
 //   b: middle cloud, a: its kind (0 altostratus .. 1 altocumulus).
 // Zonal winds shear the patterns (flow-map blending keeps them bounded),
-// cyclones spin up in mid latitudes and tropical storms near the equator.
+// cyclones spin up in mid latitudes and tropical storms near the equator, and
+// mountains lift the air that crosses them: cloud and rain on the windward side,
+// clear skies in the lee.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(rgba8, binding = 0) uniform writeonly imageCube oClouds;
 layout(rgba8, binding = 1) uniform writeonly imageCube oHigh;
@@ -17,20 +19,14 @@ uniform int uSize;
 uniform float uTime;      // seconds
 uniform float uCover;
 uniform float uStorm;
-uniform float uWind;
 uniform float uSeed;
 uniform int uOpaque;
 uniform sampler3D uNoise3D;
-// Storm systems of the two blended epochs (from src/planet/weather.cpp, which
-// also derives the wind from them): xyz centre in the epoch's advected frame,
-// w angular radius; and the signed twist of the cloud pattern.
-uniform vec4 uCyc[14];
-uniform float uCycTwist[14];
 uniform float uEpochA, uEpochB; // epoch ids (wrapped) for the pattern noise
-uniform float uFa, uFb, uWa;    // advection phases and the first epoch's weight
+uniform float uBandShift;       // the weather belts follow the sun with the seasons (rad)
 
 const float PI = 3.14159265358979;
-const float PERIOD = 3.0 * 86400.0;
+#include "planet/airmass.glsl"
 
 vec3 cubeDir(int face, vec2 uv) {
     if (face == 0) return vec3(1.0, -uv.y, -uv.x);
@@ -52,21 +48,8 @@ float fbm(vec3 p) {
     return s;
 }
 
-vec3 rotZ(vec3 p, float a) {
-    float c = cos(a), s = sin(a);
-    return vec3(c * p.x - s * p.y, s * p.x + c * p.y, p.z);
-}
-
 vec3 rotAxis(vec3 p, vec3 k, float a) {
     return p * cos(a) + cross(k, p) * sin(a) + k * dot(k, p) * (1.0 - cos(a));
-}
-
-
-float zonalSpeed(float lat) {
-    // Smooth profile: easterly trades at the equator, westerlies near 45
-    // degrees, polar easterlies. Discontinuities here would tear the clouds.
-    float s = 0.25 - 0.55 * cos(4.0 * lat);
-    return s * uWind * 4e-6;
 }
 
 vec4 gHigh = vec4(0.0); // the second map, for the last weather() call
@@ -81,15 +64,17 @@ vec4 weather(vec3 d, float epoch, int set) {
         float twist = uCycTwist[set * 7 + i];
         float dist = acos(clamp(dot(p, cy.xyz), -1.0, 1.0));
         float ang = twist * exp(-dist / cy.w);
-        storminess += abs(ang) * (i >= 5 ? 0.6 : 0.35);
+        storminess += abs(ang) * (i >= 5 ? 0.6 : 0.35) * uCycV[set * 7 + i].y;
         p = rotAxis(p, cy.xyz, ang);
     }
     vec3 q = p * 3.0 + vec3(uSeed, epoch * 7.31, 0.0);
     vec3 w = vec3(fbm(q + 11.0), fbm(q + 23.0), fbm(q + 37.0));
     float n = fbm(q * 1.4 + w * 1.8);
     // Climate bands: wet ITCZ, dry subtropics, stormy mid latitudes.
-    float al = abs(lat);
-    float band = 0.55 + 0.45 * cos(lat * 6.0);
+    // (They move with the sun over the year: rainy and dry seasons.)
+    float latS = lat - uBandShift * (1.0 - smoothstep(0.9, 1.3, abs(lat)));
+    float al = abs(latS);
+    float band = 0.55 + 0.45 * cos(latS * 6.0);
     band = mix(band, 0.7, smoothstep(1.2, 1.5, al));
     float cover = clamp(uCover * (0.55 + 0.75 * band), 0.0, 0.98);
     float cov = smoothstep(1.0 - cover - 0.12, 1.0 - cover + 0.2, n * 1.15);
@@ -131,7 +116,8 @@ vec4 weather(vec3 d, float epoch, int set) {
     } else if (uWorld == 3) {
         // Methane convection breaks out in summer storms near the poles and along
         // the equator; between them, only thin haze.
-        float where_ = max(smoothstep(0.9, 1.25, al), 1.0 - smoothstep(0.05, 0.25, al));
+        // (Around the pole that has summer.)
+        float where_ = max(smoothstep(0.9, 1.25, abs(lat)) * smoothstep(-0.05, 0.12, uBandShift * sign(lat) + 0.04), 1.0 - smoothstep(0.05, 0.25, al));
         cov *= 0.25 + 0.75 * where_;
         type = clamp(type + 0.35 * where_, 0.0, 1.0) * smoothstep(0.3, 0.7, cov);
         precip *= where_;
@@ -140,6 +126,64 @@ vec4 weather(vec3 d, float epoch, int set) {
         gHigh.b *= 0.4;
     }
     return vec4(cov, type, precip, lightning);
+}
+
+// What the air arriving at d (see airmass.glsl) does to the weather v and to the
+// clouds above it, hi.
+void applyAir(vec3 d, inout vec4 v, inout vec4 hi) {
+    Air a = airAt(d);
+    float rise = smoothstep(150.0, 1000.0, a.lift) * a.force;
+    float lee = smoothstep(150.0, 1100.0, a.sink) * a.force * (1.0 - 0.7 * rise);
+    if (uWorld == 1 || uWorld == 2) {
+        // Dry worlds: ice clouds trail off the great volcanoes, and that is all.
+        hi.r = max(hi.r, uWorld == 1 ? 0.75 * smoothstep(1500.0, 5000.0, a.lift) * a.force : 0.0);
+        return;
+    }
+    // Dry air has clear skies, damp air cloudy ones.
+    float arid = smoothstep(0.52, 0.2, a.rh), damp = smoothstep(0.35, 0.7, a.rh);
+    v.r *= 1.0 - 0.75 * arid;
+    v.b *= 1.0 - 0.92 * arid;
+    v.a *= 1.0 - 0.85 * arid;
+    hi.b *= 1.0 - 0.6 * arid;
+    v.r = 1.0 - (1.0 - v.r) * (1.0 - 0.25 * smoothstep(0.78, 0.97, a.rh));
+    // Warm seas feed tall clouds, cold ones only flat ones.
+    float warmSea = a.water * smoothstep(24.0, 29.0, a.Tw), coldSea = uWorld == 0 ? a.water * smoothstep(16.0, 5.0, a.Tw) : 0.0;
+    v.g = clamp(v.g + 0.16 * warmSea * smoothstep(0.35, 0.7, v.r), 0.0, 1.0) * (1.0 - 0.35 * coldSea * (1.0 - rise));
+    // Forced up the slopes.
+    float cloud = rise * damp;
+    v.r = 1.0 - (1.0 - v.r) * (1.0 - 0.88 * cloud);
+    v.g = max(v.g, 0.36 * cloud) + 0.2 * cloud * smoothstep(0.35, 0.7, v.g);
+    float pour = smoothstep(0.015, 0.14, a.fell * min(length(a.wind) / 10.0, 1.6)) * a.force;
+    v.b = max(v.b, 0.85 * pour * smoothstep(0.35, 0.75, v.r));
+    // Sinking behind them: the rain shadow, and the foehn's clear sky.
+    v.r *= 1.0 - 0.85 * lee;
+    v.g *= 1.0 - 0.5 * lee;
+    v.b *= 1.0 - 0.93 * lee;
+    v.a *= 1.0 - 0.8 * lee;
+    // Streaks of ice blown off the crests, and standing waves behind.
+    hi.r = max(hi.r, 0.5 * smoothstep(700.0, 2200.0, a.sink + a.lift) * a.force * damp);
+    hi.b = max(hi.b, 0.35 * smoothstep(400.0, 1500.0, a.sink) * a.force * damp);
+    // Showers bred by water warmer than the air (off great lakes in the cold season,
+    // behind cold fronts at sea), and the grey sheets over water that is colder.
+    float brew = smoothstep(0.35, 2.0, a.heat) * smoothstep(0.45, 0.75, a.rh) * (1.0 - lee);
+    v.r = max(v.r, 0.62 * brew);
+    v.g = max(v.g, 0.62 * brew);
+    v.b = max(v.b, 0.75 * smoothstep(0.45, 1.0, brew));
+    float sheet = smoothstep(0.35, 1.8, a.chill) * smoothstep(0.6, 0.85, a.rh) * (1.0 - rise);
+    v.r = max(v.r, 0.82 * sheet);
+    v.g = mix(v.g, 0.05, 0.85 * sheet);
+    v.b *= 1.0 - 0.8 * sheet;
+    v.a *= 1.0 - sheet;
+    // On warm afternoons the land heats the air above it, mountains first: cumulus
+    // grows over them, and into thunderstorms where it is damp enough.
+    float relief = smoothstep(300.0, 1500.0, a.ground.r * 0.5 + a.ground.a);
+    float sunny = (1.0 - a.water) * smoothstep(0.3, 0.85, dot(d, uSunLagB)) * smoothstep(4.0, 20.0, a.T) * smoothstep(0.38, 0.7, a.rh) * (1.0 - lee);
+    float heat = sunny * (0.25 + 0.75 * relief);
+    v.r = max(v.r, 0.55 * heat);
+    float grown = clamp(v.g + 0.42 * heat, 0.0, 1.0);
+    v.a = max(v.a, smoothstep(0.78, 0.95, grown) * smoothstep(0.6, 0.9, v.r) * heat);
+    v.b = max(v.b, smoothstep(0.62, 0.85, grown) * smoothstep(0.45, 0.7, v.r) * heat * 0.8);
+    v.g = max(v.g, grown * smoothstep(0.0, 0.2, heat));
 }
 
 void main() {
@@ -169,6 +213,7 @@ void main() {
         vec4 vb = weather(normalize(rotZ(d, -sp * uFb * PERIOD)), uEpochB, 1);
         v = va * uWa + vb * (1.0 - uWa);
         high += gHigh * (1.0 - uWa);
+        if (uHasRelief == 1) applyAir(d, v, high);
     }
     imageStore(oClouds, ivec3(id, uFace), v);
     imageStore(oHigh, ivec3(id, uFace), high);

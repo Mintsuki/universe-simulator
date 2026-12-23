@@ -10,6 +10,8 @@ uniform float uCloudThick;
 uniform samplerCube uElevCube; // ground level for the weather (m)
 uniform float uWeatherTexelM; // weather map texel size on the ground (m)
 
+#include "planet/orography.glsl"
+
 float remap(float v, float lo, float hi, float nlo, float nhi) {
     return nlo + (v - lo) / max(hi - lo, 1e-5) * (nhi - nlo);
 }
@@ -21,6 +23,12 @@ float gRain = 0.0; // precipitation at the last density sample
 // Cloud base above a direction: the set height, or ~700 m above high ground.
 float cloudBase(vec3 dirB) {
     return uCloudR + max(textureLod(uElevCube, dirB, 0.0).r + 700.0 - (uCloudR - uAtmR), 0.0);
+}
+
+// The weather at a direction, with what the land around the camera makes of it.
+vec4 weatherAt(vec3 dirB) {
+    vec4 W = textureLod(uWeather, dirB, max(log2(gFoot / uWeatherTexelM), 0.0));
+    return uOroOn == 1 ? oroWeather(W, oroAt(dirB)) : W;
 }
 
 vec4 gW = vec4(0.0);  // weather and cloud base at the last density sample
@@ -105,7 +113,7 @@ float cloudDensity(vec3 pb, float r, float detail) {
     gBase = cloudBase(pb / r);
     float hf = (r - gBase) / uCloudThick;
     if (hf <= 0.0 || hf >= 1.0) return 0.0;
-    gW = textureLod(uWeather, pb / r, max(log2(gFoot / uWeatherTexelM), 0.0));
+    gW = weatherAt(pb / r);
     gRain = gW.b;
     return cloudShape(pb, r, gW, gBase, detail);
 }

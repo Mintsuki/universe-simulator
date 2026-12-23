@@ -7,6 +7,7 @@ uniform samplerCube uHigh;   // r high amount, g its kind, b middle amount, a it
 uniform int uHasHigh;
 uniform vec2 uHighR;         // radii of the middle and high layers (m)
 uniform float uWindStrong;   // 0..1: enough wind over the mountains for standing waves
+#include "planet/orography.glsl"
 
 float hcNoise(vec3 p, float period, float foot) { return textureLod(uNoise3D, p / period, max(log2(foot * 128.0 / period), 0.0)).r; }
 float hcNoiseG(vec3 p, float period, float foot) { return textureLod(uNoise3D, p / period, max(log2(foot * 128.0 / period), 0.0)).g; }
@@ -37,7 +38,12 @@ vec4 highCloud(int k, vec3 pw, float t, vec3 rd) {
         // Lens clouds: smooth almonds in stacks that stay put in the waves behind
         // mountains, long across the (mostly east-west) wind.
         float lens = 0.0, lensH = 0.0;
-        if (uHasElev == 1 && uWindStrong > 0.15 && textureLod(uElevCube, up, 1.0).r > 1200.0) {
+        if (uOroOn == 1 && dot(up, uOroN) > cos(uOroHalf * 0.8)) {
+            // Near the camera, the waves of the very ridges there: a lens on every crest.
+            float crest = oroAt(up).g * (0.8 + (hcNoise(pb, 21500.0, foot) - 0.5));
+            lensH = smoothstep(0.3, 0.95, crest) * uWindStrong * smoothstep(0.04, 0.2, amt + 0.12);
+            lens = smoothstep(0.0, 0.3, lensH) * 0.95;
+        } else if (uHasElev == 1 && uWindStrong > 0.15 && textureLod(uElevCube, up, 1.0).r > 900.0) {
             float lat = asin(clamp(up.z, -1.0, 1.0)), lon = atan(up.y, up.x);
             const float NS = 26000.0, EW = 15000.0;
             float row = floor(lat * uAtmR / NS);
@@ -101,7 +107,7 @@ vec4 highCloud(int k, vec3 pw, float t, vec3 rd) {
         if (ice > 0.01 && cosT > 0.85) {
             float ang = acos(clamp(cosT, -1.0, 1.0)) * 57.2958;
             vec3 ring = exp(-pow((vec3(ang) - vec3(21.7, 22.1, 22.6)) / vec3(0.55, 0.65, 0.95), vec3(2.0)));
-            ring += vec3(0.25) * smoothstep(22.0, 23.5, ang) * exp(-max(ang - 23.0, 0.0) * 0.22);
+            ring += vec3(0.25) * smoothstep(22.0, 23.5, ang) * exp(-max(ang - 23.0, 0.0) * 0.22) * smoothstep(31.5, 26.0, ang);
             vec3 upW = normalize(pw);
             float same = exp(-pow((asin(clamp(dot(rd, upW), -1.0, 1.0)) - asin(clamp(dot(uSunDir, upW), -1.0, 1.0))) * 57.2958 / 0.8, 2.0));
             vec3 dog = exp(-pow((vec3(ang) - vec3(22.2, 22.8, 23.6)) / vec3(0.6, 0.7, 1.3), vec3(2.0))) * same * smoothstep(0.75, 0.3, mu) * 4.0;

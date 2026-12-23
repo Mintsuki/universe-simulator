@@ -131,7 +131,10 @@ vec2 rainRings(vec2 uv, float rate) {
     return g;
 }
 
-vec3 landAlbedo(float temp, float moist, float extra, float crater, float wet, float sand, float slope, float h,
+#include "planet/season.glsl"
+
+// tS: temperature of the season; season: seasonAt() there.
+vec3 landAlbedo(float temp, float tS, vec4 season, float moist, float extra, float crater, float wet, float sand, float slope, float h,
                 float rough, vec3 np, float dist, vec3 up, vec3 pa, float steep, float volc, float cls, vec4 zn) {
     float n1 = dnoise(np, 64.0), n2 = dnoise(np, 16.0), n3 = dnoise(np, 4.0);
     float fine = mix(0.5, n3, 1.0 - smoothstep(300.0, 1500.0, dist));
@@ -159,6 +162,19 @@ vec3 landAlbedo(float temp, float moist, float extra, float crater, float wet, f
             vec3 grass = mix(uVeg * 1.6 + vec3(0.05, 0.04, 0.0), vec3(0.42, 0.38, 0.18), smoothstep(0.5, 0.25, moist) * 0.7);
             vec3 trees = mix(uVeg * 0.85, uVeg * vec3(0.6, 0.8, 0.75), boreal);
             trees = mix(trees, uVeg * vec3(0.8, 1.05, 0.7), tropical);
+            // The seasons: woods that turn and shed their leaves between the evergreen
+            // ones of the cold north and of the tropics; grass that bleaches in winter,
+            // or in the dry season where it never gets cold.
+            float leafy = (1.0 - boreal) * (1.0 - tropical);
+            float autumn = smoothstep(13.0, 8.5, tS) * smoothstep(-2.0, 4.0, tS) * smoothstep(-0.04, -0.3, season.w);
+            float bare = smoothstep(7.5, 2.0, tS) * (1.0 - autumn);
+            vec3 turned = mix(uVeg * vec3(2.6, 1.35, 0.5), uVeg * vec3(2.2, 0.6, 0.45), clamp(0.5 + patchV * 1.2 + zn.g * 0.8, 0.0, 1.0));
+            trees = mix(trees, turned, autumn * leafy * 0.85);
+            trees = mix(trees, vec3(0.17, 0.145, 0.12), bare * leafy * 0.8);
+            float fresh = smoothstep(0.12, 0.45, season.w) * smoothstep(4.0, 9.0, tS) * smoothstep(19.0, 13.0, tS);
+            grass = mix(grass, grass * vec3(0.92, 1.25, 0.8), fresh);
+            float parched = smoothstep(-0.6, -4.0, season.x) * smoothstep(17.0, 21.0, temp) * smoothstep(0.85, 0.5, moist);
+            grass = mix(grass, vec3(0.36, 0.31, 0.17), max(smoothstep(8.0, 0.0, tS) * 0.75, parched * 0.65));
             vec3 vc = mix(grass, trees, forest);
             vc *= 0.8 + var * 0.6 + patchV * 0.3;
             vec3 tundra = mix(uRock * 0.9, vec3(0.35, 0.33, 0.25), 0.5);
@@ -234,7 +250,7 @@ vec3 landAlbedo(float temp, float moist, float extra, float crater, float wet, f
     if (uType == 5) snowLine = -70.0 + uIceCap * 40.0 + var * 10.0;
     // (Only where it can snow: not on airless rock or in methane weather.)
     if (uType == 3 || uType == 4 || uType == 5) {
-        float snow = smoothstep(snowLine + 1.0, snowLine - 3.0, temp) * (1.0 - smoothstep(0.45, 0.75, slope));
+        float snow = smoothstep(snowLine + 1.0, snowLine - 3.0, tS) * (1.0 - smoothstep(0.45, 0.75, slope));
         c = mix(c, uIce * (0.95 + var * 0.1), snow);
     }
     // Everyday unevenness, a little in hue as well.
@@ -271,6 +287,10 @@ void main() {
 
     float depth = water - h;
     bool isWater = depth > 0.0 && uLiquid != 0 && vSkirt < 0.5;
+    // Now, as against the yearly mean. (Lakes follow the seasons sooner than the
+    // sea, the land soonest.)
+    vec4 season = seasonAt(asin(clamp(up.z, -1.0, 1.0)));
+    float tS = temp + (isWater ? (water > 1.0 ? season.z : season.y) : season.x * 0.9);
     float riverFoam = 0.0;
 
     // Material decisions use the geometric slope; bumps only affect lighting.
@@ -375,7 +395,7 @@ void main() {
             Nw = normalize(up + (w - up * dot(w, up)) * 0.25 * wf * (1.0 + 2.0 * riverFoam));
         }
         // Rain pocks the water: rings close by, a matt grey sheen farther off.
-        float pocked = uLiquid == 3 ? 0.0 : max(rainWet * step(0.0, temp), 0.0);
+        float pocked = uLiquid == 3 ? 0.0 : max(rainWet * step(0.0, tS), 0.0);
         if (uRain > 0.0 && uLiquid != 3 && dist < 70.0) {
             vec2 g = rainRings(vec2(dot(np, uRipE1), dot(np, uRipE2)), 0.25 + 0.7 * uRain) * (1.0 - smoothstep(25.0, 70.0, dist)) * min(uRain * 2.0, 1.0);
             Nw = normalize(Nw + (uRipE1 * g.x + uRipE2 * g.y) * 0.55);
@@ -392,7 +412,7 @@ void main() {
         } else if (uLiquid == 1 && cls < -0.3) {
             base = mix(base, vec3(0.05, 0.05, 0.025), smoothstep(0.3, 0.8, -cls) * 0.7); // tea-coloured marsh pools
         }
-        float ice = (uLiquid == 1 || uLiquid == 2) ? smoothstep(-1.0, -4.0, temp) : 0.0;
+        float ice = (uLiquid == 1 || uLiquid == 2) ? smoothstep(-1.0, -4.0, tS) : 0.0;
         if (uLiquid == 3) {
             // Molten rock: rafts of dark crust, glowing in the gaps between them and
             // where the convection below keeps the surface open.
@@ -428,12 +448,12 @@ void main() {
             color = mix(color, iceC / PI * E * max(dot(up, L), 0.0) + iceC * amb, ice);
         }
     } else {
-        vec3 alb = landAlbedo(temp, moist, extra, crater, wet, sand, slope, h, rough, np, dist, up, posAbs, steep, volc, cls, zn);
+        vec3 alb = landAlbedo(temp, tS, season, moist, extra, crater, wet, sand, slope, h, rough, np, dist, up, posAbs, steep, volc, cls, zn);
         // Wet soil near rivers, and anything rained on, is darker.
         alb *= (1.0 - 0.25 * wet * float(uLiquid == 1)) * (1.0 - 0.35 * rainWet);
-        if (rainWet > 0.0 && temp < 1.5 && uType != 11) {
+        if (rainWet > 0.0 && tS < 1.5 && uType != 11) {
             // Fresh snow: settles first in hollows and on the level.
-            float fresh = smoothstep(1.5, -1.5, temp) * smoothstep(0.15, 0.75, rainWet + (dnoise(np, 4.0) - 0.5) * 0.5 + (dnoise(np, 32.0) - 0.5) * 0.4) * (1.0 - smoothstep(0.25, 0.6, slope));
+            float fresh = smoothstep(1.5, -1.5, tS) * smoothstep(0.15, 0.75, rainWet + (dnoise(np, 4.0) - 0.5) * 0.5 + (dnoise(np, 32.0) - 0.5) * 0.4) * (1.0 - smoothstep(0.25, 0.6, slope));
             alb = mix(alb, uIce * 0.95, fresh * 0.92);
         }
         if (uHailCover > 0.0 && dist < 3000.0) {
@@ -476,7 +496,7 @@ void main() {
         vec3 dc = vec3(0.0);
         if (uDebug == 1) dc = mix(vec3(0.6, 0.3, 0.1), vec3(0.1, 0.4, 1.0), moist);
         else if (uDebug == 2) dc = mix(vec3(0.1, 0.2, 1.0), vec3(1.0, 0.2, 0.05), clamp((temp + 30.0) / 70.0, 0.0, 1.0));
-        else if (uDebug == 3) dc = isWater ? vec3(0.0, 0.1, 0.4) : landAlbedo(temp, moist, extra, crater, wet, sand, slope, h, rough, np, dist, up, posAbs, steep, volc, cls, zn);
+        else if (uDebug == 3) dc = isWater ? vec3(0.0, 0.1, 0.4) : landAlbedo(temp, tS, season, moist, extra, crater, wet, sand, slope, h, rough, np, dist, up, posAbs, steep, volc, cls, zn);
         else if (uDebug == 4) dc = N * 0.5 + 0.5;
         else if (uDebug == 5) dc = isWater ? vec3(0.0, 0.0, 0.3) : vec3(fract(h / 500.0), clamp(h / 5000.0, 0.0, 1.0), wet);
         else if (uDebug == 6) {

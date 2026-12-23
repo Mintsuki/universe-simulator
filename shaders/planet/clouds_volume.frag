@@ -66,7 +66,7 @@ float precipDensity(vec3 pb, float r) {
     if (below <= 0.0) return 0.0;
     vec3 up = pb / r;
     vec3 src = pb + up * below - uRainWindB * (below / uRainFall);
-    vec4 W = textureLod(uWeather, normalize(src), max(log2(gFoot / uWeatherTexelM), 0.0));
+    vec4 W = weatherAt(normalize(src));
     gPrecipCover = W.r;
     float p = W.b;
     if (p < 0.03) return 0.0;
@@ -85,6 +85,64 @@ float precipDensity(vec3 pb, float r) {
 }
 
 #include "planet/tornado.glsl"
+
+uniform int uFogOn;
+uniform vec2 uFogBand;   // lowest and highest it can lie (m above datum)
+
+// Fog in the valleys and over cold water (see orography.comp): light and
+// transmittance along the ray, and its distance.
+vec4 marchFog(vec3 ro, vec3 rd, float tStop, mat3 toBody, float jitter, out float dist) {
+    dist = 1e30;
+    float R0 = uAtmR + uFogBand.x, R1 = uAtmR + uFogBand.y;
+    vec2 hi = sphereHit(ro, rd, R1), lo = sphereHit(ro, rd, R0);
+    if (hi.y <= 0.0 || hi.x > 1e29) return vec4(0.0, 0.0, 0.0, 1.0);
+    float a = max(hi.x, 0.0), b = min(min(hi.y, tStop), 90000.0);
+    if (lo.x > 0.0 && lo.x < 1e29) b = min(b, lo.x);
+    if (b <= a) return vec4(0.0, 0.0, 0.0, 1.0);
+    vec3 L = vec3(0.0);
+    float T = 1.0, ws = 0.0, ts = 0.0, cosT = dot(rd, uSunDir);
+    float ph = mix(hg(cosT, 0.6), 1.0 / (4.0 * PI), 0.4);
+    // Clouds overhead keep the sun off it.
+    float sunny = 1.0 - 0.9 * smoothstep(0.35, 0.9, textureLod(uWeather, normalize(toBody * ro), 2.0).r);
+    const int N = 28;
+    float prev = a;
+    // Closer steps towards the ground the ray ends on, if it comes from above, or
+    // else near the eye.
+    bool down = b >= tStop - 1.0 && a > 0.0;
+    for (int i = 0; i < N; i++) {
+        float s = float(i + 1) / float(N);
+        float t1 = a + (b - a) * (down ? 1.0 - (1.0 - s) * (1.0 - s) : s * s);
+        float dt = t1 - prev, t = prev + dt * fract(jitter + float(i) * 0.618034);
+        prev = t1;
+        vec3 pb = toBody * (ro + rd * t);
+        float r = length(pb);
+        vec4 o = oroAt(pb / r);
+        if (o.a < 0.01) continue;
+        float depth = o.b - (r - uAtmR); // under its top
+        if (depth < -60.0) continue;
+        // A ragged top, in slow heaps.
+        float n = textureLod(uCloudNoise, (pb + gWind * 0.2) / 3000.0, max(log2(t * uPxAngle * 2.0 / 23.0), 0.0)).g;
+        float d = o.a * smoothstep(-25.0, 45.0, depth + (n - 0.45) * 90.0);
+        if (d < 0.003) continue;
+        float sigma = d * 0.011;
+        float mu = dot(pb / r, toBody * uSunDir);
+        vec3 Tsun = uHasAtm == 1 ? transmittanceToTop(r, mu) : vec3(1.0);
+        // (A low sun spreads its light over a wide stretch of fog, and hills keep it out
+        // of the valleys.)
+        Tsun *= smoothstep(-0.05, 0.04, mu) * sunny * mix(0.05, 1.0, smoothstep(0.02, 0.22, mu));
+        // It comes in from the top, weaker and weaker and from all sides.
+        float od = max(depth, 0.0) * 0.011 * o.a / max(mu, 0.12);
+        vec3 S = Tsun * (ph * exp(-od) + 0.09 * exp(-od * 0.18)) * 2.2 + mix(overcastAmbient(r, mu), skyAmbient(r, mu), 0.5) * 1.05;
+        float st = exp(-sigma * dt);
+        L += T * S * uCloudColor * (1.0 - st);
+        ws += T * (1.0 - st);
+        ts += T * (1.0 - st) * t;
+        T *= st;
+        if (T < 0.015) break;
+    }
+    if (ws > 1e-3) dist = ts / ws;
+    return vec4(L, T);
+}
 
 void main() {
     ivec2 hp = ivec2(gl_FragCoord.xy);
@@ -275,6 +333,18 @@ void main() {
         float wt = 1.0 - tw.a;
         wp += wt;
         tp += wt * tTw;
+    }
+    if (uFogOn == 1) {
+        // In front of the rain or behind it, whichever is nearer.
+        float tF;
+        vec4 fog = marchFog(ro, rd, tStop, toBody, jitter, tF);
+        if (fog.a < 0.999) {
+            bool front = tF < 1e29 && (wp < 1e-4 || tF < tp / wp);
+            Lp = front ? fog.rgb + fog.a * Lp : Lp + Tp * fog.rgb;
+            wp = front ? (1.0 - fog.a) + fog.a * wp : wp + Tp * (1.0 - fog.a);
+            tp = front ? (1.0 - fog.a) * tF + fog.a * tp : tp + Tp * (1.0 - fog.a) * tF;
+            Tp *= fog.a;
+        }
     }
     // Combine in viewing order: below the base the shafts are in front of the
     // clouds, from above they are behind them.

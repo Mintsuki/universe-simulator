@@ -38,12 +38,16 @@ struct PlanetGpu {
     Texture macro0, macro1, macro2;
     std::unique_ptr<TerrainNode> roots[6];
     Texture lut;
-    Texture elevCube;         // ground level for the weather (PlanetMacro::elevCube)
+    Texture elevCube;         // ground level for the cloud base (PlanetMacro::elevCube)
+    Texture reliefCube, seaCube; // what the wind meets (PlanetMacro::reliefCube, seaCube)
     bool lutReady = false;
     Texture clouds[2];        // front is displayed while the back one is built face by face
     Texture high[2];          // the clouds above (cirrus and the like)
     dvec3 cloudOffset{0.0};   // accumulated wind drift of the cloud detail (body frame, wrapped)
     double offsetTime = -1.0;
+    dvec3 sunB{1, 0, 0};      // direction of the sun (body frame)
+    weather::Season season;
+    double seasonTime = -1e30;
     int cloudFront = 0;
     bool cloudsReady = false;
     double cloudTime = -1e30;  // time of the displayed map
@@ -84,6 +88,11 @@ public:
         double tornadoPerHour = 0;  // chance of a tornado touching down within ~30 km in an hour
         double spoutPerHour = 0;    // the same for a waterspout
         double fall = 1;            // fall speeds relative to the Earth's
+        // The air (see airmass.glsl) and the water under it.
+        double airC = 15, humidity = 0.6, waterHere = 0, waterC = 15;
+        double lift = 0, sink = 0, heat = 0, chill = 0;
+        vec4 oro{0.0f};             // what the land around does to the clouds (orography.glsl)
+        double fog = 0;             // 0..1 around the camera
     };
     void updateLocalWeather(const FrameView& v, const StarSystem& sys, double simTime);
     // A square of land with the weather it had when last looked at.
@@ -140,7 +149,18 @@ public:
     static int poolSize() { return POOL; }
     // Weather (cover, cloud type, precipitation, storms) at body-frame directions,
     // read back synchronously. False if the body has no weather map yet.
-    bool probeWeather(const Body& b, const std::vector<vec3>& dirs, std::vector<vec4>& out, std::vector<vec4>* high = nullptr);
+    struct AirProbe {
+        vec4 oro;  // orography.glsl
+        vec4 air;  // temperature (C), relative humidity, how much is water, its temperature
+        vec4 past; // lifted (m), sunk (m), warmed by water, cooled by it
+    };
+    bool probeWeather(const Body& b, const std::vector<vec3>& dirs, std::vector<vec4>& out, std::vector<vec4>* high = nullptr,
+                      std::vector<AirProbe>* air = nullptr);
+    const weather::Season* season(uint64_t id) const {
+        auto it = planets_.find(id);
+        return it == planets_.end() || !it->second->macro ? nullptr : &it->second->season;
+    }
+    dvec3 localWind(const Body& b, const dvec3& dirB, double t, double above) const;
     // The clouds overhead by their names ("Cumulus, cirrus").
     std::string cloudNames(const Body& b) const;
 
@@ -169,7 +189,29 @@ private:
     std::vector<TwisterCell> twisterStanding_;
     uint64_t twisterBody_ = 0;
     bool makeTwister(const Body& b, const PlanetMacro& m, const TwisterCell& c, double simTime, Twister& out) const;
-    weather::Site siteAt(const Body& b, const PlanetMacro& m, const dvec3& dir, const vec4& w, const dvec3& sunB) const;
+    weather::Site siteAt(const Body& b, const PlanetMacro& m, const dvec3& dir, const vec4& w, const AirProbe& air, const dvec3& sunB) const;
+    // Land, water and seasons under the weather (planet_air.cpp).
+    void updateSeason(PlanetGpu& pg, const StarSystem& sys, int index, double simTime);
+    void setSeasonUniforms(Shader& s, const PlanetGpu& pg);
+    void setAirUniforms(Shader& s, const PlanetGpu& pg, const Body& b, double t);
+    static double diurnalSwing(const Body& b); // of the temperature of dry ground (C)
+    void updateOrography(const StarSystem& sys, int index, const dvec3& camBody, double simTime);
+    void setOroUniforms(Shader& s, uint64_t body, int unit);
+    struct ReliefPatch {
+        std::atomic<bool> done{false};
+        uint64_t body = 0;
+        dvec3 n, e1, e2;
+        double half = 0;      // half width over the radius
+        std::vector<vec2> h;  // level of ground or water (m above datum), 1 on water
+        float lo = 0, hi = 0;
+    };
+    std::shared_ptr<ReliefPatch> relief_, reliefJob_;
+    Shader oro_;
+    Texture reliefTex_, oroTex_;
+    uint64_t oroBody_ = 0;
+    uint32_t oroFrame_ = 0;
+    double oroTime_ = -1e30;
+    float fogLand_ = 0, fogSea_ = 0, hazeHumid_ = 1;
     Shader splash_, haze_;
     Texture hazeL_, hazeT_;
     float hailCover_ = 0;

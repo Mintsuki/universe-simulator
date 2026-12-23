@@ -124,8 +124,9 @@ planet's ocean fraction. Hydrology then runs:
 - priority-flood depression filling, which yields lakes
 - flow accumulation
 - implicit stream-power erosion, which carves dendritic valley networks
-- a climate model: temperature from latitude and elevation, and moisture from
-  prevailing winds with rain shadows
+- a climate model: temperature from latitude, elevation and ocean currents, and
+  moisture from prevailing winds with rain shadows (cold currents make deserts
+  by the sea)
 
 The resulting river network is carved into the terrain. Rivers always run
 downhill, meander more on gentle lowland slopes than in steep uplands, vary in
@@ -194,8 +195,29 @@ window at the top left names what is overhead.
 - *Tornadoes* come from the strongest thunderstorms over warm, fairly flat
   land, *waterspouts* from towering clouds over warm water, and *dust devils*
   rise from hot, dry ground in the sun. Each has a likelihood that follows from
-  the weather of the place, which the interface shows as an hourly risk. Most
-  tornadoes are weak, few are violent, and each lasts some 10 to 20 minutes.
+  the weather of the place; for the first two the interface shows it as an
+  hourly risk. Most tornadoes are weak, few are violent, and each lasts some 10
+  to 20 minutes.
+- *Air masses.* The weather map follows the air that reaches each place for some
+  900 km upwind. It takes on heat and vapour from the seas, lakes and land it
+  crosses. Mountains lift it: it cools, condenses, and rains or snows on the
+  windward side, then sinks behind them warm and dry (foehn, rain shadows).
+  Cold air over warm water breeds showers, also downwind of big lakes; warm air
+  over cold water turns into low cloud and fog.
+- *Around the camera*, relief a kilometre fine shapes the clouds: they bank up
+  against slopes, cap summits and stand in waves in the lee, high peaks rise
+  out of them, and fog fills the valleys on calm, clear, damp nights until the
+  sun burns it off. Wind quickens over crests, turns along valleys, and
+  breathes up the slopes by day and down them at night.
+- *Seas* have warm and cold currents along their coasts. Tropical storms grow
+  over water above 26 °C and die over land and cold water; the depressions of
+  the middle latitudes are deeper over water and in winter.
+- *Seasons* follow from the tilt of the axis and the orbit. Land warms and cools
+  within weeks of the sun, lakes later, the sea months later and much less.
+  Rain belts and storm seasons move with them, snow and ice advance and
+  retreat, woods turn colour and shed their leaves, and grass bleaches in the
+  cold or dry season. The interface shows the season, the humidity and the
+  temperature of the water.
 - *Shadows* are cast by mountains, crater walls and clouds, in the air as well
   as on the ground, so that hazy air shows shafts of light. Moons and planets
   eclipse each other's sun.
@@ -239,6 +261,10 @@ cloudview I KIND DIST ALT PITCH
           (KIND: cloud, overcast, rain, snow, storm, shafts, stratus, stratocumulus,
            towering, anvil, altostratus, altocumulus, cirrus, veil, ripples, dust)
 highclouds 0|1            findsnow I ALT PITCH [TRIES]
+season I PHASE            (go on to a time of the year: 0 northern spring, 0.25 summer, ...)
+oroview I KIND DIST ALT PITCH
+          (KIND: windward, lee, peak, fog, lake, woods)
+airstats I                (log how the weather differs with what the air has crossed)
 twister tornado|spout|devil|none DIST EF            (one ahead of the camera)
 findtwister I tornado|spout|devil DIST ALT [TRIES]  (one the weather brought)
 compact bh|ns|centre K [disk|jet|bare]              (K-th nearest remnant)
@@ -256,8 +282,9 @@ Body indices are those printed by `info`.
 
 A few environment variables help with testing: `PROFILE=1` logs the GPU time of
 each pass, `FORCE_PRECIP=rain|snow` and `FORCE_HAIL=MM` bring on precipitation
-anywhere, and `NO_HAZE_GRID=1` marches the haze per pixel instead of through the
-grid.
+anywhere, `FORCE_FOG=0..1` sets the fog, `NO_OROGRAPHY=1` leaves land, water and
+seasons out of the weather, and `NO_HAZE_GRID=1` marches the haze per pixel
+instead of through the grid.
 
 ## Layout
 

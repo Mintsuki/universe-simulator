@@ -1,5 +1,5 @@
-// Samples the weather cube map at a list of body-frame directions, for the CPU
-// (rain and snow around the camera, lightning, test placement).
+// The weather at a list of body-frame directions, for the CPU (rain and snow
+// around the camera, storms, the interface, test placement).
 layout(local_size_x = 64) in;
 layout(std430, binding = 0) readonly buffer Dirs { vec4 dirs[]; };
 layout(std430, binding = 1) writeonly buffer Result { vec4 result[]; };
@@ -7,9 +7,23 @@ uniform samplerCube uWeather;
 uniform samplerCube uHigh; // high and middle cloud
 uniform int uCount;
 
+#include "planet/airmass.glsl"
+#include "planet/orography.glsl"
+
 void main() {
     uint i = gl_GlobalInvocationID.x;
     if (i >= uint(uCount)) return;
-    result[i * 2u] = textureLod(uWeather, normalize(dirs[i].xyz), 0.0);
-    result[i * 2u + 1u] = textureLod(uHigh, normalize(dirs[i].xyz), 0.0);
+    vec3 d = normalize(dirs[i].xyz);
+    vec4 o = oroAt(d);
+    result[i * 5u] = oroWeather(textureLod(uWeather, d, 0.0), o);
+    result[i * 5u + 1u] = textureLod(uHigh, d, 0.0);
+    result[i * 5u + 2u] = o;
+    if (uHasRelief == 1) {
+        Air a = airAt(d);
+        result[i * 5u + 3u] = vec4(a.T, a.rh, a.water, a.Tw);
+        result[i * 5u + 4u] = vec4(a.lift, a.sink, a.heat, a.chill);
+    } else {
+        result[i * 5u + 3u] = vec4(-1e9);
+        result[i * 5u + 4u] = vec4(0.0);
+    }
 }

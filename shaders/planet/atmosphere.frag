@@ -221,8 +221,10 @@ void main() {
                     // The volumetric cloud has one distance but real depth: where the
                     // layer runs through it, ease it from in front to behind.
                     float w = smoothstep(0.6, 1.2, te / tvol);
-                    h *= mix(1.0, cvol.a, w);
-                    te = min(te, tvol * 0.999);
+                    // (It keeps its own distance, for the haze before it; what lies behind the
+                    // cloud in the list is dimmed by it there, so take that out here.)
+                    h *= mix(1.0, cvol.a, w) / (te > tvol ? max(cvol.a, 0.02) : 1.0);
+                    h *= min(1.0, 0.97 / max(h.a, 1e-3));
                 }
                 if (h.a < 0.003 && h.r < 1e-5) continue;
                 int at = evN++;

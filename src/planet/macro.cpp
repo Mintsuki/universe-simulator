@@ -457,19 +457,35 @@ void PlanetMacro::chunkRivers(int face, double a0, double a1, double b0, double 
     }
 }
 
-float PlanetMacro::weatherGround(const dvec3& d) const {
-    if (elevCube.empty()) return 0.0f;
-    // GL cube map face selection, matching how the shaders sample it.
+// Texel of the weather's cube maps at a direction, and where in it (GL cube map
+// face selection, matching how the shaders sample it).
+static int weatherTexel(const dvec3& d, double& x, double& y) {
+    const int E = PlanetMacro::ELEV_N;
     dvec3 a = glm::abs(d);
     int face;
     double s, t, ma;
     if (a.x >= a.y && a.x >= a.z) { face = d.x > 0 ? 0 : 1; ma = a.x; s = d.x > 0 ? -d.z : d.z; t = -d.y; }
     else if (a.y >= a.z) { face = d.y > 0 ? 2 : 3; ma = a.y; s = d.x; t = d.y > 0 ? d.z : -d.z; }
     else { face = d.z > 0 ? 4 : 5; ma = a.z; s = d.z > 0 ? d.x : -d.x; t = -d.y; }
-    const int E = ELEV_N;
-    int x = std::clamp((int)((s / ma * 0.5 + 0.5) * E), 0, E - 1), y = std::clamp((int)((t / ma * 0.5 + 0.5) * E), 0, E - 1);
-    return elevCube[((size_t)face * E + y) * E + x];
+    x = std::clamp((s / ma * 0.5 + 0.5) * E - 0.5, 0.0, E - 1.001);
+    y = std::clamp((t / ma * 0.5 + 0.5) * E - 0.5, 0.0, E - 1.001);
+    return face;
 }
+
+template <class T> static T weatherLookup(const std::vector<T>& v, const dvec3& d) {
+    const int E = PlanetMacro::ELEV_N;
+    double x, y;
+    int f = weatherTexel(d, x, y), xi = (int)x, yi = (int)y;
+    float fx = (float)(x - xi), fy = (float)(y - yi);
+    size_t i = ((size_t)f * E + yi) * E + xi;
+    return (v[i] * (1.0f - fx) + v[i + 1] * fx) * (1.0f - fy) + (v[i + E] * (1.0f - fx) + v[i + E + 1] * fx) * fy;
+}
+
+float PlanetMacro::weatherGround(const dvec3& d) const { return elevCube.empty() ? 0.0f : weatherLookup(elevCube, d); }
+
+vec2 PlanetMacro::sea(const dvec3& d) const { return seaCube.empty() ? vec2(0.0f, 15.0f) : weatherLookup(seaCube, d); }
+
+vec4 PlanetMacro::relief(const dvec3& d) const { return reliefCube.empty() ? vec4(0.0f, 0.5f, 15.0f, 0.0f) : weatherLookup(reliefCube, d); }
 
 const char* riverEndName(int e) {
     static const char* names[END_COUNT] = {"estuary", "delta", "birdsfoot", "cuspate", "tidal", "lakedelta",
@@ -556,6 +572,7 @@ std::shared_ptr<PlanetMacro> generatePlanetMacro(const Body& b, const std::atomi
     // ---------------- Climate ----------------
     std::vector<float> temp(C), moist(C, 0.5f);
     double cellM = units::PI * 0.5 * b.radius / N;
+    std::vector<float> current(C, 0.0f); // how much ocean currents warm or cool a place (C)
     auto computeTemp = [&]() {
         js.parallelFor(6 * N, [&](int row) {
             int f = row / N, y = row % N;
@@ -565,12 +582,58 @@ std::shared_ptr<PlanetMacro> generatePlanetMacro(const Body& b, const std::atomi
                 double s2 = d.z * d.z;
                 double t = sp.meanTempC + sp.tempRangeC * (0.3 - 0.9 * s2);
                 t -= 6.5e-3 * std::max(h[i], 0.0f);
-                temp[i] = (float)t;
+                temp[i] = (float)t + current[i];
             }
         });
     };
-    computeTemp();
     bool hasOcean = sp.liquid != 0 && sp.waterFraction > 0;
+    if (hasOcean && sp.liquid <= 2) {
+        // Ocean gyres: warm currents run poleward along the east coasts of the
+        // subtropics, cold ones towards the equator along the west coasts, where
+        // deep water wells up too. Nearer the poles it is the other way round.
+        double unit = b.radius / 6.371e6, scale = sp.liquid == 1 ? 1.0 : 0.3;
+        js.parallelFor(6 * N, [&](int row) {
+            int f = row / N, y = row % N;
+            for (int x = 0; x < N; x++) {
+                int i = grid.id(f, x, y);
+                if (h[i] > 0.0f) continue;
+                dvec3 d = grid.dir(f, x, y);
+                double alat = std::abs(std::asin(std::clamp(d.z, -1.0, 1.0))) * 180.0 / units::PI;
+                double sub = smoothstepd(5.0, 16.0, alat) * (1.0 - smoothstepd(37.0, 45.0, alat));
+                double pol = smoothstepd(41.0, 50.0, alat) * (1.0 - smoothstepd(64.0, 74.0, alat));
+                if (sub + pol < 0.01) continue;
+                double reach[2] = {1e30, 1e30}; // to land in the west and in the east (m)
+                for (int k = 0; k < 2; k++) {
+                    double step = cellM * 1.5, turn = (k == 0 ? -1.0 : 1.0) * step / (b.radius * std::max(std::sqrt(1.0 - d.z * d.z), 0.05));
+                    for (int s = 1; s * step < 3.0e6 * unit; s++) {
+                        double c = std::cos(turn * s), n = std::sin(turn * s);
+                        if (h[grid.locate(dvec3(c * d.x - n * d.y, n * d.x + c * d.y, d.z))] > 0.0f) {
+                            reach[k] = s * step / unit;
+                            break;
+                        }
+                    }
+                }
+                current[i] = (float)(scale * (sub * (4.5 * std::exp(-reach[0] / 5.0e5) - 6.5 * std::exp(-reach[1] / 6.5e5)) +
+                                              pol * (5.0 * std::exp(-reach[1] / 1.2e6) - 4.5 * std::exp(-reach[0] / 6.0e5))));
+            }
+        });
+        // The coasts feel it too, less and less inland.
+        std::vector<float> next = current;
+        for (int it = 0; it < 10; it++) {
+            js.parallelFor(6 * N, [&](int row) {
+                int f = row / N, y = row % N;
+                for (int x = 0; x < N; x++) {
+                    int i = grid.id(f, x, y);
+                    if (h[i] <= 0.0f && it >= 2) continue; // (only evened out a little at sea)
+                    float s = current[i] * 2.0f;
+                    for (int k = 0; k < 8; k++) s += current[nb[(size_t)i * 8 + k]];
+                    next[i] = s / 10.0f * (h[i] > 0.0f ? 0.93f : 1.0f);
+                }
+            });
+            current = next;
+        }
+    }
+    computeTemp();
     // RAINFALL_SCALE: debugging, to try a drier or wetter version of a world.
     double rainfall = sp.rainfall * (getenv("RAINFALL_SCALE") ? atof(getenv("RAINFALL_SCALE")) : 1.0);
     if (hasOcean) {
@@ -634,13 +697,15 @@ std::shared_ptr<PlanetMacro> generatePlanetMacro(const Body& b, const std::atomi
                         if (h[j] <= 0) {
                             double dist = s * cellM * 2.0;
                             got = std::exp(-dist / 4.0e6) * std::exp(-std::max(barrier - std::max(h[i], 0.0f) - 400.0, 0.0) / 1500.0);
+                            // Cold water gives little vapour: deserts by the sea.
+                            got *= std::clamp(std::exp(0.055 * current[j]), 0.62, 1.15);
                             break;
                         }
                         barrier = std::max(barrier, (double)h[j]);
                     }
                     wind += got / 3.0;
                 }
-                double nearSea = std::exp(-coast[i] / 9.0e5);
+                double nearSea = std::exp(-coast[i] / 9.0e5) * std::clamp(std::exp(0.09 * current[i]), 0.55, 1.12);
                 double band = 0.62 + 0.38 * std::cos(lat * 6.0);
                 band *= 1.0 - 0.35 * smoothstepd(60.0, 85.0, alat);
                 sh::computeOctaves(d, o);
@@ -1258,6 +1323,22 @@ std::shared_ptr<PlanetMacro> generatePlanetMacro(const Body& b, const std::atomi
     if (sp.liquid == 3)
         for (int i = 0; i < C; i++) water[i] = h[i] <= 0 ? 0.0f : -1e6f;
 
+    if (liquid && sp.liquid == 1) {
+        // Lakes dampen the country around them.
+        std::vector<float> breath(C), next(C);
+        for (int i = 0; i < C; i++) breath[i] = lake[i] > 0.0f ? 1.0f : 0.0f;
+        for (int it = 0; it < 4; it++) {
+            for (int i = 0; i < C; i++) {
+                float s = breath[i] * 2.0f;
+                for (int k = 0; k < 8; k++) s += breath[nb[(size_t)i * 8 + k]];
+                next[i] = s / 10.0f;
+            }
+            breath.swap(next);
+        }
+        for (int i = 0; i < C; i++)
+            if (h[i] > 0.0f) moist[i] += 0.3f * std::min(breath[i] * 1.5f, 1.0f) * (1.0f - moist[i]);
+    }
+
     // ---------------- Pack into padded maps ----------------
     int S = m->S;
     m->d0.assign((size_t)6 * S * S * 4, 0.0f);
@@ -1690,10 +1771,9 @@ std::shared_ptr<PlanetMacro> generatePlanetMacro(const Body& b, const std::atomi
         }
     }
 
-    // Smoothed highland map for the weather (cloud bases over high ground).
+    // The relief as the weather sees it.
     {
         const int E = PlanetMacro::ELEV_N;
-        std::vector<float> raw((size_t)6 * E * E);
         auto cubeDirGL = [](int face, double s, double t) {
             switch (face) {
             case 0: return dvec3(1, -t, -s);
@@ -1704,43 +1784,55 @@ std::shared_ptr<PlanetMacro> generatePlanetMacro(const Body& b, const std::atomi
             default: return dvec3(-s, -t, -1);
             }
         };
+        m->reliefCube.resize((size_t)6 * E * E);
+        m->seaCube.assign((size_t)6 * E * E, vec2(0.0f));
         int kCoarse = std::min(m->kMacro + 3, sh::NOCT);
         JobSystem::get().parallelFor(6 * E, [&](int row) {
             int f = row / E, y = row % E;
             for (int x = 0; x < E; x++) {
-                // Highest of 4x4 samples, so peaks narrower than a texel count.
-                double hmax = 0.0;
-                for (int sy = 0; sy < 4; sy++)
-                    for (int sx = 0; sx < 4; sx++) {
-                        dvec3 d = glm::normalize(cubeDirGL(f, (x + (sx + 0.5) / 4.0) / E * 2.0 - 1.0, (y + (sy + 0.5) / 4.0) / E * 2.0 - 1.0));
+                double mean = 0.0, top = -1e9, wet = 0.0;
+                for (int sy = 0; sy < 2; sy++)
+                    for (int sx = 0; sx < 2; sx++) {
+                        dvec3 d = glm::normalize(cubeDirGL(f, (x + (sx + 0.5) / 2.0) / E * 2.0 - 1.0, (y + (sy + 0.5) / 2.0) / E * 2.0 - 1.0));
                         double w;
                         double h = m->height(d, &w, 0.0f, kCoarse, false);
-                        hmax = std::max({hmax, h, w});
+                        if (sp.liquid != 0 && w > h) wet += 0.25;
+                        h = std::max(h, w);
+                        mean += h * 0.25;
+                        top = std::max(top, h);
                     }
-                raw[((size_t)f * E + y) * E + x] = (float)hmax;
+                vec4 m0, m1;
+                m->sample(glm::normalize(cubeDirGL(f, (x + 0.5) / E * 2.0 - 1.0, (y + 0.5) / E * 2.0 - 1.0)), m0, m1);
+                m->reliefCube[((size_t)f * E + y) * E + x] = vec4((float)mean, m1.y, m1.x, (float)(top - mean));
+                // (Lakes are a little warmer than the air over the year. All that
+                // shows of water under freezing is its ice.)
+                float tw = m1.x + (mean > 5.0 ? 1.0f : 0.0f);
+                m->seaCube[((size_t)f * E + y) * E + x] = vec2((float)wet, sp.liquid == 1 ? std::max(tw, -1.8f) : tw);
             }
         });
-        // Max over 3x3 then a 3x3 box blur (within each face).
-        auto at = [&](std::vector<float>& v, int f, int x, int y) -> float& {
-            return v[((size_t)f * E + std::clamp(y, 0, E - 1)) * E + std::clamp(x, 0, E - 1)];
-        };
-        std::vector<float> mx(raw.size()), out(raw.size());
-        for (int f = 0; f < 6; f++)
-            for (int y = 0; y < E; y++)
-                for (int x = 0; x < E; x++) {
-                    float v = 0;
-                    for (int dy = -1; dy <= 1; dy++)
-                        for (int dx = -1; dx <= 1; dx++) v = std::max(v, at(raw, f, x + dx, y + dy));
-                    at(mx, f, x, y) = v;
-                }
-        for (int f = 0; f < 6; f++)
-            for (int y = 0; y < E; y++)
-                for (int x = 0; x < E; x++) {
-                    float s = 0;
-                    for (int dy = -1; dy <= 1; dy++)
-                        for (int dx = -1; dx <= 1; dx++) s += at(mx, f, x + dx, y + dy);
-                    at(out, f, x, y) = s / 9.0f;
-                }
+        // The level of the land around: rings of samples out to ~100 km (on
+        // directions, so that nothing shows at the edges of the faces).
+        std::vector<float> out((size_t)6 * E * E);
+        double ringA = std::max(45000.0 / b.radius, 1.2 * units::PI * 0.5 / E);
+        JobSystem::get().parallelFor(6 * E, [&](int row) {
+            int f = row / E, y = row % E;
+            for (int x = 0; x < E; x++) {
+                dvec3 d = glm::normalize(cubeDirGL(f, (x + 0.5) / E * 2.0 - 1.0, (y + 0.5) / E * 2.0 - 1.0));
+                dvec3 e1 = glm::normalize(glm::cross(std::abs(d.z) < 0.9 ? dvec3(0, 0, 1) : dvec3(1, 0, 0), d)), e2 = glm::cross(d, e1);
+                vec4 c = m->relief(d);
+                double sum = c.x * 2.0, wsum = 2.0;
+                for (int ring = 1; ring <= 2; ring++)
+                    for (int k = 0; k < 8; k++) {
+                        double a = (k + 0.5 * ring) * units::PI / 4.0, r = ringA * ring, w = ring == 1 ? 1.0 : 0.6;
+                        sum += w * m->relief(glm::normalize(d + (e1 * std::cos(a) + e2 * std::sin(a)) * r)).x;
+                        wsum += w;
+                    }
+                double level = sum / wsum;
+                // (Dry air has farther to rise; at sea it is always damp.)
+                double dry = c.x > 1.0f ? smoothstepd(0.55, 0.1, c.y) : 0.0;
+                out[((size_t)f * E + y) * E + x] = (float)(level + 1300.0 * dry);
+            }
+        });
         m->elevCube = std::move(out);
         m->elevMax = *std::max_element(m->elevCube.begin(), m->elevCube.end());
     }

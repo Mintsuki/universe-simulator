@@ -18,6 +18,7 @@ uniform int uVolClouds;          // 1: volumetric clouds from the half-resolutio
 uniform float uDusty;            // desert worlds: extinction of a full dust storm at the ground (1/m)
 uniform vec3 uDustCol;
 uniform float uDustH;            // its scale height (m)
+uniform float uHazeHumid;        // haze droplets swell in damp air: times the usual haze near the ground
 uniform vec3 uHighDrift;     // drift with the wind (body frame, m, wrapped at 688 km)
 
 // ro, rd: camera from the planet's centre and view ray (world); t: distance;
@@ -28,7 +29,7 @@ void hazeStep(vec3 ro, vec3 rd, float t, vec3 sunBs, vec3 rdB, float cosT, float
     vec3 p = ro + rd * t;
     float r = length(p);
     float h = max(r - uAtmR, 0.0);
-    float dR = exp(-h / uHR), dM = exp(-h / uHM), dO = ozoneProfile(h);
+    float dR = exp(-h / uHR), dM = exp(-h / uHM) * (1.0 + (uHazeHumid - 1.0) * exp(-h / 1600.0)), dO = ozoneProfile(h);
     ext = uBetaR * dR + (uBetaM + uBetaMA) * dM + uBetaO * dO;
     float mu = dot(p / r, uSunDir);
     vec3 Ts = transmittanceToTop(r, mu);

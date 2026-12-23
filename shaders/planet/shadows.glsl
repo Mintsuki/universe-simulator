@@ -126,7 +126,11 @@ vec2 cloudShadowTap(vec3 pb, vec3 sunB, float baseR, float thick, bool smoothTap
             s = mix(s, csSample(q1 * 0.5 + 0.5, 1.0), smoothstep(0.85, 0.98, m));
         } else if (k == 1) w = 1.0 - smoothstep(0.8, 0.98, m);
         // Up inside the cloud layer, less and less of it is overhead.
-        return vec2(mix(s, 1.0, clamp((r - baseR) / thick, 0.0, 1.0)), w);
+        if (r > baseR) {
+            float middle = max(textureLod(uCloudShadow, vec3(q * 0.5 + 0.5, float(k)), 0.0).g * 1000.0, 150.0);
+            s = mix(s, 1.0, smoothstep(0.0, 2.2 * middle, r - baseR));
+        }
+        return vec2(s, w);
     }
     return vec2(1.0, 0.0);
 }

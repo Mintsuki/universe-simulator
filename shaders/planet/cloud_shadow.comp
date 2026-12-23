@@ -1,8 +1,9 @@
 // Cloud shadow map: how much sunlight gets through the clouds, for each point of
 // the cloud base around the camera (a square of the tangent plane, one layer for
-// the surroundings and one for the distance).
+// the surroundings and one for the distance), and how far above the base the
+// middle of those clouds is (km), for mountains that stand up into them.
 layout(local_size_x = 8, local_size_y = 8) in;
-layout(r16f, binding = 0) uniform writeonly image2DArray oShadow;
+layout(rg16f, binding = 0) uniform writeonly image2DArray oShadow;
 
 const float PI = 3.14159265358979;
 #include "planet/atmo_common.glsl"
@@ -27,18 +28,20 @@ void main() {
     float mu = max(dot(d, uSunB), 0.07);
     const int N = 14;
     float len = uCloudThick / mu;
-    float od = 0.0;
+    float od = 0.0, hsum = 0.0;
     // Closer steps near the base, where most clouds are.
     for (int i = 0; i < N; i++) {
         float s0 = float(i) / float(N), s1 = float(i + 1) / float(N);
         float a = s0 * s0 * len, b = s1 * s1 * len, ds = b - a;
         gFoot = max(2.0 * uExtent / float(uSize), ds * 0.35);
         vec3 p = d * (base + 1.0) + uSunB * (a + 0.5 * ds);
-        od += cloudDensity(p, length(p), 0.7) * ds;
+        float dens = cloudDensity(p, length(p), 0.7) * ds;
+        od += dens;
+        hsum += dens * (length(p) - base);
         if (od * uDensity > 7.0) break;
     }
     // Thin cloud above takes a little more.
     vec4 H = textureLod(uHigh, d, 0.0);
     float above = 1.0 - 0.45 * H.b * (1.0 - 0.5 * H.a) - 0.12 * H.r;
-    imageStore(oShadow, ivec3(id, uLayer), vec4(exp(-od * uDensity * 0.6) * above));
+    imageStore(oShadow, ivec3(id, uLayer), vec4(exp(-od * uDensity * 0.6) * above, od > 1e-3 ? hsum / od * 1e-3 : 0.5, 0.0, 0.0));
 }
