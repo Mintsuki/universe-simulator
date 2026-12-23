@@ -92,11 +92,11 @@ there, double click to go there. Depending on the world it has these views:
 
 | View | Shows |
 |---|---|
-| Physical | The land as it looks: vegetation, deserts, ice, sea by depth |
+| Physical | The land as it looks now: vegetation, deserts, snow and sea ice by the season, clouds if wanted |
 | Elevation | Heights and depths, with contours |
 | Drainage basins | The land that drains to each river mouth, and basins without an outlet |
 | Rivers | The twenty longest rivers, each in a colour of its own |
-| Temperature, Moisture | The yearly mean, or for temperature this time of the year |
+| Temperature, Moisture | Temperature at the moment, by season and time of day, or the mean of the year |
 | Climate zones | From tropical forest to ice |
 | Tectonic plates | Where they collide and where they part |
 | Weather now | Clouds, rain, snow, thunderstorms and wind |
@@ -104,6 +104,11 @@ there, double click to go there. Depending on the world it has these views:
 Beside the map are the figures of the world and lists of its longest rivers,
 largest basins and largest lakes, by name; a click finds them on the map. Rivers,
 names, a grid, day and night, and your own position can be drawn over any view.
+
+The map lives: night sweeps over it with a line where the sun rises and sets and
+a mark where it stands overhead, afternoons warm up, clouds and rain move on, and
+the snow line comes and goes with the seasons, at any speed of time, on worlds
+far away as well. Pointing at a place also tells its local time and its weather.
 
 ![A map of drainage basins](docs/map.jpg)
 

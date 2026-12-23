@@ -893,6 +893,18 @@ void PlanetRenderer::ensureCloudNoise() {
     }
 }
 
+void PlanetRenderer::keepLive(Renderer& r, const StarSystem& sys, int index, double simTime) {
+    const Body& b = sys.bodies[index];
+    PlanetGpu& pg = get(b);
+    if (!pg.uploaded || pg.liveFrame == frame_) return;
+    pg.liveFrame = frame_;
+    dvec3 light(1, 0, 0);
+    sys.irradiance(b.pos, &light);
+    pg.sunB = glm::normalize(glm::inverse(b.orientation(simTime)) * light);
+    updateSeason(pg, sys, index, simTime);
+    updateClouds(r, pg, b, simTime, false);
+}
+
 void PlanetRenderer::renderBody(Renderer& r, const FrameView& v, const StarSystem& sys, int index, double simTime,
                                 const vec3& lightDir, float irradiance, const vec3& lightColor) {
     const Body& b = sys.bodies[index];
@@ -902,6 +914,7 @@ void PlanetRenderer::renderBody(Renderer& r, const FrameView& v, const StarSyste
     pg.sunB = glm::normalize(glm::inverse(b.orientation(simTime)) * dvec3(lightDir));
     updateSeason(pg, sys, index, simTime);
     updateClouds(r, pg, b, simTime, false);
+    pg.liveFrame = frame_;
     const PlanetMacro& m = *pg.macro;
 
     dquat q = b.orientation(simTime);

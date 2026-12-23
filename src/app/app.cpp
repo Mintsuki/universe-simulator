@@ -1254,8 +1254,9 @@ void App::drawMap() {
         map_.visible = false;
         return;
     }
+    systemRenderer_->planets()->keepLive(renderer_, sys, i, world_->simTime);
     dquat toBody = glm::inverse(sys.bodies[i].orientation(world_->simTime));
-    WorldMap::Context c{&sys, i, systemRenderer_->planets(), world_->simTime, toBody * dvec3(cam_.pos - sys.bodyPos(i)), toBody * (cam_.orient * dvec3(0, 0, -1))};
+    WorldMap::Context c{&sys, i, systemRenderer_->planets(), world_->simTime, toBody * dvec3(cam_.pos - sys.bodyPos(i)), toBody * (cam_.orient * dvec3(0, 0, -1)), formatTime(world_->simTime) + (world_->paused ? "  (paused)" : "  " + formatWarp(world_->timeWarp))};
     WorldMap::Travel go = map_.draw(c);
     if (mapLookIn_ > 0 && --mapLookIn_ == 0) map_.look(mapLook_.y, mapLook_.z, mapLook_.x);
     if (go.wanted) {

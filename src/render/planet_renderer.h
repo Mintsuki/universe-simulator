@@ -50,6 +50,7 @@ struct PlanetGpu {
     dvec3 evo[4]{};           // drift of the patterns of a cloud against each other (cloud_shape.glsl)
     double offsetTime = -1.0;
     dvec3 sunB{1, 0, 0};      // direction of the sun (body frame)
+    uint32_t liveFrame = 0;   // the last frame its season and weather went on
     weather::Season season;
     double seasonTime = -1e30;
     int cloudFront = 0, cloudNext = 1, cloudBack = 2;
@@ -183,6 +184,10 @@ public:
     };
     const std::vector<Storm>& storms() const { return stormsNow_; }
     void forceStorm(const Body& b, const dvec3& dirB, double simTime, double age, double power);
+    // Lets time pass for a planet that is not being drawn (its season and its weather), so that
+    // a map can show them.
+    void keepLive(Renderer& r, const StarSystem& sys, int index, double simTime);
+    static double daySwing(const Body& b) { return diurnalSwing(b); }
     std::shared_ptr<PlanetMacro> macroShared(uint64_t id) const {
         auto it = planets_.find(id);
         return it == planets_.end() ? nullptr : it->second->macro;

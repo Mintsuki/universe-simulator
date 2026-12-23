@@ -6,6 +6,7 @@
 #include "core/math.h"
 #include "gl/gl.h"
 #include "planet/macro.h"
+#include "planet/weather.h"
 #include <atomic>
 #include <memory>
 #include <string>
@@ -28,6 +29,7 @@ public:
         double simTime;
         dvec3 camera;      // in the body's rotating frame (m from its centre)
         dvec3 heading;     // where the camera looks, same frame
+        std::string clock; // the date and time
     };
     // Where the user asked to be taken.
     struct Travel {
@@ -73,20 +75,38 @@ private:
     std::vector<uint8_t> pixels_;
     // What the picture was last coloured for.
     int colouredView_ = -1, colouredSerial_ = -1;
-    double colouredTime_ = -1e30;
-    bool colouredNow_ = false, colouredNight_ = false;
-    bool now_ = false, night_ = false, grid_ = true, names_ = true, rivers_ = true, contours_ = true;
+    bool colouredNow_ = false;
+    dvec3 colouredSun_{0.0};
+    std::vector<vec4> colouredSeason_;
+    double colouredAt_ = -1e30;   // wall clock (s)
+    // now: temperatures, snow, ice and plants as they are, not as they are over the year.
+    bool now_ = true, night_ = true, clouds_ = false, grid_ = true, names_ = true, rivers_ = true, contours_ = true;
     int pickRiver_ = -1, pickBasin_ = -1, pickLake_ = -1;
     dvec3 highest_{0, 0, 1}, lowest_{0, 0, 1};
     float highestM_ = 0, lowestM_ = 0;
-    // The weather on a coarse grid of the whole world.
-    static constexpr int WX = 180, WY = 90;
+    // The weather over what the map shows, on a grid, and its picture to lay over the map.
+    static constexpr int WX = 256;
+    int weatherH_ = 0;
+    Region weatherRegion_;
     std::vector<vec4> weather_, high_;
+    std::vector<float> weatherTemp_;      // yearly mean on the ground there (C)
+    std::vector<uint8_t> weatherWet_;
+    Texture weatherTex_;
     double weatherTime_ = -1e30, weatherAsked_ = -1e30;
+    bool weatherRain_ = false;            // the picture shows rain and storms, not only clouds
+    // Night over the whole world, and how fast day and night go by (turns per frame, smoothed).
+    static constexpr int NX = 512, NY = 256;
+    Texture nightTex_;
+    dvec3 nightSun_{0.0}, lastSun_{0.0};
+    double nightRush_ = 0;
 
     void request(const Region& r, std::shared_ptr<PlanetMacro> m);
-    void colour(const Context& c, const Body& b);
-    vec3 colourOf(const Body& b, const Ground& g, double lat, double lon, const Context& c) const;
+    void colour(const Context& c, const Body& b, const dvec3& sunB);
+    // How far the ground stands from its yearly mean at the moment (C).
+    float warmth(const Body& b, const Ground& g, const dvec3& d, double lat, const weather::Season* se, const dvec3& sunLag, double swing) const;
+    void updateNight(const dvec3& sunB);
+    void updateWeather(const Context& c, const Body& b, const PlanetMacro& m, const Region& seen);
+    vec3 colourOf(const Body& b, const Ground& g, float temp) const;
     void findExtremes(const PlanetMacro& m);
     void legend(const Body& b, float width);
 };

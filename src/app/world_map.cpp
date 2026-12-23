@@ -143,17 +143,30 @@ void WorldMap::request(const Region& r, std::shared_ptr<PlanetMacro> m) {
     }, 0);
 }
 
-vec3 WorldMap::colourOf(const Body& b, const Ground& g, double lat, double lon, const Context& c) const {
+// Where the sun stood a few hours ago: the ground is warmest later than noon.
+static dvec3 lagging(const Body& b, const dvec3& sunB) {
+    double a = (b.rotPeriod >= 0 ? 1.0 : -1.0) * PI / 4.0;
+    return dvec3(sunB.x * std::cos(a) - sunB.y * std::sin(a), sunB.x * std::sin(a) + sunB.y * std::cos(a), sunB.z);
+}
+
+// (As in airmass.glsl.)
+float WorldMap::warmth(const Body& b, const Ground& g, const dvec3& d, double lat, const weather::Season* se, const dvec3& sunLag, double swing) const {
+    (void)b;
+    const bool wet = g.h < g.water;
+    float t = 0.0f;
+    if (se) {
+        vec4 s = se->at(lat / DEG);
+        t = wet ? (g.water > 1.0f ? s.z : s.y) : s.x;
+    }
+    if (!wet) t += (float)(swing * (1.0 - 0.6 * g.moist) * (std::clamp(glm::dot(d, sunLag), -0.4, 1.0) - 0.22));
+    return t;
+}
+
+vec3 WorldMap::colourOf(const Body& b, const Ground& g, float temp) const {
     const SurfaceParams& s = b.surf;
     const bool wet = g.h < g.water;
     const float top = std::max(highestM_, 100.0f), deep = std::max(-lowestM_, 100.0f);
     const bool earthlike = b.type == BodyType::Terrestrial || b.type == BodyType::Ocean;
-    float temp = g.temp;
-    if (now_)
-        if (const weather::Season* se = c.planets->season(b.id)) {
-            vec4 t = se->at(lat / DEG);
-            temp += wet ? (g.water > 1.0f ? t.z : t.y) : t.x;
-        }
     auto muted = [&]() { return wet ? vec3(0.55f, 0.66f, 0.74f) : vec3(0.86f, 0.85f, 0.81f); };
     switch (view) {
     case Elevation:
@@ -198,29 +211,20 @@ vec3 WorldMap::colourOf(const Body& b, const Ground& g, double lat, double lon, 
         k = glm::mix(s.rockColor2, b.type == BodyType::Ice ? s.iceColor : b.type == BodyType::Desert || b.type == BodyType::Titan ? s.sandColor : s.rockColor, std::clamp(0.25f + up * 0.8f, 0.0f, 1.0f));
         if (b.type == BodyType::Desert) k = glm::mix(k, s.iceColor, ramp(-85.0f, -110.0f, temp));
     }
-    if (view == Weather && !weather_.empty()) {
-        double x = (lon + 540.0) / 360.0 * WX - 0.5, y = (90.0 - lat) / 180.0 * WY - 0.5;
-        int ix = (int)std::floor(x), iy = std::clamp((int)std::floor(y), 0, WY - 2);
-        float fx = (float)(x - ix), fy = (float)std::clamp(y - iy, 0.0, 1.0);
-        auto at = [&](const std::vector<vec4>& v, int i, int j) { return v[(size_t)j * WX + ((i % WX) + WX) % WX]; };
-        auto mixed = [&](const std::vector<vec4>& v) { return glm::mix(glm::mix(at(v, ix, iy), at(v, ix + 1, iy), fx), glm::mix(at(v, ix, iy + 1), at(v, ix + 1, iy + 1), fx), fy); };
-        vec4 W = mixed(weather_), H = mixed(high_);
-        k = glm::mix(k * 0.75f, vec3(0.85f, 0.88f, 0.92f), std::clamp(H.x * 0.25f + H.z * 0.35f, 0.0f, 0.5f));
-        k = glm::mix(k, vec3(0.97f), std::clamp(W.x * 1.1f - 0.15f, 0.0f, 0.9f));
-        k = glm::mix(k, temp < 0.0f ? vec3(0.65f, 0.60f, 0.90f) : vec3(0.15f, 0.40f, 0.85f), std::clamp(W.z * 1.3f, 0.0f, 0.85f));
-        k = glm::mix(k, vec3(0.95f, 0.25f, 0.2f), std::clamp(W.w * 1.4f - 0.4f, 0.0f, 0.8f));
-    }
+    if (view == Weather) k *= 0.8f; // (clouds and rain are laid over it)
     return k;
 }
 
-void WorldMap::colour(const Context& c, const Body& b) {
+void WorldMap::colour(const Context& c, const Body& b, const dvec3& sunB) {
     const Region& r = shown_->region;
     const std::vector<Ground>& G = shown_->ground;
     pixels_.resize((size_t)r.w * r.h * 4);
     const float metres = (float)(r.degPerPx / DEG * b.radius);
-    dvec3 sun(1, 0, 0);
-    c.sys->irradiance(b.pos, &sun);
-    dvec3 sunB = glm::normalize(glm::inverse(b.orientation(c.simTime)) * sun);
+    const weather::Season* se = c.planets->season(b.id);
+    const dvec3 lag = lagging(b, sunB);
+    // (Snow and plants do not mind the time of day.)
+    const double swing = view == Temperature ? PlanetRenderer::daySwing(b) : 0.0;
+    const bool now = now_ && (view == Physical || view == Temperature || view == Weather);
     const float shade = view == Elevation || view == Physical ? 1.0f : view == Weather ? 0.6f : 0.55f;
     const float step = highestM_ > 5000 ? 1000.0f : 500.0f;
     JobSystem::get().parallelFor(r.h, [&](int y) {
@@ -235,7 +239,7 @@ void WorldMap::colour(const Context& c, const Body& b) {
                 continue;
             }
             double lon = r.lon0 + (x + 0.5) * r.degPerPx;
-            vec3 k = colourOf(b, g, lat, lon, c);
+            vec3 k = colourOf(b, g, now ? g.temp + warmth(b, g, dirAt(lat, lon), lat, se, lag, swing) : g.temp);
             // Lit from the north-west; the finer the map, the gentler the slopes it can show.
             const Ground &e = G[(size_t)y * r.w + std::min(x + 1, r.w - 1)], &s = G[(size_t)std::min(y + 1, r.h - 1) * r.w + x];
             float hg = std::max(g.h, g.water), he = std::max(e.h, e.water), hs = std::max(s.h, s.water);
@@ -249,7 +253,6 @@ void WorldMap::colour(const Context& c, const Body& b) {
             // Coasts, where the colours do not show them.
             if (view >= Basins && view != Weather && (g.h < g.water) != (e.h < e.water)) k *= 0.5f;
             if (view >= Basins && view != Weather && (g.h < g.water) != (s.h < s.water)) k *= 0.5f;
-            if (night_) k *= 0.35f + 0.65f * (float)smoothstepd(-0.1, 0.06, glm::dot(dirAt(lat, lon), sunB));
             for (int q = 0; q < 3; q++) p[q] = (uint8_t)(std::clamp(k[q], 0.0f, 1.0f) * 255.0f + 0.5f);
         }
     });
@@ -262,6 +265,101 @@ void WorldMap::colour(const Context& c, const Body& b) {
     image_.bind(0);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, r.w, r.h, GL_RGBA, GL_UNSIGNED_BYTE, pixels_.data());
+}
+
+// The dark side, for the whole world.
+void WorldMap::updateNight(const dvec3& sunB) {
+    if (nightTex_.id && glm::dot(sunB, nightSun_) > std::cos(0.1 / DEG)) return;
+    nightSun_ = sunB;
+    std::vector<uint8_t> px((size_t)NX * NY * 4);
+    JobSystem::get().parallelFor(NY, [&](int y) {
+        double la = (90.0 - (y + 0.5) * 180.0 / NY) / DEG, cl = std::cos(la), sl = std::sin(la);
+        for (int x = 0; x < NX; x++) {
+            double lo = ((x + 0.5) * 360.0 / NX - 180.0) / DEG, e = cl * (std::cos(lo) * sunB.x + std::sin(lo) * sunB.y) + sl * sunB.z;
+            // Dusk, then darker and darker till the sun is some 18 degrees down.
+            float a = (float)(0.55 * smoothstepd(0.03, -0.06, e) + 0.45 * smoothstepd(0.0, -0.31, e));
+            uint8_t* p = &px[((size_t)y * NX + x) * 4];
+            p[0] = 4, p[1] = 8, p[2] = 30, p[3] = (uint8_t)(a * 178.0f + 0.5f);
+        }
+    });
+    if (!nightTex_.id) {
+        nightTex_.create2D(NX, NY, GL_RGBA8);
+        nightTex_.filter(GL_LINEAR, GL_LINEAR);
+        nightTex_.wrap(GL_REPEAT);
+    }
+    nightTex_.bind(0);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, NX, NY, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+}
+
+// Clouds, rain and storms of the moment over the part of the world the map shows.
+void WorldMap::updateWeather(const Context& c, const Body& b, const PlanetMacro& m, const Region& seen) {
+    const bool rain = view == Weather;
+    const int H = std::clamp((int)std::lround((double)WX * seen.h / seen.w), 16, WX);
+    const bool moved = weather_.empty() || !(seen == weatherRegion_) || H != weatherH_;
+    const double wall = ImGui::GetTime();
+    if (!moved && rain == weatherRain_ && std::abs(c.simTime - weatherTime_) < 60.0) return;
+    if (std::abs(wall - weatherAsked_) < (moved ? 0.1 : 0.25)) return;
+    weatherAsked_ = wall;
+    const double dx = seen.w * seen.degPerPx / WX, dy = seen.h * seen.degPerPx / H;
+    std::vector<vec3> dirs((size_t)WX * H);
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < WX; x++) dirs[(size_t)y * WX + x] = vec3(dirAt(std::clamp(seen.lat1 - (y + 0.5) * dy, -89.9, 89.9), seen.lon0 + (x + 0.5) * dx));
+    std::vector<vec4> w, h;
+    if (!c.planets->probeWeather(b, dirs, w, &h, nullptr, true)) return;
+    weather_ = std::move(w);
+    high_ = std::move(h);
+    weatherTime_ = c.simTime;
+    weatherRain_ = rain;
+    if (moved) {
+        weatherTemp_.resize(dirs.size());
+        weatherWet_.resize(dirs.size());
+        JobSystem::get().parallelFor(H, [&](int y) {
+            for (int x = 0; x < WX; x++) {
+                size_t i = (size_t)y * WX + x;
+                vec4 m0, m1, m2;
+                m.sample(dvec3(dirs[i]), m0, m1, m2);
+                weatherTemp_[i] = m1.x;
+                weatherWet_[i] = m0.x < 0.0f;
+            }
+        });
+    }
+    weatherRegion_ = seen;
+    weatherH_ = H;
+    const weather::Season* se = c.planets->season(b.id);
+    std::vector<uint8_t> px((size_t)WX * H * 4);
+    for (int y = 0; y < H; y++) {
+        double lat = seen.lat1 - (y + 0.5) * dy;
+        vec4 s = se ? se->at(std::clamp(lat, -90.0, 90.0) / DEG) : vec4(0.0f);
+        for (int x = 0; x < WX; x++) {
+            size_t i = (size_t)y * WX + x;
+            const vec4 &W = weather_[i], &Hi = high_[i];
+            // One layer over the other: how much of the map still shows, and the colour so far.
+            vec3 col(0.0f);
+            float through = 1.0f;
+            auto over = [&](vec3 k, float a) { col = glm::mix(col, k, a), through *= 1.0f - a; };
+            over(vec3(0.85f, 0.88f, 0.92f), std::clamp(Hi.x * 0.25f + Hi.z * 0.35f, 0.0f, 0.5f));
+            over(vec3(0.97f), std::clamp(W.x * 1.1f - 0.15f, 0.0f, 0.9f) * (rain ? 1.0f : 0.9f));
+            if (rain && b.type != BodyType::Desert) {
+                float temp = weatherTemp_[i] + (weatherWet_[i] ? s.y : s.x);
+                over(temp < 0.0f ? vec3(0.65f, 0.60f, 0.90f) : vec3(0.15f, 0.40f, 0.85f), std::clamp(W.z * 1.3f, 0.0f, 0.85f));
+                over(vec3(0.95f, 0.25f, 0.2f), std::clamp(W.w * 1.4f - 0.4f, 0.0f, 0.8f));
+            } else if (rain) over(vec3(0.80f, 0.58f, 0.36f), std::clamp(W.z * 1.2f, 0.0f, 0.85f)); // (there it is dust)
+            float a = std::abs(lat) > 90.0 ? 0.0f : 1.0f - through;
+            if (a > 1e-3f) col /= a;
+            for (int q = 0; q < 3; q++) px[i * 4 + q] = (uint8_t)(std::clamp(col[q], 0.0f, 1.0f) * 255.0f + 0.5f);
+            px[i * 4 + 3] = (uint8_t)(a * 255.0f + 0.5f);
+        }
+    }
+    if (weatherTex_.w != WX || weatherTex_.h != H) {
+        weatherTex_.release();
+        weatherTex_.create2D(WX, H, GL_RGBA8);
+        weatherTex_.filter(GL_LINEAR, GL_LINEAR);
+        weatherTex_.wrap(GL_CLAMP_TO_EDGE);
+    }
+    weatherTex_.bind(0);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, WX, H, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
 }
 
 // The highest and the lowest ground: from the relief map of the weather, then up (or
@@ -356,7 +454,7 @@ void WorldMap::legend(const Body& b, float width) {
         bar([&](float m) { return b.surf.liquid ? (m < 0 ? gradient(SEA, m / -lo) : gradient(LAND, m / hi)) : gradient(LAND, (m - lo) / (hi - lo)); }, lo, hi, {lo, lo * 0.5f, 0.0f, hi * 0.5f, hi}, "m");
         break;
     }
-    case Temperature: bar([](float t) { return gradient(HEAT, t); }, -50, 45, {-50, -25, 0, 25, 45}, now_ ? "\xC2\xB0""C today" : "\xC2\xB0""C over the year"); break;
+    case Temperature: bar([](float t) { return gradient(HEAT, t); }, -50, 45, {-50, -25, 0, 25, 45}, now_ ? "\xC2\xB0""C now" : "\xC2\xB0""C over the year"); break;
     case Moisture: bar([](float t) { return gradient(WET, t / 100.0f); }, 0, 100, {0, 25, 50, 75, 100}, "% (climate moisture)"); break;
     case Climate:
         for (size_t i = 0; i < std::size(ZONES); i++) {
@@ -395,6 +493,7 @@ WorldMap::Travel WorldMap::draw(const Context& c) {
         shownSerial_ = -1;
         weather_.clear();
         weatherTime_ = weatherAsked_ = -1e30;
+        nightSun_ = lastSun_ = dvec3(0.0);
         pickRiver_ = pickBasin_ = pickLake_ = -1;
         highestM_ = lowestM_ = 0;
     }
@@ -451,13 +550,18 @@ WorldMap::Travel WorldMap::draw(const Context& c) {
     }
     ImGui::SameLine();
     ImGui::Checkbox("Day and night", &night_);
+    if (view == Physical && has(Weather)) {
+        ImGui::SameLine();
+        ImGui::Checkbox("Clouds", &clouds_);
+    }
     if (view == Elevation) {
         ImGui::SameLine();
         if (ImGui::Checkbox("Contours", &contours_)) colouredView_ = -1;
     }
     if (view == Temperature || view == Physical) {
         ImGui::SameLine();
-        ImGui::Checkbox("At this time of the year", &now_);
+        ImGui::Checkbox("As it is now", &now_);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s\nUnticked: the mean of the year", view == Temperature ? "By the season and the time of day" : "Snow, ice and plants by the season");
     }
     ImGui::SameLine();
     if (ImGui::Button("Whole world")) look(0.0, lon_, 1.0);
@@ -497,29 +601,36 @@ WorldMap::Travel WorldMap::draw(const Context& c) {
     }
     Region want{left, upper, degPerPx, (int)size.x, (int)size.y};
     if (!job_ && (!shown_ || !(want == wanted_)) && !(shown_ && ImGui::IsMouseDown(ImGuiMouseButton_Left) && hovered && io.MouseDelta.x * io.MouseDelta.x + io.MouseDelta.y * io.MouseDelta.y > 0)) request(want, m);
-    if (view == Weather && std::abs(c.simTime - weatherTime_) > 120.0 && std::abs(ImGui::GetTime() - weatherAsked_) > 0.7) {
-        weatherAsked_ = ImGui::GetTime();
-        std::vector<vec3> dirs((size_t)WX * WY);
-        for (int y = 0; y < WY; y++)
-            for (int x = 0; x < WX; x++) dirs[(size_t)y * WX + x] = vec3(dirAt(90.0 - (y + 0.5) * 180.0 / WY, (x + 0.5) * 360.0 / WX - 180.0));
-        std::vector<vec4> w, h;
-        if (c.planets->probeWeather(b, dirs, w, &h)) {
-            weather_ = std::move(w);
-            high_ = std::move(h);
-            weatherTime_ = c.simTime;
-            colouredView_ = -1;
-        }
-    }
+    // ---- What time does to it
+    dvec3 sunB(1, 0, 0);
+    c.sys->irradiance(b.pos, &sunB);
+    sunB = glm::normalize(glm::inverse(b.orientation(c.simTime)) * sunB);
+    // (Where days go by in a few frames, night and day would only flicker: they fade out.)
+    double turned = glm::length(lastSun_) > 0.5 ? std::acos(std::clamp(glm::dot(lastSun_, sunB), -1.0, 1.0)) / TAU : 0.0;
+    nightRush_ += (turned - nightRush_) * 0.2;
+    lastSun_ = sunB;
+    const float dayShown = (float)smoothstepd(0.10, 0.03, nightRush_);
+    if (night_ && dayShown > 0.0f) updateNight(sunB);
+    const bool clouds = has(Weather) && (view == Weather || (view == Physical && clouds_));
+    if (clouds) updateWeather(c, b, *m, want);
     if (shown_) {
-        double turn = std::abs(c.simTime - colouredTime_) / std::max(std::abs(b.rotPeriod), 1.0);
-        bool stale = colouredSerial_ != shownSerial_ || colouredView_ != view * 1000 + pickBasin_ + 1 || colouredNow_ != now_ || colouredNight_ != night_ || (night_ && turn > 0.003) || (now_ && turn > 3.0);
+        bool stale = colouredSerial_ != shownSerial_ || colouredView_ != view * 1000 + pickBasin_ + 1 || colouredNow_ != now_;
+        if (!stale && now_ && (view == Physical || view == Temperature || view == Weather) && ImGui::GetTime() - colouredAt_ > 0.12) {
+            // Afternoons move on with the sun, snow and ice with the season.
+            if (view == Temperature && dayShown > 0.0f && glm::dot(colouredSun_, sunB) < std::cos(1.0 / DEG)) stale = true;
+            const weather::Season* se = c.planets->season(b.id);
+            if (se && colouredSeason_.size() == (size_t)weather::SEASON_N)
+                for (int k = 0; k < weather::SEASON_N && !stale; k++) stale = glm::length(vec3(se->t[k] - colouredSeason_[k])) > 0.25f;
+        }
         if (stale) {
-            colour(c, b);
+            colour(c, b, sunB);
             colouredSerial_ = shownSerial_;
             colouredView_ = view * 1000 + pickBasin_ + 1;
             colouredNow_ = now_;
-            colouredNight_ = night_;
-            colouredTime_ = c.simTime;
+            colouredSun_ = sunB;
+            colouredAt_ = ImGui::GetTime();
+            colouredSeason_.clear();
+            if (const weather::Season* se = c.planets->season(b.id)) colouredSeason_.assign(se->t, se->t + weather::SEASON_N);
         }
     }
     ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -535,6 +646,16 @@ WorldMap::Travel WorldMap::draw(const Context& c) {
             dl->AddImage((ImTextureID)(intptr_t)image_.id, px(r.lat1, r.lon0 + k * 360.0), px(r.lat1 - r.h * r.degPerPx, r.lon0 + r.w * r.degPerPx + k * 360.0));
     }
     const double metresPerPx = degPerPx / DEG * b.radius;
+    if (clouds && weatherTex_.id && !weather_.empty()) {
+        const Region& r = weatherRegion_;
+        const double wide = r.w * r.degPerPx;
+        const float once = (float)std::min(360.0 / wide, 1.0); // (see-through, so no part may be drawn twice)
+        for (int k = -1; k <= 1; k++) {
+            float u0 = k == 1 ? 1.0f - once : 0.0f, u1 = k == -1 ? once : 1.0f;
+            if (wide < 360.0) u0 = 0.0f, u1 = 1.0f;
+            dl->AddImage((ImTextureID)(intptr_t)weatherTex_.id, px(r.lat1, r.lon0 + k * 360.0 + u0 * wide), px(r.lat1 - r.h * r.degPerPx, r.lon0 + k * 360.0 + u1 * wide), ImVec2(u0, 0), ImVec2(u1, 1));
+        }
+    }
     // ---- Rivers
     if (rivers_ && !m->rivers.empty() && view != Weather) {
         const bool main = view == Rivers;
@@ -572,6 +693,33 @@ WorldMap::Travel WorldMap::draw(const Context& c) {
     if (pickRiver_ >= 0 && pickRiver_ < (int)geo.rivers.size()) {
         stem(geo.rivers[pickRiver_], IM_COL32(0, 0, 0, 160), 6.0f);
         stem(geo.rivers[pickRiver_], IM_COL32(255, 200, 40, 255), 3.5f);
+    }
+    // ---- Night, the line between it and the day, and where the sun stands overhead
+    if (night_ && dayShown > 0.0f && nightTex_.id) {
+        // (Views that tell something by their colours are darkened less.)
+        const float dark = dayShown * (view == Physical ? 1.0f : view == Weather ? 0.9f : 0.5f);
+        for (int k = -1; k <= 1; k++) {
+            double lo = lon_ - std::fmod(lon_ + 540.0, 360.0) + k * 360.0;
+            dl->AddImage((ImTextureID)(intptr_t)nightTex_.id, px(90.0, lo), px(-90.0, lo + 360.0), ImVec2(0, 0), ImVec2(1, 1), IM_COL32(255, 255, 255, (int)(dark * 255.0f)));
+        }
+        dvec3 u = glm::normalize(glm::cross(std::abs(sunB.z) < 0.99 ? dvec3(0, 0, 1) : dvec3(1, 0, 0), sunB)), v = glm::cross(sunB, u);
+        const ImU32 line = IM_COL32(255, 214, 120, (int)(150 * dayShown));
+        ImVec2 last;
+        for (int k = 0; k <= 360; k++) {
+            double a = k / DEG;
+            dvec3 d = u * std::cos(a) + v * std::sin(a);
+            ImVec2 p = px(latOf(d), near(lonOf(d)));
+            if (k && std::abs(p.x - last.x) < 90.0 / degPerPx) dl->AddLine(last, p, line, 1.3f);
+            last = p;
+        }
+        ImVec2 p = px(latOf(sunB), near(lonOf(sunB)));
+        const ImU32 gold = IM_COL32(255, 205, 70, (int)(255 * dayShown));
+        for (int k = 0; k < 8; k++) {
+            float ca = std::cos(k * (float)TAU / 8), sa = std::sin(k * (float)TAU / 8);
+            dl->AddLine(ImVec2(p.x + ca * 9, p.y + sa * 9), ImVec2(p.x + ca * 13, p.y + sa * 13), gold, 1.6f);
+        }
+        dl->AddCircleFilled(p, 6.0f, gold);
+        dl->AddCircle(p, 6.0f, IM_COL32(60, 40, 0, (int)(200 * dayShown)), 0, 1.0f);
     }
     // ---- Grid
     auto text = [&](ImVec2 p, ImU32 col, const char* t, bool mid = false) {
@@ -677,9 +825,21 @@ WorldMap::Travel WorldMap::draw(const Context& c) {
             if (g.h < g.water) ImGui::Text("%s %.0f m deep%s", g.water > 1.0f ? "Lake," : "Sea,", g.water - g.h, g.water > 1.0f ? (", " + std::to_string((int)g.water) + " m above the sea").c_str() : "");
             else ImGui::Text("%.0f m", g.h);
             ImGui::Text("%.1f \xC2\xB0""C over the year", g.temp);
-            if (const weather::Season* se = c.planets->season(b.id); se && se->tilt > 0.01) {
-                vec4 t = se->at(la / DEG);
-                ImGui::Text("%.1f \xC2\xB0""C at this time of the year", g.temp + (g.h < g.water ? (g.water > 1.0f ? t.z : t.y) : t.x));
+            {
+                dvec3 d = dirAt(la, lo);
+                ImGui::Text("%.1f \xC2\xB0""C now", g.temp + warmth(b, g, d, la, c.planets->season(b.id), lagging(b, sunB), PlanetRenderer::daySwing(b)));
+                // The sun's own time there: twelve when it stands highest.
+                double hour = std::fmod(36.0 + std::remainder(lo - lonOf(sunB), 360.0) / 15.0 * (b.rotPeriod >= 0 ? 1.0 : -1.0), 24.0), up = std::asin(std::clamp(glm::dot(d, sunB), -1.0, 1.0)) * DEG;
+                ImGui::Text("Local time %02d:%02d, sun %.0f\xC2\xB0 %s", (int)hour, (int)(hour * 60.0) % 60, std::abs(up), up > 0 ? "up" : "below the horizon");
+                if (clouds && !weather_.empty()) {
+                    const Region& q = weatherRegion_;
+                    int x = (int)((lo - q.lon0) / (q.w * q.degPerPx) * WX), y = (int)((q.lat1 - la) / (q.h * q.degPerPx) * weatherH_);
+                    if (x >= 0 && y >= 0 && x < WX && y < weatherH_) {
+                        vec4 W = weather_[(size_t)y * WX + x];
+                        const char* fall = b.type == BodyType::Desert ? (W.z > 0.35f ? ", dust in the air" : "") : W.z < 0.08f ? "" : W.w > 0.5f ? ", thunderstorms" : W.z < 0.3f ? ", light showers" : ", rain or snow";
+                        ImGui::Text("Clouds %.0f%%%s", std::clamp(W.x, 0.0f, 1.0f) * 100.0f, fall);
+                    }
+                }
             }
             if (has(Climate) && g.h >= g.water) ImGui::Text("%s, moisture %.0f%%", ZONES[zoneOf(g.temp, g.moist)].name, g.moist * 100.0f);
             if (g.basin >= 0 && g.basin < (int)geo.basins.size()) {
@@ -723,6 +883,15 @@ WorldMap::Travel WorldMap::draw(const Context& c) {
                 ImGui::Text("Sea %.0f%%", (1.0 - geo.landShare) * 100.0);
             }
             if (const weather::Season* se = c.planets->season(b.id)) ImGui::Text("Axis tilted by %.1f\xC2\xB0", se->tilt * DEG);
+            ImGui::Separator();
+            ImGui::TextUnformatted(c.clock.c_str());
+            if (const weather::Season* se = c.planets->season(b.id); se && se->tilt > 0.03) {
+                static const char* names[4] = {"spring", "summer", "autumn", "winter"};
+                double ph = std::fmod(se->phase * 4.0 + 4.0, 4.0), part = ph - std::floor(ph);
+                const char* when = part < 0.33 ? "Early" : part > 0.67 ? "Late" : "Mid";
+                ImGui::Text("%s %s in the north, %s in the south", when, names[(int)ph % 4], names[((int)ph + 2) % 4]);
+            }
+            ImGui::Text("Sun overhead at %s", place(latOf(sunB), lonOf(sunB)).c_str());
             ImGui::Separator();
             char t[96];
             snprintf(t, sizeof t, "Highest: %.0f m##hi", highestM_);
