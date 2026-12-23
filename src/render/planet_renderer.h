@@ -301,7 +301,15 @@ private:
     Framebuffer cloudRawFbo_, cloudFbo_[2];
     Shader cloudResolve_;
     int cloudCur_ = 0;
-    int cloudW_ = 0, cloudH_ = 0, cloudBlock_ = 0;
+    int cloudW_ = 0, cloudH_ = 0;
+    int cloudBlock_ = 3;          // of how many pixels squared one is looked at each frame
+    // How long the graphics take over the clouds; where that is very long they look at fewer pixels.
+    GLuint cloudTimer_ = 0;
+    int cloudTimerBlock_ = 3;
+    uint32_t cloudTimed_ = 0;     // the frame being timed, 0 none
+    double cloudMs_ = 0;          // of a pass over every 9th pixel, smoothed
+    uint32_t cloudBlockSince_ = 0;
+    void chooseCloudBlock();
     struct CloudHistory {
         uint64_t body = 0;
         uint32_t frame = 0;

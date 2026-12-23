@@ -25,9 +25,9 @@ uniform float uTime;
 uniform int uSteps;
 uniform float uDensity;       // extinction (1/m) of the densest cloud
 uniform float uPxAngle;       // radians per full-resolution pixel
-uniform int uFrame;
+uniform float uJitter;        // 0..1, another every frame
 uniform ivec2 uSub;           // the pixel of each block to look at ...
-uniform int uBlock;           // ... of 2x2 or 3x3
+uniform int uBlock;           // ... of 2x2, 3x3 or 4x4
 uniform vec3 uCloudOffset;    // accumulated wind drift of the clouds (body frame, m, wrapped)
 uniform int uPrecip;          // march rain or snow shafts below the base
 uniform int uSnowShafts;
@@ -193,7 +193,7 @@ void main() {
     float ph1 = mix(hg(cosT, 0.4), hg(cosT, -0.1), 0.35);
     float ph2 = 1.0 / (4.0 * PI);
     // A different jitter every frame; the blend over the frames averages them.
-    float jitter = fract(interleavedGradientNoise(gl_FragCoord.xy) + float(uFrame) * 0.61803399);
+    float jitter = fract(interleavedGradientNoise(gl_FragCoord.xy) + uJitter);
 
     vec3 L = vec3(0.0);
     float T = 1.0;
@@ -208,12 +208,14 @@ void main() {
         float t = t0 + jitter * 2.0 * clamp(t0 * 0.036, 45.0, 4000.0);
         int walk = 0; // fine steps left before striding again
         int lightAge = 0;
+        float tLit = -1e9, unlit = 0.0; // where the light was last worked out, and how much cloud has shown since
+        float thin = 1.0;               // longer steps through haze that hides little
         float tLook = -1e9; // where the weather was last looked up
         vec3 lit = vec3(0.0);
         for (int i = 0; i < uSteps && t < t1; i++) {
             // (Lengthening as the budget runs down, so that long shallow rays reach the
             // far clouds; where some ran out before, the edge between them was speckled.)
-            float dt = (walk > 0 ? clamp(t * 0.018, 14.0, 4000.0) : clamp(t * 0.036, 45.0, 4000.0)) * (1.0 + 0.09 * max(float(i) - 54.0, 0.0));
+            float dt = (walk > 0 ? clamp(t * 0.024, 14.0, 4000.0) * thin : clamp(t * 0.036, 45.0, 4000.0)) * (1.0 + 0.09 * max(float(i) - 54.0, 0.0));
             vec3 p = ro + rd * t;
             float r = length(p);
             vec3 pb = toBody * p;
@@ -227,8 +229,11 @@ void main() {
             // never at the same distance for all rays, which would show as rings.)
             float d;
             if (t - tLook > 80.0 + 420.0 * fract(jitter * 7.13 + float(i) * 0.618034) || t < tLook) {
-                tLook = t;
                 d = cloudDensity(pb, r, walk > 0 ? detail : 0.0);
+                // (Below the base or above the layer nothing has been looked up: taking that for the
+                // weather on the way into a cloud, some rays missed the first few hundred metres of
+                // it, and others lit it as if nothing stood above. It showed as stripes.)
+                tLook = gLooked ? t : -1e9;
             } else {
                 gKeepVig = true;
                 gRain = gW.b;
@@ -237,8 +242,10 @@ void main() {
             }
             d *= 1.0 - smoothstep(80000.0, 300000.0, t);
             if (d < 0.002) {
+                thin = 1.0;
                 // Longer strides still where the weather has no cloud to run into.
-                t += dt * (walk == 0 && gClear > 0.5 ? 2.0 : 1.0);
+                // (And between the billows of one.)
+                t += dt * (walk == 0 ? (gClear > 0.5 ? 2.0 : 1.0) : 1.5);
                 walk = max(walk - 1, 0);
                 continue;
             }
@@ -253,9 +260,13 @@ void main() {
             float sigma = d * uDensity * (1.0 + 1.5 * rain);
             vec3 up = p / r;
             // (Light changes slowly inside: worked out at every other step.)
-            bool relight = lightAge <= 0;
+            bool relight = lightAge <= 0 && (unlit > 0.03 || t - tLit > 150.0 + 0.03 * t);
             lightAge = relight ? (T < 0.35 || t > 30000.0 ? 3 : T < 0.7 || t > 12000.0 ? 2 : 1) : lightAge - 1;
             if (relight) {
+                tLit = t;
+                unlit = 0.0;
+                bool noStorm = gNoStorm;
+                gNoStorm = false; // (there may be one between here and the sun)
                 // Optical depth towards the sun (coarse density, growing steps, the
                 // weather taken as constant over those few kilometres).
                 float od = 0.0;
@@ -283,6 +294,7 @@ void main() {
                 float open = 1.0;
                 if (t < 25000.0 || (inStorm > 0.5 && !brief)) open = mix(1.0, 0.42, smoothstep(0.0, 0.7, cloudShape(pb + up * mix(140.0, 420.0, hf), r + mix(140.0, 420.0, hf), Ws, Bs, 0.0)));
                 gKeepVig = false;
+                gNoStorm = noStorm;
                 float mu = dot(up, uSunDir);
                 vec3 Tsun = uHasAtm == 1 ? transmittanceToTop(r, mu) : vec3(1.0);
                 Tsun *= smoothstep(-0.1, 0.05, mu);
@@ -310,6 +322,8 @@ void main() {
             L += T * S * (1.0 - stepT);
             wsum += T * (1.0 - stepT);
             tsum += T * (1.0 - stepT) * t;
+            unlit += T * (1.0 - stepT);
+            thin = 1.0 + 0.8 * smoothstep(0.12, 0.03, sigma * dt);
             T *= stepT;
             if (T < 0.035) break;
             t += dt;
@@ -332,7 +346,10 @@ void main() {
     vec3 LpAt = vec3(0.0);
     float TpAt = 1.0;
     bool twDone = false;
-    if (precip) {
+    // From above the base the clouds are in front of all this, and may hide it.
+    bool hidden = T < 0.002 && r0 > Rb + uCloudLift;
+    if (hidden) tw = vec4(0.0, 0.0, 0.0, 1.0);
+    if (precip && !hidden) {
         // (Short looks, at the ground nearby, need few steps.)
         int NP = int(mix(6.0, 22.0, smoothstep(1500.0, 40000.0, p1 - p0)));
         float seg = p1 - p0;
@@ -380,7 +397,7 @@ void main() {
         wp += wt;
         tp += wt * tTw;
     }
-    if (uFogOn == 1) {
+    if (uFogOn == 1 && !hidden) {
         // In front of the rain or behind it, whichever is nearer.
         float tF;
         vec4 fog = marchFog(ro, rd, tStop, toBody, jitter, tF);

@@ -1,5 +1,5 @@
 // Puts the clouds together at full resolution. Each frame the march
-// (clouds_volume.frag) sees one pixel of every 2x2 or 3x3 block, a different one each
+// (clouds_volume.frag) sees one pixel of every 2x2, 3x3 or 4x4 block, a different one each
 // time; the rest come from the picture of the frames before, moved along with
 // camera, planet and wind.
 //   uRawCol: light, transmittance; uRawDist: distance (m, 1e30 none, negative for what turns fast)
@@ -46,7 +46,7 @@ vec4 sharpFetch(vec2 uv) {
 }
 
 void main() {
-    ivec2 px = ivec2(gl_FragCoord.xy), rawMax = textureSize(uRawCol, 0) - 1, pxMax = ivec2(uViewport.xy) - 1;
+    ivec2 px = ivec2(gl_FragCoord.xy), rawMax = (ivec2(uViewport.xy) + uBlock - 1) / uBlock - 1, pxMax = ivec2(uViewport.xy) - 1;
     vec3 rd;
     float tScene = sceneAt(px, rd), zHere = texelFetch(uDepth, px, 0).r;
     float limit = tScene * 1.02 + 2.0;

@@ -265,8 +265,35 @@ vec3 landAlbedo(float temp, float tS, vec4 season, float moist, float extra, flo
     return max(c * (1.0 + zn.a * vec3(0.08, 0.0, -0.08)), vec3(0.0));
 }
 
+// Ground that the clouds hid entirely in the last picture, here and for some way around, needs
+// no colour: they still do.
+uniform int uHidden;            // there is such a picture (1)
+uniform sampler2D uCloudBefore; // a: how much shows through
+uniform sampler2D uCloudBeforeInfo; // r: how far it was (km)
+uniform mat4 uBeforeProj;       // from a direction now (world) to the screen then
+bool hiddenByCloud() {
+    if (uHidden == 0) return false;
+    vec4 q = uBeforeProj * vec4(normalize(vWorldRel), 0.0);
+    if (q.w <= 0.0) return false;
+    vec2 uv = q.xy / q.w * 0.5 + 0.5, m = 14.0 * uViewport.zw;
+    if (any(lessThan(uv, m)) || any(greaterThan(uv, 1.0 - m))) return false;
+    float most = textureLod(uCloudBefore, uv, 0.0).a, far = textureLod(uCloudBeforeInfo, uv, 0.0).r;
+    for (int i = 0; i < 8 && most < 0.002; i++) {
+        float a = float(i) * 0.785398;
+        vec2 u = uv + vec2(cos(a), sin(a)) * m * (0.5 + 0.5 * float(i & 1));
+        most = max(most, textureLod(uCloudBefore, u, 0.0).a);
+        far = max(far, textureLod(uCloudBeforeInfo, u, 0.0).r);
+    }
+    // (A summit coming into view in front of the cloud is not hidden by it.)
+    return most < 0.002 && far * 1000.0 < length(vWorldRel) * 0.85;
+}
+
 void main() {
     vec3 dpx = dFdx(vBodyRel), dpy = dFdy(vBodyRel);
+    if (uDebug == 0 && hiddenByCloud()) {
+        fragColor = vec4(0.0, 0.0, 0.0, 1.0);
+        return;
+    }
     gFoot = sqrt(length(dpx) * length(dpy)); // between the long and short axes at grazing angles
     vec3 uvl = vTex;
     vec4 P = texture(uPoolP, uvl);

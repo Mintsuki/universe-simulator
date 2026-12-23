@@ -1125,6 +1125,17 @@ void PlanetRenderer::renderBody(Renderer& r, const FrameView& v, const StarSyste
     // sunlit ground even close to the star.
     terrain_.set("uLavaRadiance", (float)((b.type == BodyType::Lava ? 1.0e5 : 3.0e4) * W_TO_SCENE));
     terrain_.set("uDebug", debugMode);
+    {
+        bool before = cloudPrev_.body == b.id && cloudPrev_.frame + 1 == frame_ && cloudCol_[cloudCur_].id && !getenv("NO_CLOUDS") && !getenv("NO_HIDING");
+        terrain_.set("uHidden", before ? 1 : 0);
+        terrain_.set("uCloudBefore", 13);
+        terrain_.set("uCloudBeforeInfo", 14);
+        if (before) {
+            cloudCol_[cloudCur_].bind(13);
+            cloudDist_[cloudCur_].bind(14);
+            terrain_.set("uBeforeProj", cloudPrev_.viewProj);
+        }
+    }
     terrain_.set("uCloudThick", b.atm.cloudThickness);
     {
         bool here = localWx_.body == b.id && localWx_.belowBase && b.type != BodyType::Desert;
@@ -1909,10 +1920,34 @@ void PlanetRenderer::renderPrecipitation(Renderer& r, const FrameView& v, const 
     glDepthMask(GL_TRUE);
 }
 
+// One pixel in four, nine or sixteen a frame. At rest all come to the same picture; the fewer,
+// the longer it takes to sharpen after a move.
+void PlanetRenderer::chooseCloudBlock() {
+    // (Timed now and then only: under some drivers the asking takes longer than the clouds.)
+    if (!cloudTimer_) glGenQueries(1, &cloudTimer_);
+    if (cloudTimed_ && frame_ - cloudTimed_ >= 12u) {
+        GLuint done = 0;
+        GLuint64 ns = 0;
+        glGetQueryObjectuiv(cloudTimer_, GL_QUERY_RESULT_AVAILABLE, &done);
+        if (done) {
+            glGetQueryObjectui64v(cloudTimer_, GL_QUERY_RESULT, &ns);
+            double ms = ns * 1e-6 * cloudTimerBlock_ * cloudTimerBlock_ / 9.0;
+            if (ms < 1000.0) cloudMs_ += (ms - cloudMs_) * (cloudMs_ > 0.0 ? 0.35 : 1.0);
+            if (getenv("PROFILE")) LOGI("clouds: %.1f ms for every 9th pixel, blocks of %d", ms, cloudTimerBlock_);
+            cloudTimed_ = 0;
+        }
+    }
+    int want = fineClouds ? 2 : cloudBlock_ == 2 ? 3 : cloudBlock_;
+    if (!fineClouds && frame_ - cloudBlockSince_ > 90u) {
+        if (want == 3 && cloudMs_ > 11.0) want = 4;
+        else if (want == 4 && cloudMs_ < 8.0) want = 3;
+    }
+    if (const char* e = getenv("CLOUD_BLOCK")) want = std::clamp(atoi(e), 2, 4); // testing
+    if (want != cloudBlock_) cloudBlock_ = want, cloudBlockSince_ = frame_;
+}
+
 void PlanetRenderer::ensureCloudTargets(int w, int h) {
-    const int B = fineClouds ? 2 : 3;
-    if (w == cloudW_ && h == cloudH_ && B == cloudBlock_) return;
-    cloudBlock_ = B;
+    if (w == cloudW_ && h == cloudH_) return;
     cloudW_ = w;
     cloudH_ = h;
     auto pair = [](Framebuffer& fbo, Texture& col, Texture& dist, int tw, int th, GLenum distFmt) {
@@ -1929,7 +1964,7 @@ void PlanetRenderer::ensureCloudTargets(int w, int h) {
         glDrawBuffers(2, bufs);
         fbo.complete();
     };
-    pair(cloudRawFbo_, cloudRawCol_, cloudRawDist_, (w + B - 1) / B, (h + B - 1) / B, GL_R32F);
+    pair(cloudRawFbo_, cloudRawCol_, cloudRawDist_, (w + 1) / 2, (h + 1) / 2, GL_R32F); // (larger blocks use a corner of it)
     for (int k = 0; k < 2; k++) pair(cloudFbo_[k], cloudCol_[k], cloudDist_[k], w, h, GL_RGBA16F);
     cloudPrev_ = CloudHistory(); // no valid history after a resize
 }
@@ -1996,6 +2031,7 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
         if (vol) {
             ensureCloudNoise();
             ensureCloudTargets(v.width, v.height);
+            chooseCloudBlock();
             int prev = cloudCur_;
             cloudCur_ = 1 - cloudCur_;
             dmat3 bodyRot = glm::mat3_cast(b.orientation(simTime));
@@ -2008,7 +2044,8 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
             glViewport(0, 0, (cloudW_ + block - 1) / block, (cloudH_ + block - 1) / block);
             static const ivec2 order2[4] = {{0, 0}, {1, 1}, {1, 0}, {0, 1}};
             static const ivec2 order3[9] = {{1, 1}, {0, 2}, {2, 0}, {0, 0}, {2, 2}, {0, 1}, {2, 1}, {1, 0}, {1, 2}};
-            const ivec2 sub = block == 2 ? order2[frame_ & 3] : order3[frame_ % 9];
+            static const ivec2 order4[16] = {{0, 0}, {2, 2}, {2, 0}, {0, 2}, {1, 1}, {3, 3}, {3, 1}, {1, 3}, {1, 0}, {3, 2}, {3, 0}, {1, 2}, {0, 1}, {2, 3}, {2, 1}, {0, 3}};
+            const ivec2 sub = block == 2 ? order2[frame_ & 3] : block == 3 ? order3[frame_ % 9] : order4[frame_ & 15];
             vec3 drift(0.0f);
             float flash = 0.0f;
             // Dual-source blend factors with two draw buffers are invalid even when
@@ -2059,7 +2096,9 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
             }
             cloudVol_.set("uSub", sub);
             cloudVol_.set("uBlock", block);
-            cloudVol_.set("uFrame", (int)(frame_ % 1024));
+            // The turns of one pixel (every 4th, 9th or 16th frame) must each come well apart from
+            // the last ones, or the pixels of a block settle at different values: a mesh.
+            cloudVol_.set("uJitter", (float)glm::fract((double)(frame_ % 4096) * (block == 4 ? (5.0 + 0.61803399) / 16.0 : 0.61803399)));
             // Cloud detail drifts with the wind at the camera (accumulated, so a
             // changing wind changes the speed, never the position).
             {
@@ -2110,7 +2149,14 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
             cloudVol_.set("uSnowShafts", localWx_.snow ? 1 : 0);
             cloudVol_.set("uRainWindB", vec3(localWx_.windMeanB)); // gusts would make whole shafts sway
             cloudVol_.set("uRainFall", (float)((localWx_.snow ? 1.5 : 8.0) * localWx_.fall));
+            bool timed = !cloudTimed_ && frame_ % 16 == 0;
+            if (timed) {
+                cloudTimed_ = frame_;
+                cloudTimerBlock_ = block;
+                glBeginQuery(GL_TIME_ELAPSED, cloudTimer_);
+            }
             r.drawFullscreen();
+            if (timed) glEndQuery(GL_TIME_ELAPSED);
             gpuProfile("clouds");
             // The full picture.
             cloudFbo_[cloudCur_].bind();
