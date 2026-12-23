@@ -307,8 +307,8 @@ private:
         uint32_t frame = 0;
         double time = 0;
         mat4 viewProj{1.0f};
-        mat3 bodyRot{1.0f};
-        vec3 centerRel{0.0f};
+        dmat3 bodyRot{1.0};
+        dvec3 centerRel{0.0};
     } cloudPrev_;
     bool cloudNoiseReady_ = false;
     void ensureCloudTargets(int w, int h);

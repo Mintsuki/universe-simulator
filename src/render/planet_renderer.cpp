@@ -1998,8 +1998,8 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
             ensureCloudTargets(v.width, v.height);
             int prev = cloudCur_;
             cloudCur_ = 1 - cloudCur_;
-            mat3 bodyRot = mat3(glm::mat3_cast(b.orientation(simTime)));
-            vec3 centerRel = vec3(sys.bodyPos(it.idx) - v.camPos);
+            dmat3 bodyRot = glm::mat3_cast(b.orientation(simTime));
+            dvec3 centerRel = sys.bodyPos(it.idx) - v.camPos;
             bool history = cloudPrev_.body == b.id && cloudPrev_.frame + 1 == frame_ && std::abs(simTime - cloudPrev_.time) < 20.0 && !getenv("NO_CLOUD_TAA");
             cloudRawFbo_.bind();
             GLenum bufs[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
@@ -2130,12 +2130,15 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
             cloudResolve_.set("uSub", sub);
             cloudResolve_.set("uBlock", block);
             cloudResolve_.set("uHistory", history ? 1 : 0);
-            cloudResolve_.set("uCenterRel", centerRel);
-            cloudResolve_.set("uBodyRot", bodyRot);
             cloudResolve_.set("uPrevViewProj", cloudPrev_.viewProj);
-            cloudResolve_.set("uPrevBodyRot", cloudPrev_.bodyRot);
-            cloudResolve_.set("uPrevCenterRel", cloudPrev_.centerRel);
-            cloudResolve_.set("uOffsetDelta", drift);
+            {
+                // Where things were as seen from the camera then, from where they are now. (By way of
+                // the planet's centre, thousands of kilometres off, single precision is half a metre
+                // out: with time paused by the same half metre every frame, and the picture creeps.)
+                dmat3 toPrev = cloudPrev_.bodyRot * glm::transpose(bodyRot);
+                cloudResolve_.set("uToPrev", mat3(toPrev));
+                cloudResolve_.set("uPrevShift", vec3(cloudPrev_.centerRel - toPrev * centerRel + cloudPrev_.bodyRot * dvec3(drift)));
+            }
             cloudResolve_.set("uFlash", flash);
             r.drawFullscreen();
             gpuProfile("cloud resolve");

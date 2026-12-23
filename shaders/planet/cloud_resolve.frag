@@ -17,12 +17,9 @@ uniform sampler2D uPrevCol, uPrevInfo;
 uniform ivec2 uSub;           // the pixel of each block seen this frame
 uniform int uBlock;           // side of the blocks
 uniform int uHistory;         // the previous picture is valid
-uniform vec3 uCenterRel;
-uniform mat3 uBodyRot;
 uniform mat4 uPrevViewProj;   // previous frame (rotation-only view, camera at origin)
-uniform mat3 uPrevBodyRot;
-uniform vec3 uPrevCenterRel;
-uniform vec3 uOffsetDelta;    // drift of the clouds since the previous frame (body frame, m)
+uniform mat3 uToPrev;         // from a place relative to the camera now to the same bit of
+uniform vec3 uPrevShift;      // cloud relative to the camera then: turn, then move (m)
 uniform float uFlash;         // lightning lights them up: 0..1
 
 const float NONE = 60000.0;
@@ -125,8 +122,7 @@ void main() {
     if (uHistory == 1) {
         // Where this bit of cloud was in the last picture.
         float tRef = nowD < 1e29 ? nowD : dW > 1e-5 ? dSum / dW : min(tScene, 40000.0);
-        vec3 pb = transpose(uBodyRot) * (rd * tRef - uCenterRel) + uOffsetDelta;
-        vec3 prevRel = uPrevBodyRot * pb + uPrevCenterRel;
+        vec3 prevRel = uToPrev * (rd * tRef) + uPrevShift;
         vec4 pc = uPrevViewProj * vec4(prevRel, 1.0);
         vec2 puv = pc.xy / max(pc.w, 1e-6) * 0.5 + 0.5;
         if (pc.w > 0.0 && all(greaterThan(puv, vec2(0.0))) && all(lessThan(puv, vec2(1.0)))) {
