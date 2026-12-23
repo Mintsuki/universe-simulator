@@ -1,5 +1,6 @@
-// Volumetric clouds, ray marched at half resolution through the cloud shell
-// (radius uCloudR to uCloudR + uCloudThick). The weather cube map gives cover,
+// Volumetric clouds, ray marched through the cloud shell (radius uCloudR to
+// uCloudR + uCloudThick) for one pixel of every 2x2 block; cloud_resolve.frag
+// puts the full picture together over the frames. The weather cube map gives cover,
 // cloud type (height and shape), precipitation and storm activity; tileable
 // Perlin-Worley noise shapes and erodes the cloud bodies. Lighting: a short
 // march towards the sun for self shadowing with a multiple scattering
@@ -12,7 +13,7 @@
 
 in vec2 vUV;
 layout(location = 0) out vec4 outCloud; // rgb: in-scattered light, a: transmittance
-layout(location = 1) out float outDist; // metres to the cloud, 1e30 for none
+layout(location = 1) out float outDist; // metres to the cloud, 1e30 for none (negative: turning fast)
 
 uniform sampler2D uDepth;     // full resolution scene depth
 uniform vec3 uCenterRel;      // planet centre relative to the camera (world, m)
@@ -24,15 +25,9 @@ uniform float uTime;
 uniform int uSteps;
 uniform float uDensity;       // extinction (1/m) of the densest cloud
 uniform float uPxAngle;       // radians per full-resolution pixel
-uniform int uHistory;         // previous frame's result is valid
-uniform sampler2D uPrevCol;
-uniform sampler2D uPrevDist;
-uniform mat4 uPrevViewProj;   // previous frame (rotation-only view, camera at origin)
-uniform mat3 uPrevBodyRot;
-uniform vec3 uPrevCenterRel;
 uniform int uFrame;
+uniform ivec2 uSub;           // the pixel of each 2x2 block to look at
 uniform vec3 uCloudOffset;    // accumulated wind drift of the clouds (body frame, m, wrapped)
-uniform vec3 uOffsetDelta;    // drift since the previous frame
 uniform int uPrecip;          // march rain or snow shafts below the base
 uniform int uSnowShafts;
 uniform vec3 uRainWindB;      // wind below the clouds (body frame, m/s)
@@ -145,12 +140,9 @@ vec4 marchFog(vec3 ro, vec3 rd, float tStop, mat3 toBody, float jitter, out floa
 }
 
 void main() {
-    ivec2 hp = ivec2(gl_FragCoord.xy);
-    // Farthest scene surface in this pixel's 2x2 block (reversed Z: smaller is farther).
-    float dmin = 1.0;
-    for (int j = 0; j < 2; j++)
-        for (int i = 0; i < 2; i++) dmin = min(dmin, texelFetch(uDepth, hp * 2 + ivec2(i, j), 0).r);
-    vec2 ndc = vUV * 2.0 - 1.0;
+    ivec2 fp = min(ivec2(gl_FragCoord.xy) * 2 + uSub, ivec2(uViewport.xy) - 1);
+    float dmin = texelFetch(uDepth, fp, 0).r;
+    vec2 ndc = (vec2(fp) + 0.5) / uViewport.xy * 2.0 - 1.0;
     vec3 rd = rayDirFromNdc(ndc);
     vec3 fwd = -vec3(uView[0][2], uView[1][2], uView[2][2]);
     float tScene = dmin > 0.0 ? viewZFromDepth(dmin) / max(dot(rd, fwd), 1e-4) : 1e30;
@@ -193,7 +185,7 @@ void main() {
     float ph0 = mix(hg(cosT, 0.75), hg(cosT, -0.2), 0.35);
     float ph1 = mix(hg(cosT, 0.4), hg(cosT, -0.1), 0.35);
     float ph2 = 1.0 / (4.0 * PI);
-    // A different jitter every frame; the temporal blend below averages them.
+    // A different jitter every frame; the blend over the frames averages them.
     float jitter = fract(interleavedGradientNoise(gl_FragCoord.xy) + float(uFrame) * 0.61803399);
 
     vec3 L = vec3(0.0);
@@ -205,18 +197,34 @@ void main() {
         // close by keep their small billows.
         float t = t0 + jitter * clamp(t0 * 0.03, 25.0, 4000.0) * 2.5;
         int walk = 0; // fine steps left before striding again
+        int lightAge = 0;
+        float tLook = -1e9; // where the weather was last looked up
+        vec3 lit = vec3(0.0);
         for (int i = 0; i < uSteps && t < t1; i++) {
             // (Lengthening as the budget runs down, so that long shallow rays reach the
             // far clouds; where some ran out before, the edge between them was speckled.)
-            float dt = clamp(t * 0.03, 25.0, 4000.0) * (walk > 0 ? 1.0 : 2.5) * (1.0 + 0.06 * max(float(i) - 60.0, 0.0));
+            float dt = (walk > 0 ? clamp(t * 0.018, 14.0, 4000.0) : clamp(t * 0.036, 45.0, 4000.0)) * (1.0 + 0.05 * max(float(i) - 90.0, 0.0));
             vec3 p = ro + rd * t;
             float r = length(p);
             vec3 pb = toBody * p;
             float detail = 1.0 - smoothstep(15000.0, 60000.0, t);
-            gFoot = max(t * uPxAngle * 2.0, dt * 0.5); // half resolution; never finer than the step
+            // (As sharp as the pixels, however long the steps: the jitter takes care of those.)
+            gFoot = max(t * uPxAngle * 1.3, walk > 0 ? dt * 0.12 : dt * 0.3);
             // Beyond ~80 km the atmosphere pass takes over with the flat cloud layer
             // (a volume would only alias at that distance).
-            float d = cloudDensity(pb, r, detail) * (1.0 - smoothstep(80000.0, 300000.0, t));
+            // (Detail only ever takes cloud away: no need for it while still searching.)
+            // (The weather changes over kilometres: looked up every few hundred metres.)
+            float d;
+            if (t - tLook > 450.0 || t < tLook) {
+                tLook = t;
+                d = cloudDensity(pb, r, walk > 0 ? detail : 0.0);
+            } else {
+                gKeepVig = true;
+                gRain = gW.b;
+                d = cloudShape(pb, r, gW, gBase, walk > 0 ? detail : 0.0);
+                gKeepVig = false;
+            }
+            d *= 1.0 - smoothstep(80000.0, 300000.0, t);
             if (d < 0.002) {
                 // Longer strides still where the weather has no cloud to run into.
                 t += dt * (walk == 0 && gClear > 0.5 ? 2.4 : 1.0);
@@ -224,43 +232,62 @@ void main() {
                 continue;
             }
             if (walk == 0) {
-                walk = 6;
-                t = max(t - dt * (0.55 + 0.35 * jitter), t0);
+                walk = 7;
+                t = max(t - dt * (0.65 + 0.35 * jitter), t0);
                 continue;
             }
-            walk = 6;
+            walk = 4;
             // Raining clouds are denser and darker underneath.
             float rain = gRain;
             float sigma = d * uDensity * (1.0 + 1.5 * rain);
-            // Optical depth towards the sun (coarse density, growing steps, the
-            // weather taken as constant over those few kilometres).
-            float od = 0.0;
-            bool brief = t > 40000.0 || T < 0.25; // far away or deep inside: fewer, longer steps
-            float ls = mix(4000.0, uCloudThick, smoothstep(0.6, 0.95, gW.g)) * (brief ? 0.09 : 0.04), grow = brief ? 2.4 : 1.8;
-            int NL = brief ? 3 : 5;
-            vec3 q = pb;
-            vec4 Ws = gW;
-            float Bs = gBase;
-            for (int k = 0; k < NL; k++) {
-                q += sunB * ls;
-                od += cloudShape(q, length(q), Ws, Bs, 0.0) * ls;
-                ls *= grow;
-            }
-            od *= uDensity;
             vec3 up = p / r;
-            float mu = dot(up, uSunDir);
-            vec3 Tsun = uHasAtm == 1 ? transmittanceToTop(r, mu) : vec3(1.0);
-            Tsun *= smoothstep(-0.1, 0.05, mu);
-            // Multiple scattering: octaves with weaker extinction and flatter phase.
-            float direct = ph0 * exp(-od) + 0.5 * ph1 * exp(-od * 0.35) + 0.25 * ph2 * exp(-od * 0.12);
-            // Powder: dark edges facing the sun where little light has scattered in yet.
-            float powder = 1.0 - exp(-sigma * 400.0);
-            float hf = clamp((r - Bs) / uCloudThick / cloudTop(Ws.g), 0.0, 1.0);
-            // Sky light on the tops; inside and underneath, light that has scattered
-            // many times is grey.
-            vec3 amb = (mix(overcastAmbient(r, mu), skyAmbient(r, mu), 0.25 + 0.5 * hf) * mix(0.55, 1.0, hf) + vec3(0.002) * smoothstep(-0.1, 0.1, mu)) *
-                       (1.0 - 0.4 * rain);
-            vec3 S = uCloudColor * (Tsun * direct * mix(0.6, 1.0, powder) * 2.4 + amb);
+            // (Light changes slowly inside: worked out at every other step.)
+            bool relight = lightAge <= 0;
+            lightAge = relight ? (T < 0.35 || t > 30000.0 ? 3 : T < 0.7 || t > 12000.0 ? 2 : 1) : lightAge - 1;
+            if (relight) {
+                // Optical depth towards the sun (coarse density, growing steps, the
+                // weather taken as constant over those few kilometres).
+                float od = 0.0;
+                bool brief = t > 40000.0 || T < 0.25; // far away or deep inside: fewer, longer steps
+                float ls = mix(4000.0, uCloudThick, smoothstep(0.6, 0.95, gW.g)) * (brief ? 0.1 : 0.06), grow = brief ? 3.0 : 2.7;
+                int NL = brief ? 2 : 3;
+                vec3 q = pb;
+                vec4 Ws = gW;
+                float Bs = gBase;
+                // Close by, the first step is short and sees the billows themselves, so that
+                // each one is lit on one side and shades the next.
+                float near = 1.0 - smoothstep(9000.0, 22000.0, t);
+                if (!brief && near > 0.0) ls *= mix(1.0, 0.45, near);
+                gKeepVig = true;
+                for (int k = 0; k < NL; k++) {
+                    q += sunB * ls;
+                    od += cloudShape(q, length(q), Ws, Bs, k == 0 && !brief ? 0.9 * near : 0.0) * ls;
+                    ls *= grow;
+                }
+                od *= uDensity;
+                float hf = clamp((r - Bs) / uCloudThick / cloudTop(Ws.g), 0.0, 1.0);
+                // How much sky a place sees: hollows between billows are darker, and blue.
+                float open = 1.0;
+                if (t < 25000.0) open = mix(1.0, 0.42, smoothstep(0.0, 0.7, cloudShape(pb + up * mix(140.0, 420.0, hf), r + mix(140.0, 420.0, hf), Ws, Bs, 0.0)));
+                gKeepVig = false;
+                float mu = dot(up, uSunDir);
+                vec3 Tsun = uHasAtm == 1 ? transmittanceToTop(r, mu) : vec3(1.0);
+                Tsun *= smoothstep(-0.1, 0.05, mu);
+                // Light scattered once, then again and again: each time less is lost on the
+                // way in, and it comes from all sides more evenly.
+                float direct = ph0 * exp(-od) + 0.55 * ph1 * exp(-od * 0.42) + 0.3 * mix(ph1, ph2, 0.6) * exp(-od * 0.17) + 0.17 * ph2 * exp(-od * 0.06);
+                // Thin parts facing the sun have scattered little of it yet: they stay
+                // darker than the bright heart, except against the light, where they glow.
+                float powder = mix(1.0 - exp(-sigma * 160.0 - od * 1.5), 1.0, 0.35 + 0.5 * max(cosT, 0.0));
+                // Sky light on the tops; inside and underneath, light that has scattered
+                // many times is grey.
+                vec3 amb = (mix(overcastAmbient(r, mu), skyAmbient(r, mu), 0.3 + 0.5 * hf) * mix(0.5, 1.05, hf) * open + vec3(0.002) * smoothstep(-0.1, 0.1, mu)) *
+                           (1.0 - 0.4 * rain);
+                // Sunlit ground throws a little warm light up at the undersides.
+                amb += vec3(0.11, 0.105, 0.075) * Tsun * max(mu, 0.0) / PI * (1.0 - hf) * (1.0 - 0.75 * smoothstep(0.4, 0.95, Ws.r));
+                lit = uCloudColor * (Tsun * direct * powder * 2.7 + amb);
+            }
+            vec3 S = lit;
             // Lightning: storm cells light up from inside.
             for (int f = 0; f < uFlashCount; f++) {
                 float fd = length(pb - uFlashes[f].xyz);
@@ -271,7 +298,7 @@ void main() {
             wsum += T * (1.0 - stepT);
             tsum += T * (1.0 - stepT) * t;
             T *= stepT;
-            if (T < 0.02) break;
+            if (T < 0.035) break;
             t += dt;
         }
     }
@@ -288,7 +315,8 @@ void main() {
     float TpAt = 1.0;
     bool twDone = false;
     if (precip) {
-        const int NP = 22;
+        // (Short looks, at the ground nearby, need few steps.)
+        int NP = int(mix(6.0, 22.0, smoothstep(1500.0, 40000.0, p1 - p0)));
         float seg = p1 - p0;
         float tPrev = p0;
         float ext = uSnowShafts == 1 ? 1.1e-3 : 4.5e-4; // per unit density: some km in a downpour, less in snow
@@ -361,37 +389,5 @@ void main() {
     }
     if (wsum > 1e-4) outDist = tsum / wsum;
     outCloud = vec4(L, T);
-    float tEndRef = max(t1, p1);
-
-    // Temporal accumulation: find where this cloud point was last frame (through
-    // the body frame, as clouds turn with the planet) and blend with the history
-    // there when it saw a cloud at about the same distance.
-    if (uHistory == 1) {
-        float tRef = outDist < 1e29 ? outDist : tEndRef;
-        // Clouds drift with the wind: last frame this feature was upwind.
-        vec3 pb = toBody * (ro + rd * tRef) + uOffsetDelta;
-        vec3 prevRel = uPrevBodyRot * pb + uPrevCenterRel;
-        vec4 pc = uPrevViewProj * vec4(prevRel, 1.0);
-        if (pc.w > 0.0) {
-            vec2 puv = pc.xy / pc.w * 0.5 + 0.5;
-            if (all(greaterThan(puv, vec2(0.0))) && all(lessThan(puv, vec2(1.0)))) {
-                vec4 hc = texture(uPrevCol, puv);
-                float hd = texture(uPrevDist, puv).r;
-                float expect = length(prevRel);
-                // Distrust it only when both frames saw a cloud at clearly different
-                // distances (disocclusion) and the view is moving. Faint distant
-                // clouds are hit in some frames and missed in others, and where two
-                // layers overlap the jitter picks either: dropping the history there
-                // made them flicker and speckle.
-                bool both = hd < 1e29 && outDist < 1e29;
-                bool same = !both || abs(hd - expect) < expect * 0.15 + 300.0;
-                float motion = length((puv - vUV) * uViewport.xy);
-                float keep = same ? 0.88 : mix(0.88, 0.4, smoothstep(1.0, 8.0, motion));
-                if (tw.a < 0.98) keep = min(keep, 0.55); // it turns too fast for a long memory
-                outCloud = mix(outCloud, hc, keep);
-                if (both) outDist = mix(outDist, hd, same ? 0.5 : 0.5 * keep);
-                else outDist = min(outDist, hd);
-            }
-        }
-    }
+    if (tw.a < 0.98 && outDist < 1e29) outDist = -outDist; // (it turns: cloud_resolve.frag should not dwell on it)
 }

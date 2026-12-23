@@ -849,10 +849,12 @@ void App::drawUi() {
                 const auto& wx = systemRenderer_->planets()->localWeather();
                 if (wx.body == b.id) {
                     static const char* compass[8] = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"};
+                    // Drizzle from low sheets, steady rain from thick ones, showers from tall clouds.
+                    bool tall = wx.w.y > 0.6f;
                     const char* sky = wx.fog > 0.35 && wx.w.w < 0.5f ? "fog"
                                       : wx.w.w > 0.5f ? "thunderstorm"
-                                      : wx.w.z > 0.35f ? (wx.snow ? "snow" : "rain")
-                                      : wx.w.z > 0.08f ? (wx.snow ? "light snow" : "showers")
+                                      : wx.w.z > 0.35f ? (wx.snow ? (tall ? "snow showers" : "snow") : tall ? "heavy showers" : "rain")
+                                      : wx.w.z > 0.08f ? (wx.snow ? "light snow" : tall ? "showers" : wx.w.y < 0.3f ? "drizzle" : "light rain")
                                       : wx.w.x > 0.75f ? "overcast"
                                       : wx.w.x > 0.3f  ? "cloudy"
                                                        : "clear";
@@ -2007,6 +2009,22 @@ void App::runScript() {
                 for (Bin& q : bins)
                     if (q.n) LOGI("airstats %-24s %6d places: cover %.2f, type %.2f, rain %.3f, thunder %.3f, humidity %.0f%%, air %.1f C", q.name, q.n, q.cover / q.n, q.type / q.n,
                                   q.rain / q.n, q.storm / q.n, 100.0 * q.rh / q.n, q.T / q.n);
+                // What falls from which clouds.
+                struct Kind { const char* name; float lo, hi; int n = 0, wet = 0; double rain = 0; };
+                Kind kinds[] = {{"stratus", 0.0f, 0.1f}, {"stratocumulus", 0.1f, 0.3f}, {"cumulus", 0.3f, 0.6f}, {"towering cumulus", 0.6f, 0.82f}, {"cumulonimbus", 0.82f, 1.01f}, {"nimbostratus", -1.0f, -1.0f}};
+                for (const vec4& q : w) {
+                    if (q.x < 0.12f) continue;
+                    bool nimbo = q.z > 0.25f && q.x > 0.75f && q.y < 0.6f;
+                    for (Kind& k : kinds)
+                        if (nimbo ? k.lo < 0.0f : q.y >= k.lo && q.y < k.hi) {
+                            k.n++;
+                            k.wet += q.z > 0.08f;
+                            k.rain += q.z;
+                            break;
+                        }
+                }
+                for (Kind& k : kinds)
+                    if (k.n) LOGI("airstats clouds %-18s %6d places, rain or snow from %.0f%% of them, %.3f on average", k.name, k.n, 100.0 * k.wet / k.n, k.rain / k.n);
                 double ea, eb, wa, fa, fb;
                 weather::epochs(world_->simTime, ea, eb, wa, fa, fb);
                 for (int set = 0; set < 2; set++) {

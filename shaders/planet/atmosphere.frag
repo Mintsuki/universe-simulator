@@ -162,19 +162,12 @@ void main() {
     vec4 cvol = vec4(0.0, 0.0, 0.0, 1.0);
     float tvol = 1e30;
     if (uVolClouds == 1) {
-        // Nearest cloud among the half-resolution texels the colour is filtered
-        // from, so cloud edges blend instead of switching in 2x2 blocks.
-        vec2 hc = gl_FragCoord.xy * 0.5 - 0.5;
-        ivec2 h0 = ivec2(floor(hc));
-        ivec2 hmax = textureSize(uCloudDist, 0) - 1;
-        for (int j = 0; j < 2; j++)
-            for (int i = 0; i < 2; i++) tvol = min(tvol, texelFetch(uCloudDist, clamp(h0 + ivec2(i, j), ivec2(0), hmax), 0).r);
-        if (tvol < 1e29 && tvol < tScene * 1.02) {
-            // A small tent filter takes out what is left of the ray jitter.
-            vec2 o = 0.6 / vec2(textureSize(uCloudVol, 0));
-            cvol = 0.25 * (texture(uCloudVol, vUV + vec2(o.x, o.y)) + texture(uCloudVol, vUV + vec2(-o.x, o.y)) +
-                           texture(uCloudVol, vUV + vec2(o.x, -o.y)) + texture(uCloudVol, vUV + vec2(-o.x, -o.y)));
-        } else tvol = 1e30;
+        // (From cloud_resolve.frag, pixel for pixel.)
+        float km = texelFetch(uCloudDist, ivec2(gl_FragCoord.xy), 0).r;
+        if (km < 59000.0) {
+            tvol = min(km * 1000.0, tScene * 0.9999);
+            cvol = texelFetch(uCloudVol, ivec2(gl_FragCoord.xy), 0);
+        }
     }
 
     // Cloud shell crossings inside the segment.

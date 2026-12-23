@@ -21,6 +21,7 @@ bool PlanetRenderer::init(Renderer& r) {
     ok &= atmo_.loadGraphics("post/fullscreen.vert", "planet/atmosphere.frag");
     ok &= cloudGen_.loadCompute("planet/cloud_gen.comp");
     ok &= cloudVol_.loadGraphics("post/fullscreen.vert", "planet/clouds_volume.frag");
+    ok &= cloudResolve_.loadGraphics("post/fullscreen.vert", "planet/cloud_resolve.frag");
     ok &= cloudNoiseGen_.loadCompute("planet/cloud_noise.comp");
     ok &= probe_.loadCompute("planet/weather_probe.comp");
     ok &= oro_.loadCompute("planet/orography.comp");
@@ -112,6 +113,7 @@ void PlanetRenderer::reload() {
     atmo_.reload();
     cloudGen_.reload();
     cloudVol_.reload();
+    cloudResolve_.reload();
     cloudNoiseGen_.reload();
     probe_.reload();
     oro_.reload();
@@ -736,6 +738,11 @@ void PlanetRenderer::updateCloudShadow(PlanetGpu& pg, const Body& b, const dvec3
     cloudShadow_.set("uCloudOffset", vec3(pg.cloudOffset));
     cloudShadow_.set("uDensity", 0.04f);
     setOroUniforms(cloudShadow_, b.id, 1);
+    {
+        vec3 evo[4];
+        for (int k = 0; k < 4; k++) evo[k] = vec3(pg.evo[k]);
+        cloudShadow_.setArr("uEvo", evo, 4);
+    }
     cloudShadow_.set("uSunB", vec3(sunB));
     cloudShadow_.set("uSize", CLOUD_SHADOW_SIZE);
     glBindImageTexture(0, cloudShadowTex_.id, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_RG16F);
@@ -1831,24 +1838,25 @@ void PlanetRenderer::renderPrecipitation(Renderer& r, const FrameView& v, const 
 }
 
 void PlanetRenderer::ensureCloudTargets(int w, int h) {
-    int cw = std::max(w / 2, 1), ch = std::max(h / 2, 1);
-    if (cw == cloudW_ && ch == cloudH_) return;
-    cloudW_ = cw;
-    cloudH_ = ch;
-    for (int k = 0; k < 2; k++) {
-        cloudCol_[k].create2D(cw, ch, GL_RGBA16F);
-        cloudCol_[k].filter(GL_LINEAR, GL_LINEAR);
-        cloudCol_[k].wrap(GL_CLAMP_TO_EDGE);
-        cloudDist_[k].create2D(cw, ch, GL_R32F);
-        cloudDist_[k].filter(GL_NEAREST, GL_NEAREST);
-        cloudDist_[k].wrap(GL_CLAMP_TO_EDGE);
-        cloudFbo_[k].create();
-        cloudFbo_[k].attach(GL_COLOR_ATTACHMENT0, cloudCol_[k]);
-        cloudFbo_[k].attach(GL_COLOR_ATTACHMENT1, cloudDist_[k]);
+    if (w == cloudW_ && h == cloudH_) return;
+    cloudW_ = w;
+    cloudH_ = h;
+    auto pair = [](Framebuffer& fbo, Texture& col, Texture& dist, int tw, int th, GLenum distFmt) {
+        col.create2D(tw, th, GL_RGBA16F);
+        col.filter(GL_LINEAR, GL_LINEAR);
+        col.wrap(GL_CLAMP_TO_EDGE);
+        dist.create2D(tw, th, distFmt);
+        dist.filter(GL_NEAREST, GL_NEAREST);
+        dist.wrap(GL_CLAMP_TO_EDGE);
+        fbo.create();
+        fbo.attach(GL_COLOR_ATTACHMENT0, col);
+        fbo.attach(GL_COLOR_ATTACHMENT1, dist);
         GLenum bufs[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
         glDrawBuffers(2, bufs);
-        cloudFbo_[k].complete();
-    }
+        fbo.complete();
+    };
+    pair(cloudRawFbo_, cloudRawCol_, cloudRawDist_, (w + 1) / 2, (h + 1) / 2, GL_R32F);
+    for (int k = 0; k < 2; k++) pair(cloudFbo_[k], cloudCol_[k], cloudDist_[k], w, h, GL_RGBA16F);
     cloudPrev_ = CloudHistory(); // no valid history after a resize
 }
 
@@ -1916,10 +1924,13 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
             mat3 bodyRot = mat3(glm::mat3_cast(b.orientation(simTime)));
             vec3 centerRel = vec3(sys.bodyPos(it.idx) - v.camPos);
             bool history = cloudPrev_.body == b.id && cloudPrev_.frame + 1 == frame_ && !getenv("NO_CLOUD_TAA");
-            cloudFbo_[cloudCur_].bind();
+            cloudRawFbo_.bind();
             GLenum bufs[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
             glDrawBuffers(2, bufs);
-            glViewport(0, 0, cloudW_, cloudH_);
+            glViewport(0, 0, (cloudW_ + 1) / 2, (cloudH_ + 1) / 2);
+            static const ivec2 order[4] = {{0, 0}, {1, 1}, {1, 0}, {0, 1}};
+            const ivec2 sub = order[frame_ & 3];
+            vec3 drift(0.0f);
             // Dual-source blend factors with two draw buffers are invalid even when
             // blending is off.
             glDisable(GL_BLEND);
@@ -1965,14 +1976,7 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
                 cloudVol_.set("uFlashCount", nf);
                 if (nf) glUniform4fv(cloudVol_.loc("uFlashes"), nf, &fl[0].x);
             }
-            cloudVol_.set("uHistory", history ? 1 : 0);
-            cloudVol_.set("uPrevCol", 2);
-            cloudVol_.set("uPrevDist", 3);
-            cloudCol_[prev].bind(2);
-            cloudDist_[prev].bind(3);
-            cloudVol_.set("uPrevViewProj", cloudPrev_.viewProj);
-            cloudVol_.set("uPrevBodyRot", cloudPrev_.bodyRot);
-            cloudVol_.set("uPrevCenterRel", cloudPrev_.centerRel);
+            cloudVol_.set("uSub", sub);
             cloudVol_.set("uFrame", (int)(frame_ % 1024));
             // Cloud detail drifts with the wind at the camera (accumulated, so a
             // changing wind changes the speed, never the position).
@@ -1985,11 +1989,20 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
                 pg.cloudOffset += weather::wind(b, dirB, simTime, 1.0) * dts;
                 const double WRAP = 688000.0; // a multiple of every cloud noise tile
                 pg.cloudOffset = glm::mod(pg.cloudOffset, dvec3(WRAP));
+                {
+                    // The patterns slide past each other at a walking pace, and billows rise.
+                    dvec3 east = glm::normalize(glm::cross(std::abs(dirB.z) < 0.99 ? dvec3(0, 0, 1) : dvec3(1, 0, 0), dirB)), north = glm::cross(dirB, east);
+                    const dvec3 vel[4] = {east * 1.5 + north * 0.7 - dirB * 0.6, east * -1.1 + north * 1.4 - dirB * 0.3, east * 1.9 - north * 2.6, dirB * -1.7 + east * 0.4};
+                    for (int k = 0; k < 4; k++) pg.evo[k] = glm::mod(pg.evo[k] + vel[k] * dts, dvec3(WRAP));
+                    vec3 evo[4];
+                    for (int k = 0; k < 4; k++) evo[k] = vec3(pg.evo[k]);
+                    cloudVol_.setArr("uEvo", evo, 4);
+                }
                 dvec3 delta = pg.cloudOffset - before;
                 for (int k = 0; k < 3; k++)
                     if (std::abs(delta[k]) > WRAP * 0.5) delta[k] -= std::copysign(WRAP, delta[k]);
                 cloudVol_.set("uCloudOffset", vec3(pg.cloudOffset));
-                cloudVol_.set("uOffsetDelta", vec3(delta));
+                drift = vec3(delta);
             }
             bool shafts = localWx_.body == b.id && b.type != BodyType::Desert && !getenv("NO_PRECIP");
             {
@@ -2017,6 +2030,31 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
             cloudVol_.set("uRainFall", (float)((localWx_.snow ? 1.5 : 8.0) * localWx_.fall));
             r.drawFullscreen();
             gpuProfile("clouds");
+            // The full picture.
+            cloudFbo_[cloudCur_].bind();
+            glDrawBuffers(2, bufs);
+            glViewport(0, 0, cloudW_, cloudH_);
+            cloudResolve_.use();
+            cloudResolve_.set("uDepth", 0);
+            r.depthCopy().bind(0);
+            cloudResolve_.set("uRawCol", 1);
+            cloudRawCol_.bind(1);
+            cloudResolve_.set("uRawDist", 4);
+            cloudRawDist_.bind(4);
+            cloudResolve_.set("uPrevCol", 2);
+            cloudCol_[prev].bind(2);
+            cloudResolve_.set("uPrevInfo", 3);
+            cloudDist_[prev].bind(3);
+            cloudResolve_.set("uSub", sub);
+            cloudResolve_.set("uHistory", history ? 1 : 0);
+            cloudResolve_.set("uCenterRel", centerRel);
+            cloudResolve_.set("uBodyRot", bodyRot);
+            cloudResolve_.set("uPrevViewProj", cloudPrev_.viewProj);
+            cloudResolve_.set("uPrevBodyRot", cloudPrev_.bodyRot);
+            cloudResolve_.set("uPrevCenterRel", cloudPrev_.centerRel);
+            cloudResolve_.set("uOffsetDelta", drift);
+            r.drawFullscreen();
+            gpuProfile("cloud resolve");
             cloudPrev_.body = b.id;
             cloudPrev_.frame = frame_;
             cloudPrev_.viewProj = v.viewProj;

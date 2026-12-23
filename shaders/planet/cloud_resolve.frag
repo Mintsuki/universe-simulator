@@ -1,0 +1,139 @@
+// Puts the clouds together at full resolution. Each frame the march
+// (clouds_volume.frag) sees one pixel of every 2x2 block, a different one each
+// time; the rest come from the picture of the frames before, moved along with
+// camera, planet and wind.
+//   uRawCol: light, transmittance; uRawDist: distance (m, 1e30 none, negative for what turns fast)
+//   out: the same light and transmittance; and in km the distance (60000 none), how
+//   far the scene behind it was, and how many looks went into it.
+#include "common/common.glsl"
+
+in vec2 vUV;
+layout(location = 0) out vec4 outCol;
+layout(location = 1) out vec4 outInfo;
+
+uniform sampler2D uDepth;
+uniform sampler2D uRawCol, uRawDist;
+uniform sampler2D uPrevCol, uPrevInfo;
+uniform ivec2 uSub;           // the pixel of each block seen this frame
+uniform int uHistory;         // the previous picture is valid
+uniform vec3 uCenterRel;
+uniform mat3 uBodyRot;
+uniform mat4 uPrevViewProj;   // previous frame (rotation-only view, camera at origin)
+uniform mat3 uPrevBodyRot;
+uniform vec3 uPrevCenterRel;
+uniform vec3 uOffsetDelta;    // drift of the clouds since the previous frame (body frame, m)
+
+const float NONE = 60000.0;
+
+float sceneAt(ivec2 p, out vec3 rd) {
+    rd = rayDirFromNdc((vec2(p) + 0.5) / uViewport.xy * 2.0 - 1.0);
+    float d = texelFetch(uDepth, p, 0).r;
+    vec3 fwd = -vec3(uView[0][2], uView[1][2], uView[2][2]);
+    return d > 0.0 ? viewZFromDepth(d) / max(dot(rd, fwd), 1e-4) : 1e30;
+}
+
+// The previous picture between its pixels, without the blur of plain bilinear
+// (Catmull-Rom in five fetches).
+vec4 sharpFetch(vec2 uv) {
+    vec2 size = uViewport.xy, p = uv * size, c = floor(p - 0.5) + 0.5, f = p - c;
+    vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f);
+    vec2 w12 = w1 + w2, t0 = (c - 1.0) / size, t3 = (c + 2.0) / size, t12 = (c + w2 / w12) / size;
+    vec4 s = textureLod(uPrevCol, vec2(t12.x, t0.y), 0.0) * (w12.x * w0.y) + textureLod(uPrevCol, vec2(t0.x, t12.y), 0.0) * (w0.x * w12.y) +
+             textureLod(uPrevCol, t12, 0.0) * (w12.x * w12.y) + textureLod(uPrevCol, vec2(t3.x, t12.y), 0.0) * (w3.x * w12.y) +
+             textureLod(uPrevCol, vec2(t12.x, t3.y), 0.0) * (w12.x * w3.y);
+    float w = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+    return s / w;
+}
+
+void main() {
+    ivec2 px = ivec2(gl_FragCoord.xy), rawMax = textureSize(uRawCol, 0) - 1, pxMax = ivec2(uViewport.xy) - 1;
+    vec3 rd;
+    float tScene = sceneAt(px, rd), zHere = texelFetch(uDepth, px, 0).r;
+    float limit = tScene * 1.02 + 2.0;
+
+    // What this frame saw around here: only looks that ended on the same surface count.
+    ivec2 h0 = ivec2(floor(vec2(px - uSub) * 0.5 + 0.5));
+    vec4 sum = vec4(0.0), sum2 = vec4(0.0), blend = vec4(0.0), mine = vec4(0.0, 0.0, 0.0, 1.0);
+    float n = 0.0, wb = 0.0, dSum = 0.0, dW = 0.0, mineD = 1e30, turning = 0.0;
+    bool fresh = false;
+    for (int j = -1; j <= 1; j++)
+        for (int i = -1; i <= 1; i++) {
+            if (i * j != 0) continue; // (the nearest and its four neighbours)
+            ivec2 h = clamp(h0 + ivec2(i, j), ivec2(0), rawMax);
+            ivec2 at = min(h * 2 + uSub, pxMax);
+            vec4 c = texelFetch(uRawCol, h, 0);
+            float d = texelFetch(uRawDist, h, 0).r;
+            if (d < 0.0) { d = -d; turning = 1.0; }
+            if (at == px) { fresh = true; mine = c; mineD = d; }
+            float z = texelFetch(uDepth, at, 0).r; // (reversed: near over distance)
+            if ((zHere > 0.0) != (z > 0.0) || (zHere > 0.0 && abs(z - zHere) > 0.12 * max(z, zHere) + 3.0 / uCamInfo.x * z * zHere)) continue;
+            if (d < 1e29 && d > limit) continue;
+            vec2 off = vec2(at - px);
+            float w = exp(-dot(off, off) * 0.55);
+            sum += c;
+            sum2 += c * c;
+            n += 1.0;
+            blend += c * w;
+            wb += w;
+            if (d < 1e29) {
+                float o = w * (1.0 - c.a);
+                dSum += d * o;
+                dW += o;
+            }
+        }
+    vec4 now = wb > 0.0 ? blend / wb : vec4(0.0, 0.0, 0.0, 1.0);
+    float nowD = dW > 1e-5 ? dSum / dW : 1e30;
+    if (fresh) {
+        now = mine;
+        nowD = mineD;
+    }
+
+    vec4 col = now;
+    float dist = nowD, looks = fresh ? 1.0 : 0.0;
+    if (uHistory == 1) {
+        // Where this bit of cloud was in the last picture.
+        float tRef = nowD < 1e29 ? nowD : dW > 1e-5 ? dSum / dW : min(tScene, 40000.0);
+        vec3 pb = transpose(uBodyRot) * (rd * tRef - uCenterRel) + uOffsetDelta;
+        vec3 prevRel = uPrevBodyRot * pb + uPrevCenterRel;
+        vec4 pc = uPrevViewProj * vec4(prevRel, 1.0);
+        vec2 puv = pc.xy / max(pc.w, 1e-6) * 0.5 + 0.5;
+        if (pc.w > 0.0 && all(greaterThan(puv, vec2(0.0))) && all(lessThan(puv, vec2(1.0)))) {
+            vec4 info = texelFetch(uPrevInfo, clamp(ivec2(puv * uViewport.xy), ivec2(0), pxMax), 0);
+            float hd = info.r >= NONE * 0.99 ? 1e30 : info.r * 1000.0;
+            float hs = info.g >= NONE * 0.99 ? 1e30 : info.g * 1000.0;
+            float motion = length((puv - vUV) * uViewport.xy), moved = length(prevRel) - tRef;
+            // It must not come from behind what stands here now, nor have been cut
+            // off by something that has moved out of the way.
+            bool behind = hd < 1e29 && hd > limit + max(moved, 0.0) + 0.02 * hd;
+            bool cut = hs < 1e29 && hs < min(tRef, tScene) * 0.93 - 3.0;
+            if (!behind && !cut && info.b > 0.5) {
+                vec4 past = motion < 0.002 ? texelFetch(uPrevCol, px, 0) : max(sharpFetch(puv), vec4(0.0));
+                past.a = min(past.a, 1.0);
+                float rough = 0.0;
+                if (n > 2.5) {
+                    // Keep it within what can be seen around here, strictly when the view
+                    // moves, loosely when it rests (single looks are noisy).
+                    vec4 mean = sum / n, dev = sqrt(max(sum2 / n - mean * mean, vec4(0.0)));
+                    float slack = mix(3.5, 1.3, max(smoothstep(0.5, 5.0, motion), turning));
+                    rough = smoothstep(0.04, 0.3, dev.a); // looks that disagree: a thin edge, better smoothed
+                    past = clamp(past, mean - dev * slack - 0.004, mean + dev * slack + 0.004);
+                }
+                looks = min(info.b + (fresh ? 1.0 : 0.0), 20.0);
+                float least = mix(0.055, 0.3, max(smoothstep(1.0, 8.0, motion), turning));
+                // (Pixels not seen this time lean on their neighbours only a little.)
+                float k = fresh ? max(1.0 / looks, least) : wb > 0.0 ? max(0.25 / (info.b * info.b), 0.008 + 0.06 * rough) : 0.0;
+                col = mix(past, now, k);
+                float a = (1.0 - past.a) * (1.0 - k), b = (1.0 - now.a) * k;
+                if (hd > 1e29) a = 0.0;
+                if (nowD > 1e29) b = 0.0;
+                dist = a + b > 1e-5 ? ((a > 0.0 ? hd * a : 0.0) + (b > 0.0 ? nowD * b : 0.0)) / (a + b) : 1e30;
+            } else looks = 1.0;
+        } else looks = 1.0;
+    } else looks = 1.0;
+    // Next to nothing there: then there is no distance to remember either.
+    if (1.0 - col.a < 0.0015 && max(col.r, max(col.g, col.b)) < 1e-4) dist = 1e30;
+    else dist = min(dist, tScene);
+    outCol = col;
+    outInfo = vec4(dist > 1e29 ? NONE : dist * 0.001, tScene > 5e7 ? NONE : tScene * 0.001, looks, 0.0);
+}

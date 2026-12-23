@@ -82,7 +82,8 @@ vec4 highCloud(int k, vec3 pw, float t, vec3 rd) {
         float turn = (hcNoise(p, 344000.0, foot) - 0.5) * 5.0;
         vec3 s = e * cos(turn) + n * sin(turn);
         float wide = hcNoise(p, 86000.0, foot) * 0.5 + hcNoise(p, 43000.0, foot) * 0.5, fine = 0.0, hair = 0.0;
-        for (int i = -3; i <= 3; i++) {
+        float wS = 1.0 - smoothstep(0.25, 0.55, kind), wR = smoothstep(0.62, 0.85, kind), wV = 1.0 - max(wS, wR);
+        for (int i = -3; i <= 3 && wS > 0.0; i++) {
             float x = float(i);
             // (Hooked ends: the fall line curves.)
             vec3 bend = cross(up, s) * x * x;
@@ -95,11 +96,24 @@ vec4 highCloud(int k, vec3 pw, float t, vec3 rd) {
         float fibre = smoothstep(0.4, 0.66, 0.5 + (fine - 0.5) * 2.3 + (hair - 0.5) * 1.5);
         float patches = smoothstep(0.42, 0.95, amt * 0.8 + (wide - 0.5) * 2.2 + (fine - 0.5) * 1.2);
         float streaks = patches * (0.12 + 0.88 * fibre);
-        float ripples = smoothstep(0.5, 0.72, hcNoiseG(p, 5375.0, foot) * 0.75 + hcNoise(p, 2687.5, foot) * 0.25) *
-                        smoothstep(0.35, 0.75, amt + (hcNoise(p, 86000.0, foot) - 0.5) * 1.2);
+        // Ripples: grains and rows a couple of hundred metres across, in patches with
+        // much clear sky between them, melting into a film at their edges and far away.
+        float ripples = 0.0;
+        if (kind > 0.55) {
+            float patchy = amt * 0.55 + (hcNoise(p, 86000.0, foot) - 0.5) * 2.6 + (hcNoise(p, 21500.0, foot) - 0.5) * 1.5;
+            float in01 = smoothstep(0.3, 0.75, patchy);
+            if (in01 > 0.0) {
+                // (Rows bend gently and come and go.)
+                float bendy = (hcNoise(p, 344000.0, foot) - 0.5) * 6000.0 + (hcNoiseG(p, 86000.0, foot) - 0.5) * 800.0;
+                float rows = 0.5 + 0.5 * sin((dot(p, n) + 0.35 * dot(p, e) + bendy) * (6.2832 / 620.0));
+                float grain = hcNoiseG(p, 2687.5, foot) * 0.5 + hcNoiseG(p.yzx + 311.0, 1720.0, foot) * 0.32 + hcNoise(p, 860.0, foot) * 0.18;
+                float g2 = (grain - 0.5) * 1.5 + 0.5 + (rows - 0.5) * 0.3 * smoothstep(0.4, 0.6, hcNoiseG(p, 21500.0, foot));
+                float seen = 1.0 - smoothstep(60.0, 260.0, foot);
+                ripples = in01 * mix(0.5, smoothstep(0.32, 0.72, g2) * 0.9 + 0.1, seen);
+            }
+        }
         float veil = amt * (0.75 + 0.5 * (wide - 0.5));
-        float wS = 1.0 - smoothstep(0.25, 0.55, kind), wR = smoothstep(0.62, 0.85, kind), wV = 1.0 - max(wS, wR);
-        alpha = streaks * 0.62 * wS + ripples * 0.42 * wR + veil * 0.34 * wV + veil * 0.05;
+        alpha = streaks * 0.62 * wS + ripples * 0.33 * wR + veil * 0.34 * wV + veil * 0.05;
         forward = 0.5 + 2.2 * pow(max(cosT, 0.0), 6.0);
         // Hexagonal ice crystals bend sunlight by at least 22 degrees: a halo, red
         // inside, and bright spots beside a low sun (flat crystals falling level).

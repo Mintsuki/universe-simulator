@@ -44,6 +44,7 @@ struct PlanetGpu {
     Texture clouds[2];        // front is displayed while the back one is built face by face
     Texture high[2];          // the clouds above (cirrus and the like)
     dvec3 cloudOffset{0.0};   // accumulated wind drift of the cloud detail (body frame, wrapped)
+    dvec3 evo[4]{};           // drift of the patterns of a cloud against each other (cloud_shape.glsl)
     double offsetTime = -1.0;
     dvec3 sunB{1, 0, 0};      // direction of the sun (body frame)
     weather::Season season;
@@ -243,12 +244,13 @@ private:
     float flashIntensity(const Flash& f, double now) const;
     double rnd(); // 0..1, for lightning
     size_t probeCap_ = 0;
-    // Volumetric clouds: tileable noise, and half-resolution targets (light and
-    // transmittance, distance) that the atmosphere pass composites.
-    // Two sets, alternating: each frame blends with the previous one (temporal
-    // accumulation of the jittered march).
-    Texture cloudNoise_, cloudCol_[2], cloudDist_[2];
-    Framebuffer cloudFbo_[2];
+    // Volumetric clouds: tileable noise; what the march saw this frame, at half
+    // resolution (light and transmittance, distance); and the full picture put
+    // together from it over the frames, which the atmosphere pass composites (two
+    // of them, alternating).
+    Texture cloudNoise_, cloudRawCol_, cloudRawDist_, cloudCol_[2], cloudDist_[2];
+    Framebuffer cloudRawFbo_, cloudFbo_[2];
+    Shader cloudResolve_;
     int cloudCur_ = 0;
     int cloudW_ = 0, cloudH_ = 0;
     struct CloudHistory {
