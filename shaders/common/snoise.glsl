@@ -16,10 +16,13 @@ float mod289f(float x) { return x - floor((x + 0.5f) * (1.0f / 289.0f)) * 289.0f
 
 float permute289(float x) { return mod289f((x * 34.0f + 10.0f) * x); }
 
+// The offsets (multiples of 289) keep the arguments positive: lattice points of a
+// chunk may lie below zero, and some GPU stacks get the floor of a small
+// negative number wrong, which gave the same crater two shapes in two chunks.
 float hash3f(vec3 c, float seed) {
-    float h = permute289(mod289f(c.x + seed));
-    h = permute289(mod289f(h + c.y));
-    return permute289(mod289f(h + c.z));
+    float h = permute289(mod289f(c.x + seed + 578.0f));
+    h = permute289(mod289f(h + c.y + 578.0f));
+    return permute289(mod289f(h + c.z + 578.0f));
 }
 
 vec3 hashGrad(vec3 c, float seed) {
@@ -94,11 +97,14 @@ float craterShape(float d, float depth, float rim) {
     float bowl = max(d * d - 1.0f, -0.65f) * depth;
     float inside = 1.0f - smoothstep(0.85f, 1.05f, d);
     float r = rim * exp(-(d - 1.0f) * (d - 1.0f) * 28.0f);
-    float ejecta = d > 1.0f ? rim * 0.35f / (d * d * d) * (1.0f - smoothstep(1.8f, 2.6f, d)) : 0.0f;
+    // (Inside the rim the blanket tapers off: cut at the crest it would leave a ledge.)
+    float fall = d > 1.0f ? 1.0f / (d * d * d) : smoothstep(0.75f, 1.0f, d);
+    float ejecta = rim * 0.35f * fall * (1.0f - smoothstep(1.8f, 2.6f, d));
     return bowl * inside + r + ejecta;
 }
 
-// One octave of craters on a 3D lattice: returns (height, crater interior mask).
+// One octave of craters on a 3D lattice: returns (height, freshness mask of young
+// craters and the ejecta around them).
 vec2 craterLayer(vec3 base, vec3 p, float seed, float density) {
     vec3 fl = floor(p);
     vec3 c0 = base + fl;
@@ -115,11 +121,18 @@ vec2 craterLayer(vec3 base, vec3 p, float seed, float density) {
                 vec3 j = hashVec(c, mod289f(seed + 77.0f));
                 vec3 center = o + j;
                 float R = 0.22f + 0.28f * hv.y;
-                float d = length(f - center) / R;
-                if (d < 2.6f) {
+                float dist = length(f - center);
+                float d = dist / R;
+                if (d < 2.6f && dist < 1.0f) {
                     float freshness = hv.z;
-                    h += craterShape(d, 0.35f * (0.4f + 0.6f * freshness), 0.12f * freshness) * R;
-                    mask = max(mask, 1.0f - smoothstep(0.8f, 1.1f, d));
+                    // Only the neighbouring cells are searched, so the ejecta must end within
+                    // one cell or they would break off in a step along the lattice.
+                    float edge = 1.0f - smoothstep(0.8f, 1.0f, dist);
+                    h += craterShape(d, 0.35f * (0.4f + 0.6f * freshness), 0.12f * freshness) * R * edge;
+                    // Few are young enough to be bright still, most of all along the rim.
+                    float young = freshness * freshness;
+                    young = young * young * freshness;
+                    mask = max(mask, (1.0f - smoothstep(1.0f, 2.4f, d)) * mix(0.45f, 1.0f, smoothstep(0.3f, 1.0f, d)) * young * edge);
                 }
             }
         }

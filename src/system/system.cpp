@@ -184,7 +184,7 @@ static void configureBody(Body& b, Rng& r, double teq) {
         s.tempRangeC = (float)r.range(50, 90);
         s.iceCap = hot ? 0.0f : (float)r.range(0.0, 0.6);
         double t = r.uniform();
-        vec3 base = t < 0.5 ? vec3(0.55f, 0.28f, 0.14f) : (t < 0.8 ? vec3(0.62f, 0.48f, 0.3f) : vec3(0.5f, 0.42f, 0.38f));
+        vec3 base = t < 0.5 ? vec3(0.49f, 0.31f, 0.195f) : (t < 0.8 ? vec3(0.57f, 0.46f, 0.32f) : vec3(0.48f, 0.42f, 0.38f));
         s.rockColor = jitter(r, base, 0.12f);
         s.rockColor2 = jitter(r, base * 0.6f, 0.12f);
         s.sandColor = jitter(r, glm::min(base * 1.25f, vec3(1.0f)), 0.1f);
@@ -379,8 +379,10 @@ static void configureBody(Body& b, Rng& r, double teq) {
         s.plateaus = (float)gr.range(0.2, 0.7);
         break;
     case BodyType::Barren:
+        // No wind or water to carve tables and steps out of the rock.
         s.volcanoes *= 0.5f;
-        s.terraces *= 0.3f;
+        s.plateaus = 0.0f;
+        s.terraces = 0.0f;
         break;
     case BodyType::Ice:
         s.volcanoes = 0.0f;

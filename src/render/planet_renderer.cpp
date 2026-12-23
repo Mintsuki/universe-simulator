@@ -4,6 +4,7 @@
 #include "core/log.h"
 #include "core/rng.h"
 #include "planet/weather.h"
+#include <sstream>
 #include <algorithm>
 #include <cstdlib>
 #include <functional>
@@ -206,6 +207,7 @@ void PlanetRenderer::upload(PlanetGpu& pg) {
         // The macro range plus room for volcanoes and tablelands on top of it.
         n->hCenter = (m.minH + m.maxH) * 0.5f;
         n->hRange = (m.maxH - m.minH) * 0.5f + 2000.0f + m.shape.mountainHeight * 2.4f;
+        if (m.shape.craterDensity > 0.0f) n->hRange += 0.15f * m.shape.radius * std::exp2(-(float)sh::craterStart(m.shape));
         pg.roots[f] = std::move(n);
     }
     pg.uploaded = true;
@@ -558,6 +560,8 @@ void PlanetRenderer::renderBody(Renderer& r, const FrameView& v, const StarSyste
     // pool never evicts the fallback a parent needs; evicting one used to make
     // its parent drop all of its finer descendants, which were then evicted in
     // turn and rebuilt, over and over (flickering terrain at low altitude).
+    // From orbit few chunks are in view: draw them twice as fine.
+    const double splitPx = lodPixels * (1.0 - 0.5 * std::clamp((D - R) / (0.12 * R), 0.0, 1.0));
     std::function<void(TerrainNode*)> visit = [&](TerrainNode* n) {
         n->lastVisited = frame_;
         n->lastUsed = frame_;
@@ -568,7 +572,7 @@ void PlanetRenderer::renderBody(Renderer& r, const FrameView& v, const StarSyste
         double dist = std::max(glm::length(rc) - n->angRadius * (R + n->hCenter), 1.0);
         double arc = n->angRadius * 2.0 * R;
         double px = arc / dist / pxAngle;
-        bool wantSplit = px > lodPixels && n->level < maxLevel;
+        bool wantSplit = px > splitPx && n->level < maxLevel;
         bool vis[4] = {false, false, false, false};
         auto childrenReady = [&]() {
             if (!n->child[0]) return false;
@@ -703,7 +707,7 @@ void PlanetRenderer::renderBody(Renderer& r, const FrameView& v, const StarSyste
     pg.elevCube.bind(10);
     // Glowing lava: visible-band radiance of rock near 1300 K, comparable to
     // sunlit ground even close to the star.
-    terrain_.set("uLavaRadiance", (float)((b.type == BodyType::Lava ? 2.0e4 : 8.0e3) * W_TO_SCENE));
+    terrain_.set("uLavaRadiance", (float)((b.type == BodyType::Lava ? 1.0e5 : 3.0e4) * W_TO_SCENE));
     terrain_.set("uDebug", debugMode);
     {
         // Lightning lights up the land around it for an instant (per fragment).
@@ -1229,7 +1233,7 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
             cloudVol_.set("uCloudThick", b.atm.cloudThickness);
             cloudVol_.set("uCloudColor", b.atm.cloudColor);
             cloudVol_.set("uTime", (float)std::fmod(simTime, 1.0e6));
-            cloudVol_.set("uSteps", 64);
+            cloudVol_.set("uSteps", 120); // at most: rays end early in cloud
             cloudVol_.set("uDensity", 0.04f);
             cloudVol_.set("uPxAngle", (float)(2.0 * std::tan(v.fovY * 0.5) / v.height));
             cloudVol_.set("uWeatherTexelM", (float)(b.radius * PI * 0.5 / 1024.0));
@@ -1362,6 +1366,31 @@ void PlanetRenderer::validate(const Body& b) {
                     we = expect;
                 }
             }
+        // Lone spikes: a vertex far above everything three cells away on all sides.
+        // Prints the GPU and CPU profile across the worst one of the chunk.
+        if (getenv("SPIKE_DEBUG")) {
+            float texel = (float)(n->size * 0.25 * PI * R / 64.0);
+            auto H = [&](int i, int j) { return all[(((size_t)n->layer * 65 + j) * 65 + i) * 4 + 3]; };
+            float best = 0;
+            int bi = 0, bj = 0;
+            for (int j = 3; j < 62; j++)
+                for (int i = 3; i < 62; i++) {
+                    float hi = -1e9f;
+                    for (int k = -3; k <= 3; k++)
+                        hi = std::max({hi, H(i + k, j - 3), H(i + k, j + 3), H(i - 3, j + k), H(i + 3, j + k)});
+                    if (H(i, j) - hi > best) { best = H(i, j) - hi; bi = i; bj = j; }
+                }
+            if (best > 1.5f * texel) {
+                std::ostringstream g, c;
+                for (int k = -3; k <= 3; k++) {
+                    dvec3 d = cubeToSphere(n->face, n->a0 + n->size * (bi + k) / 64.0, n->b0 + n->size * bj / 64.0);
+                    g << " " << (int)H(bi + k, bj);
+                    c << " " << (int)m.height(d, nullptr, texel, 99);
+                }
+                LOGI("spike L%d f%d (%d,%d) at (%d,%d): %.0f m high, texel %.1f m; gpu%s; cpu%s", n->level, n->face, n->x, n->y, bi, bj, best, texel,
+                     g.str().c_str(), c.str().c_str());
+            }
+        }
         // Height check against the CPU terrain function.
         double hw = 0;
         int hi = 0, hj = 0;
@@ -1379,7 +1408,17 @@ void PlanetRenderer::validate(const Body& b) {
                     hcpu = a0.x;
                 } else {
                     int gd = getenv("GEN_DEBUG") ? atoi(getenv("GEN_DEBUG")) : 0;
-                    hcpu = m.height(d, nullptr, texelM, gd >= 100 ? gd - 100 : 99);
+                    if (gd >= 200) {
+                        sh::OctaveSet o;
+                        sh::computeOctaves(d, o);
+                        if (gd >= 300) hcpu = sh::craterHeight(o, m.shape, gd - 300, gd - 299, texelM).x;
+                        else {
+                            vec3 c = o.base[gd - 200] + o.frac[gd - 200];
+                            hcpu = c.x + c.y + c.z;
+                        }
+                    } else {
+                        hcpu = m.height(d, nullptr, texelM, gd >= 100 ? gd - 100 : 99);
+                    }
                 }
                 double e = std::abs(hcpu - px[3]);
                 if (e > hw) { hw = e; hi = i; hj = j; hg = px[3]; hc = hcpu; }
@@ -1387,6 +1426,15 @@ void PlanetRenderer::validate(const Body& b) {
         if (hw > (getenv("VAL_TOL") ? atof(getenv("VAL_TOL")) : 15.0)) {
             if (bad < 12)
                 LOGW("chunk f%d L%d (%d,%d): height error %.1f m at texel (%d,%d): gpu %.1f cpu %.1f", n->face, n->level, n->x, n->y, hw, hi, hj, hg, hc);
+            if (getenv("SPIKE_DEBUG")) {
+                std::ostringstream g, c;
+                for (int k = std::max(hi - 4, 0); k <= std::min(hi + 4, 64); k++) {
+                    dvec3 d = cubeToSphere(n->face, n->a0 + n->size * k / 64.0, n->b0 + n->size * hj / 64.0);
+                    g << " " << (int)all[(((size_t)n->layer * 65 + hj) * 65 + k) * 4 + 3];
+                    c << " " << (int)m.height(d, nullptr, texelM, 99);
+                }
+                LOGI("  mismatch gpu%s; cpu%s", g.str().c_str(), c.str().c_str());
+            }
             bad++;
         }
         if (worst > 5.0) {

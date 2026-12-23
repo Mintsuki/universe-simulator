@@ -242,7 +242,7 @@ struct Generator {
         }
         default: break;
         }
-        if (s.craterDensity > 0.0f) f.h += sh::craterHeight(o, shape, 3, shape.kMacro, 0.0f).x;
+        if (s.craterDensity > 0.0f) f.h += sh::craterHeight(o, shape, 3, sh::craterStart(shape), 0.0f).x;
         return f;
     }
 };
@@ -344,7 +344,7 @@ double PlanetMacro::height(const dvec3& dir, double* water, float texelM, int kL
     float flat = (float)smoothstepd(0.3, 0.7, m2.x);
     vec4 rel = sh::surfaceRelief(o, shape, m0.x, m1.z, m1.y, sand, kEnd, texelM, valley, flat, m2.z);
     float h = m0.x + rel.x;
-    if (shape.craterDensity > 0) h += sh::craterHeight(o, shape, shape.kMacro, kEnd, texelM).x;
+    if (shape.craterDensity > 0) h += sh::craterHeight(o, shape, sh::craterStart(shape), kEnd, texelM).x;
     float w = hasSea ? 0.0f : -1e6f;
     if (m0.z > 0.5f) w = std::max(w, m0.y);
     vec4 carved = sh::riverCarve(h, w, m0.x, river, rel.w, hasSea, sh::pondMask(o, shape, texelM), texelM);

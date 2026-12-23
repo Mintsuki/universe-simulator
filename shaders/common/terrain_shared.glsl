@@ -26,7 +26,7 @@ struct PlanetShape {
     float plateaus;  // tablelands bounded by escarpments
     float terraces;  // stepped strata (mesas, badlands) in dry regions
     float volcanoes; // density of volcanic cones
-    int debugOff;    // debugging: bits switch parts off (1 hills, 2 plateaus, 4 terraces, 8 volcanoes, 16 dunes)
+    int debugOff;    // debugging: bits switch parts off (1 hills, 2 plateaus, 4 terraces, 8 volcanoes, 16 dunes, 32 craters)
 };
 
 // Fractal detail (metres) on top of the macro elevation. rough in 0..1 scales
@@ -41,6 +41,8 @@ float detailHeight(PlanetShape P, float rough, float mtn, int kEnd, float texelM
     float relief = P.mountainHeight / 6000.0f;
     float A1 = mix(14.0f, 150.0f, r * r) * relief / 0.45f;
     float H = mix(0.55f, 0.8f, r);
+    // Airless ground is blanketed in regolith; its relief is made of craters.
+    if (P.type == 7) A1 *= 0.5f;
     vec3 dsum = vec3(0.0f);
     float rel = 1.0f;
     for (int k = P.kMacro; k < kEnd; k++) {
@@ -49,6 +51,10 @@ float detailHeight(PlanetShape P, float rough, float mtn, int kEnd, float texelM
         // Regional hilliness acts on the hill-sized octaves (not the fine grain)
         // of lowland country; mountains already have their own amplitude.
         amp *= mix(1.0f, hillMul, smoothstep(150.0f, 1500.0f, lambda) * (1.0f - r * r));
+        // Loose rock slumps: small bumps are never steeper than about 45 degrees,
+        // whatever the gravity makes of the mountains.
+        float steepest = 0.4f * lambda;
+        amp /= sqrt(1.0f + (amp / steepest) * (amp / steepest));
         // Fade octaves in as they become resolvable, so LOD levels blend instead of popping.
         amp *= smoothstep(2.0f, 4.0f, lambda / max(texelM, 1e-3f));
         OctPt o = octavePoint(k);
@@ -70,26 +76,32 @@ float octFade(PlanetShape P, int k, float texelM) {
     return smoothstep(2.0f, 4.0f, P.radius * exp2(-float(k)) / max(texelM, 1e-3f));
 }
 
-// Smooth regional field from octaves k0, k0+1, k0+3, k0+5, k0+7 (largest first):
-// returns (value ~ +-0.7, gradient magnitude per metre). The gradient lets
-// contour features (escarpments) get a width in metres, independent of how
-// fast the field happens to vary there.
 // One octave of a region field: (weighted value, squared gradient per metre).
-vec2 regionOctave(PlanetShape P, int k, float a, float salt, int kEnd, float texelM) {
+// Octaves finer than minLambda metres are left out. steady 1 returns the typical
+// gradient of the octave instead of the local one.
+vec2 regionOctave(PlanetShape P, int k, float a, float salt, int kEnd, float texelM, float minLambda, int steady) {
     if (k >= kEnd) return vec2(0.0f);
-    a *= octFade(P, k, texelM);
+    float lambda = P.radius * exp2(-float(k));
+    a *= octFade(P, k, texelM) * smoothstep(0.7f, 1.8f, lambda / max(minLambda, 1.0f));
+    if (a <= 0.0f) return vec2(0.0f);
     OctPt o = octavePoint(k);
     vec4 n = gnoised(o.base, o.p, mod289f(P.seed + salt));
-    float gm = a * length(vec3(n.y, n.z, n.w)) * exp2(float(k)) / P.radius;
+    float gm = a * (steady == 1 ? 0.9f : length(vec3(n.y, n.z, n.w))) / lambda;
     return vec2(a * n.x, gm * gm);
 }
 
-vec2 regionField(PlanetShape P, int k0, float salt, int kEnd, float texelM) {
-    vec2 s = regionOctave(P, k0, 1.0f, salt, kEnd, texelM);
-    s += regionOctave(P, k0 + 1, 0.5f, salt + 7.0f, kEnd, texelM);
-    s += regionOctave(P, k0 + 3, 0.22f, salt + 14.0f, kEnd, texelM);
-    s += regionOctave(P, k0 + 5, 0.1f, salt + 21.0f, kEnd, texelM);
-    s += regionOctave(P, k0 + 7, 0.03f, salt + 28.0f, kEnd, texelM);
+// Smooth regional field from octaves k0, k0+1, k0+3, k0+5, k0+7 (largest first):
+// returns (value ~ +-0.7, gradient magnitude per metre). The gradient lets
+// contour features (escarpments) get a width in metres, independent of how
+// fast the field happens to vary there. Only the two broad octaves contribute
+// their local gradient: that of the fine ones vanishes at every little bump, and
+// dividing by it would throw single points far off the contour, as rock spires.
+vec2 regionField(PlanetShape P, int k0, float salt, int kEnd, float texelM, float minLambda) {
+    vec2 s = regionOctave(P, k0, 1.0f, salt, kEnd, texelM, 0.0f, 0);
+    s += regionOctave(P, k0 + 1, 0.5f, salt + 7.0f, kEnd, texelM, 0.0f, 0);
+    s += regionOctave(P, k0 + 3, 0.22f, salt + 14.0f, kEnd, texelM, minLambda, 1);
+    s += regionOctave(P, k0 + 5, 0.1f, salt + 21.0f, kEnd, texelM, minLambda, 1);
+    s += regionOctave(P, k0 + 7, 0.03f, salt + 28.0f, kEnd, texelM, minLambda, 1);
     return vec2(s.x, sqrt(s.y));
 }
 
@@ -119,7 +131,6 @@ float scarpProfile(float u) {
 vec3 plateauHeight(PlanetShape P, float landMask, int kEnd, float texelM) {
     if (P.plateaus <= 0.0f || landMask <= 0.0f) return vec3(0.0f);
     int k0 = max(P.kMacro - 1, 2);
-    vec2 f = regionField(P, k0, 401.0f, kEnd, texelM);
     float hn = regionNoise(P, k0, 411.0f);
     float wn = regionNoise(P, k0 + 1, 412.0f);
     float relief = P.mountainHeight / 6000.0f;
@@ -127,25 +138,32 @@ vec3 plateauHeight(PlanetShape P, float landMask, int kEnd, float texelM) {
     float width = mix(25.0f, 900.0f, clamp(0.5f + wn * 1.4f, 0.0f, 1.0f) * clamp(0.5f + wn * 1.4f, 0.0f, 1.0f));
     // Faces average at most ~60 degrees; the profile steepens them near the rim.
     width = max(width, 0.6f * tierH);
+    // The rim wanders in bends wider than the face is deep.
+    vec2 f = regionField(P, k0, 401.0f, kEnd, texelM, width);
     float t0 = mix(0.42f, 0.02f, P.plateaus);
     float gFloor = 0.6f * exp2(float(k0)) / P.radius;
     // Never sharper than the mesh can show (a cliff narrower than a few cells
     // turns into a comb of alternating top and bottom vertices).
     width = max(width, 6.0f * texelM);
-    // Erosion gullies and spurs along the faces: ridged noise a few hundred
-    // metres across shifts the rim back and forth.
-    float g = 0.0f;
-    for (int j = 7; j <= 9; j++) {
-        OctPt og = octavePoint(k0 + j);
-        float n = gnoise(og.base, og.p, mod289f(P.seed + 431.0f + float(j)));
-        g += (1.0f - abs(n) * 2.2f) * (j == 7 ? 0.5f : j == 8 ? 0.33f : 0.17f) * octFade(P, k0 + j, texelM);
+    // Erosion gullies and spurs along the faces: ridged noise from about 450 m
+    // across down shifts the rim back and forth, by less than its own size (more
+    // would cut the face into needles).
+    int kg = int(log2(P.radius / 450.0f) + 0.5f);
+    float shift = 0.0f;
+    for (int j = 0; j < 3; j++) {
+        OctPt og = octavePoint(kg + j);
+        float n = gnoise(og.base, og.p, mod289f(P.seed + 438.0f + float(j)));
+        float reach = min(width, 0.6f * P.radius * exp2(-float(kg + j)));
+        shift += (0.65f - abs(n) * 2.2f) * (j == 0 ? 0.5f : j == 1 ? 0.33f : 0.17f) * reach * octFade(P, kg + j, texelM);
     }
     float h = 0.0f, steep = 0.0f, frac = 0.0f;
     for (int i = 0; i < 2; i++) {
         // Metres from the rim line. Floor the gradient: near the field's extrema it
         // vanishes and the distance estimate would turn the scarp into a wall.
         float d = (f.x - (t0 + float(i) * 0.16f)) / max(f.y, gFloor);
-        d += width * 1.1f * (g - 0.35f);
+        // Gullies only shift the rim itself: farther out, a strong ridge of the
+        // noise would stand up from the plain as a lone spire.
+        d += 1.1f * shift * (1.0f - smoothstep(0.5f, 1.05f, abs(d) / width));
         float u = clamp(d / width + 0.5f, 0.0f, 1.0f);
         h += tierH * (i == 0 ? 1.0f : 0.7f) * scarpProfile(u);
         steep = max(steep, 4.0f * u * (1.0f - u) * (1.0f - smoothstep(60.0f, 400.0f, width)));
@@ -219,11 +237,16 @@ vec2 volcanoHeight(PlanetShape P, float rough, int kEnd, float texelM) {
     return vec2(h, mask);
 }
 
+// First octave of craters drawn with the detail. The macro map blurs any crater
+// smaller than a few of its cells, so on worlds without rivers (whose courses
+// need all large relief in the map) the last few octaves of it are left out there.
+int craterStart(PlanetShape P) { return P.type == 6 || P.type == 7 ? max(P.kMacro - 3, 3) : P.kMacro; }
+
 // Impact craters from octave kStart to kEnd: returns (height metres, mask).
 vec2 craterHeight(PlanetShape P, int kStart, int kEnd, float texelM) {
     float h = 0.0f;
     float mask = 0.0f;
-    if (P.craterDensity <= 0.0f) return vec2(0.0f, 0.0f);
+    if (P.craterDensity <= 0.0f || (P.debugOff & 32) != 0) return vec2(0.0f, 0.0f);
     int k0 = max(kStart, 3);
     for (int k = k0; k < kEnd; k++) {
         OctPt o = octavePoint(k);
@@ -234,7 +257,7 @@ vec2 craterHeight(PlanetShape P, int kStart, int kEnd, float texelM) {
         // Large basins are relatively shallower than small fresh craters.
         float depthScale = mix(0.25f, 1.0f, clamp(float(k - 3) / 10.0f, 0.0f, 1.0f));
         h += c.x * cell * depthScale * fade;
-        mask = max(mask, c.y * (k > 9 ? 1.0f : 0.6f) * fade);
+        mask = max(mask, c.y * (k > 9 ? 0.6f : 1.0f) * fade);
     }
     return vec2(h, mask);
 }
@@ -459,7 +482,8 @@ vec4 riverCarve(float h, float water, float macroElev, RiverHit hit, float plate
         if (marshW > 0.0f) {
             float dip = 2.2f * pond * marshW;
             h -= dip;
-            if (liquid && dip > 0.95f) water = max(water, hit.c.x - 0.9f);
+            // (Never above the channel next to it: they are joined.)
+            if (liquid && dip > 0.95f) water = max(water, best.w > -1e5f ? min(hit.c.x - 0.9f, best.w) : hit.c.x - 0.9f);
             cls = -marshW;
             wet = marshW;
         }

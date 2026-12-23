@@ -58,13 +58,59 @@ float tn(vec3 p, float period) { return textureLod(uNoise3D, p / period, max(log
 float dnoise(vec3 np, float L) { return textureLod(uNoise3D, np / (L * 16.0), max(log2(gFoot * 8.0 / L), 0.0)).r; }
 vec3 dnoise3(vec3 np, float L) { return textureLod(uNoise3D, np / (L * 16.0), max(log2(gFoot * 8.0 / L), 0.0)).rgb; }
 
+// Detail at every zoom level: noise octaves whose cells span about 3 to 50 pixels,
+// fading in and out as the view scale changes, so ground never looks like flat
+// paint, from orbit or from knee height. Four independent values around 0.
+vec4 zoomNoise(vec3 np, vec3 pa) {
+    float l = log2(max(gFoot, 0.01) * 48.0); // log2 of the period whose cells are 3 pixels wide
+    float k0 = floor(l), f = l - k0;
+    vec4 s = vec4(0.0);
+    float w2 = 0.0;
+    for (int i = 1; i <= 5; i++) {
+        float k = k0 + float(i);
+        float w = i == 1 ? 1.0 - f : (i == 5 ? f : 1.0);
+        if (k < 1.0) continue; // finer than the noise can go near the camera
+        float period = exp2(k);
+        // (Fine octaves use the wrapped coordinates, for precision.)
+        s += w * (textureLod(uNoise3D, (k <= 10.0 ? np : pa) / period + k * 0.37, max(log2(gFoot * 128.0 / period), 0.0)) - 0.5);
+        w2 += w * w;
+    }
+    return s * 1.6 / sqrt(max(w2, 1.0));
+}
+
+// A web of cracks whose mesh also follows the zoom level: distance to the nearest
+// crack, 0 on it, in units of the noise.
+float zoomCracks(vec3 pa, float cellPx) {
+    float l = log2(max(gFoot, 0.05) * cellPx * 16.0);
+    float k0 = max(floor(l), 9.0), f = clamp(l - k0, 0.0, 1.0);
+    float p0 = exp2(k0), p1 = p0 * 2.0;
+    float a = abs(textureLod(uNoise3D, pa / p0 + k0 * 0.31, max(log2(gFoot * 128.0 / p0), 0.0)).b - 0.5);
+    float b = abs(textureLod(uNoise3D, pa / p1 + (k0 + 1.0) * 0.31, max(log2(gFoot * 128.0 / p1), 0.0)).b - 0.5);
+    return min(a + f * 0.12, b + (1.0 - f) * 0.12); // one mesh closes as the next opens
+}
+
+// Beds of rock on cliff faces: layers of uneven thickness, hardness and colour
+// from noise along the height, streaked by water running down the face.
+vec3 strataColor(float h, vec3 np, float coarse, float mid) {
+    float bh = h + (coarse - 0.5) * 14.0 + (mid - 0.5) * 4.0;
+    float thick = textureLod(uNoise3D, vec3(bh / 640.0, 0.13, 0.71), max(log2(gFoot * 128.0 / 640.0), 0.0)).r;  // ~40 m
+    float beds = textureLod(uNoise3D, vec3(bh / 150.0, 0.57, 0.29), max(log2(gFoot * 128.0 / 150.0), 0.0)).g;   // ~9 m
+    float thin = textureLod(uNoise3D, vec3(bh / 34.0, 0.83, 0.41), max(log2(gFoot * 128.0 / 34.0), 0.0)).b;     // ~2 m
+    float hard = smoothstep(0.42, 0.58, beds * 0.65 + thick * 0.35);
+    vec3 c = mix(uRock2, uRock, smoothstep(0.35, 0.65, thick));
+    c = mix(c, mix(uSand, uRock, 0.35), hard * 0.45);
+    c *= 0.74 + 0.36 * hard + (thin - 0.5) * 0.5;
+    c *= 1.0 - 0.45 * smoothstep(0.64, 0.7, beds) * smoothstep(0.6, 0.4, thick); // the odd dark seam
+    return c;
+}
+
 vec3 landAlbedo(float temp, float moist, float extra, float crater, float wet, float sand, float slope, float h,
-                float rough, vec3 np, float dist, vec3 up, vec3 pa, float steep, float volc, float cls) {
+                float rough, vec3 np, float dist, vec3 up, vec3 pa, float steep, float volc, float cls, vec4 zn) {
     float n1 = dnoise(np, 64.0), n2 = dnoise(np, 16.0), n3 = dnoise(np, 4.0);
     float fine = mix(0.5, n3, 1.0 - smoothstep(300.0, 1500.0, dist));
     float mid = mix(0.5, n2, 1.0 - smoothstep(1500.0, 8000.0, dist));
     float coarse = mix(0.5, n1, 1.0 - smoothstep(6000.0, 40000.0, dist));
-    float var = (coarse - 0.5) * 0.5 + (mid - 0.5) * 0.35 + (fine - 0.5) * 0.3;
+    float var = (coarse - 0.5) * 0.4 + (mid - 0.5) * 0.3 + (fine - 0.5) * 0.25 + zn.r * 0.35;
     vec3 rock = mix(uRock2, uRock, clamp(0.5 + var * 1.5 + rough * 0.2, 0.0, 1.0));
     vec3 c = rock;
     if (uType == 3 || uType == 4) { // terrestrial / ocean
@@ -74,7 +120,8 @@ vec3 landAlbedo(float temp, float moist, float extra, float crater, float wet, f
         // Landscape patchiness at several scales (fields, woods, bare ground).
         float big = tn(pa, 70000.0);
         float med = mix(tn(pa + 27900.0, 9000.0), 0.5, smoothstep(1.5e5, 1.2e6, dist));
-        float patchV = (big - 0.5) * 0.9 + (med - 0.5) * 0.7 + (coarse - 0.5) * 0.6 + (mid - 0.5) * 0.4;
+        float region = tn(pa, 1.6e6) - 0.5 + (tn(pa + 3.1e5, 3.7e5) - 0.5) * 0.8;
+        float patchV = (big - 0.5) * 0.8 + region * 0.7 + (med - 0.5) * 0.6 + (coarse - 0.5) * 0.5 + (mid - 0.5) * 0.4 + zn.r * 0.4;
         c *= 0.85 + patchV * 0.4;
         if (uLife == 1) {
             float veg = smoothstep(0.2, 0.55, moist + wet * 0.3 + extra * 0.15 + patchV * 0.25) * smoothstep(-9.0, 6.0, temp);
@@ -104,15 +151,22 @@ vec3 landAlbedo(float temp, float moist, float extra, float crater, float wet, f
         c = mix(uIce * (0.92 + var * 0.15), uRock, clamp(lines * 0.8 + (var - 0.2) * 0.4, 0.0, 0.85));
         c = mix(c, uRock2, crater * 0.3);
     } else if (uType == 7) { // barren
-        c = mix(rock, uRock2 * (0.9 + var * 0.3), extra);
-        c *= 1.0 + crater * 0.25;
+        // Regolith is an even grey; with the sun high, craters show by brightness alone,
+        // and patchy rock would drown them out.
+        c = mix(mix(uRock2, uRock, clamp(0.78 + var * 0.5, 0.0, 1.0)), uRock2 * (0.95 + var * 0.15), extra);
+        // Old lava plains: broad darker patches with ragged shores.
+        float maria = tn(pa, uAtmR * 6.0) + (tn(pa + 1.0e5, uAtmR * 1.5) - 0.5) * 0.4 + (tn(pa, uAtmR * 0.3) - 0.5) * 0.15;
+        c *= mix(1.0, 0.5, smoothstep(0.5, 0.56, maria) * (1.0 - 0.5 * rough));
+        // Regolith is dark; fresh ejecta around craters is not.
+        // (Thrown out in uneven splashes.)
+        c *= 0.58 * (1.0 + var * 0.35) * (1.0 + 1.2 * crater * clamp(0.75 + zn.g * 0.9 + (n1 - 0.5) * 1.2, 0.0, 1.4));
     } else if (uType == 8) { // volcanic
         float sulf = smoothstep(0.35, 0.65, n1 * 0.6 + tn(pa, 90000.0) * 0.6);
         c = mix(uRock, uRock2, sulf * 0.7);
         c = mix(c, uSand, smoothstep(0.6, 0.8, tn(pa + 90000.0, 30000.0)) * 0.6);
         c = mix(c, vec3(0.05, 0.04, 0.035), smoothstep(0.3, 0.6, extra));
     } else if (uType == 9) { // lava world crust
-        c = rock * (0.8 + var * 0.4);
+        c = rock * (0.26 + var * 0.2); // fresh basalt
     } else if (uType == 10) { // greenhouse
         c = mix(rock, uRock2, smoothstep(0.3, 0.7, extra + var));
     } else if (uType == 11) { // titan
@@ -124,7 +178,7 @@ vec3 landAlbedo(float temp, float moist, float extra, float crater, float wet, f
         float k = smoothstep(0.08, 0.9, cls);
         vec3 pale = mix(uSand, vec3(0.78, 0.74, 0.66), 0.5) * (0.92 + var * 0.3);
         // Salt polygons: a net of low ridges, close up.
-        float ridges = (1.0 - smoothstep(0.012, 0.04, abs(dnoise(np, 12.0) - 0.5))) * (1.0 - smoothstep(200.0, 1500.0, dist));
+        float ridges = (1.0 - smoothstep(0.012, 0.04, abs(dnoise(np, 8.0) - 0.5))) * (1.0 - smoothstep(200.0, 1500.0, dist));
         vec3 crust = vec3(0.93, 0.93, 0.92) * (0.96 + var * 0.1) * (1.0 - 0.15 * ridges);
         c = mix(c, mix(pale, crust, smoothstep(0.5, 0.9, cls)), k);
     } else if (cls < -0.05) {
@@ -140,18 +194,9 @@ vec3 landAlbedo(float temp, float moist, float extra, float crater, float wet, f
     c = mix(c, rock, rockAmt);
     // Layered strata on cliffs, mesas and terrace risers: bands on absolute
     // height, gently warped, faded out before they would alias.
-    float bandFade = 1.0 - smoothstep(1500.0, 7000.0, dist);
+    float bandFade = 1.0 - smoothstep(8000.0, 40000.0, dist);
     float strataW = rockAmt * clamp(steep * 1.6, 0.0, 1.0) * bandFade; // escarpments and terraces only
-    if (strataW > 0.0) {
-        // Beds of uneven thickness: a slow wobble of the layer phase.
-        float bh = h + (coarse - 0.5) * 10.0 + (mid - 0.5) * 3.0;
-        float ph = bh * 0.11 + sin(bh * 0.023) * 2.0;
-        float b1 = smoothstep(0.35, 0.65, fract(ph)), b2 = sin(bh * 0.037 + 1.3) * 0.5 + 0.5;
-        vec3 strata = mix(uRock2, uRock, b2);
-        strata = mix(strata, mix(uSand, uRock, 0.4), b1 * 0.5);
-        strata *= 0.88 + 0.24 * b1;
-        c = mix(c, strata, strataW);
-    }
+    if (strataW > 0.0) c = mix(c, strataColor(h, np, coarse, mid) * (1.0 + zn.g * 0.35), strataW);
     // Volcanic cones: dark basalt and ash towards the summit.
     if (volc > 0.0) {
         vec3 basalt = vec3(0.075, 0.07, 0.065) * (0.85 + var * 0.6);
@@ -160,11 +205,15 @@ vec3 landAlbedo(float temp, float moist, float extra, float crater, float wet, f
     // Snow and ice caps.
     float snowLine = -2.0 + var * 6.0 - uIceCap * 25.0;
     if (uType == 5) snowLine = -70.0 + uIceCap * 40.0 + var * 10.0;
-    if (uType != 6 && uType != 9 && uType != 8 && uType != 10) {
+    // (Only where it can snow: not on airless rock or in methane weather.)
+    if (uType == 3 || uType == 4 || uType == 5) {
         float snow = smoothstep(snowLine + 1.0, snowLine - 3.0, temp) * (1.0 - smoothstep(0.45, 0.75, slope));
         c = mix(c, uIce * (0.95 + var * 0.1), snow);
     }
-    return c;
+    // Everyday unevenness, a little in hue as well.
+    float uneven = uType == 7 ? 0.3 : 1.0; // (craters, not colour, make the face of airless rock)
+    c *= 1.0 + (zn.r * 0.3 + zn.b * 0.12) * uneven;
+    return max(c * (1.0 + zn.a * vec3(0.08, 0.0, -0.08)), vec3(0.0));
 }
 
 void main() {
@@ -198,11 +247,13 @@ void main() {
 
     // Material decisions use the geometric slope; bumps only affect lighting.
     float geoSlope = 1.0 - clamp(dot(N, up), 0.0, 1.0);
-    // Close-up bump detail.
-    float bumpFade = 1.0 - smoothstep(200.0, 2500.0, dist);
-    if (!isWater && bumpFade > 0.0) {
-        vec3 b = (dnoise3(np, 4.0) - 0.5) * 0.5 + (dnoise3(np, 1.0) - 0.5) * 0.35 * (1.0 - smoothstep(30.0, 300.0, dist));
-        N = normalize(N + (b - up * dot(b, up)) * bumpFade * (0.4 + rough));
+    // Bump detail finer than the mesh, at every zoom level.
+    vec4 zn = isWater && uLiquid != 3 ? vec4(0.0) : zoomNoise(np, posAbs);
+    if (!isWater) {
+        float smoothGround = max(smoothstep(0.3, 0.9, cls), sand * 0.6); // salt pans, dunes
+        // (The larger the scale, the gentler the slopes.)
+        vec3 b = zn.gba * (0.25 + 0.45 * rough) * (1.0 - 0.8 * smoothGround) * pow(max(gFoot / 0.3, 1.0), -0.27);
+        N = normalize(N + b - up * dot(b, up));
     }
     float slope = geoSlope;
 
@@ -210,6 +261,7 @@ void main() {
     vec3 sunT = uHasAtm == 1 ? transmittanceToTop(max(r, uAtmR), muSun) : vec3(smoothstep(-0.02, 0.02, muSun));
     float shadow = 1.0;
     float rainWet = 0.0;
+    float overcast = 0.0;
     if (uHasClouds == 1 && muSun > -0.1) {
         float cloudR = uCloudR + max(textureLod(uElevCube, up, 0.0).r + 700.0 - (uCloudR - uAtmR), 0.0);
         float tc = (cloudR - r) / max(muSun, 0.08);
@@ -219,10 +271,12 @@ void main() {
         float cd = textureLod(uClouds, normalize(cp), max(log2(dist * 0.0013 / (uAtmR * 0.00153)), 0.0)).r;
         shadow = 1.0 - 0.75 * smoothstep(0.1, 0.8, cd);
         // Ground wet from the rain falling on it now.
-        rainWet = smoothstep(0.05, 0.4, textureLod(uClouds, up, max(log2(dist * 0.0013 / (uAtmR * 0.00153)), 0.0)).b);
+        vec4 wx = textureLod(uClouds, up, max(log2(dist * 0.0013 / (uAtmR * 0.00153)), 0.0));
+        rainWet = smoothstep(0.05, 0.4, wx.b);
+        overcast = smoothstep(0.45, 0.95, wx.r);
     }
     vec3 E = uSunIrr * uSunColor * sunT * shadow;
-    vec3 amb = uSunIrr * uSunColor * skyAmbient(r, muSun);
+    vec3 amb = uSunIrr * uSunColor * mix(skyAmbient(r, muSun), overcastAmbient(r, muSun) * 0.8, overcast);
 
     vec3 color;
     vec3 emissive = vec3(0.0);
@@ -236,16 +290,21 @@ void main() {
         float slope = 0.0;
         if (wf > 0.0 && uLiquid != 3) {
             const float tx = 1.0 / 65.0;
-            vec3 dW = vec3(0.0);
             vec3 dPu = vec3(0.0), dPv = vec3(0.0);
-            float wu = 0.0, wv = 0.0;
-            for (int s = -1; s <= 1; s += 2) {
-                vec3 tu = uvl + vec3(float(s) * tx, 0.0, 0.0), tv = uvl + vec3(0.0, float(s) * tx, 0.0);
+            vec2 du = vec2(0.0), dv = vec2(0.0); // level change per side (backward, forward)
+            vec2 nu = vec2(0.0), nv = vec2(0.0); // which sides are under water
+            for (int k = 0; k < 2; k++) {
+                float sgn = float(k * 2 - 1);
+                vec3 tu = uvl + vec3(sgn * tx, 0.0, 0.0), tv = uvl + vec3(0.0, sgn * tx, 0.0);
                 vec4 Pu = texture(uPoolP, tu), Pv = texture(uPoolP, tv);
                 float Wu = texture(uPoolW, tu).r, Wv = texture(uPoolW, tv).r;
-                if (Wu > Pu.w) { wu += float(s) * (Wu - water); dPu += float(s) * (Pu.xyz - P.xyz); }
-                if (Wv > Pv.w) { wv += float(s) * (Wv - water); dPv += float(s) * (Pv.xyz - P.xyz); }
+                if (Wu > Pu.w) { du[k] = sgn * (Wu - water); nu[k] = 1.0; dPu += sgn * (Pu.xyz - P.xyz); }
+                if (Wv > Pv.w) { dv[k] = sgn * (Wv - water); nv[k] = 1.0; dPv += sgn * (Pv.xyz - P.xyz); }
             }
+            // A river slopes on both sides of the pixel. A step on one side only is
+            // where two water bodies meet, not a rapid: take the smaller slope.
+            float wu = nu.x * nu.y > 0.5 ? (du.x * du.y > 0.0 ? 2.0 * sign(du.x) * min(abs(du.x), abs(du.y)) : 0.0) : du.x + du.y;
+            float wv = nv.x * nv.y > 0.5 ? (dv.x * dv.y > 0.0 ? 2.0 * sign(dv.x) * min(abs(dv.x), abs(dv.y)) : 0.0) : dv.x + dv.y;
             vec3 g = vec3(0.0);
             if (dot(dPu, dPu) > 1e-6) g += dPu * (wu / dot(dPu, dPu));
             if (dot(dPv, dPv) > 1e-6) g += dPv * (wv / dot(dPv, dPv));
@@ -292,12 +351,19 @@ void main() {
         }
         float ice = (uLiquid == 1 || uLiquid == 2) ? smoothstep(-1.0, -4.0, temp) : 0.0;
         if (uLiquid == 3) {
-            // Molten rock: dark crust floating on glowing lava.
-            float crust = smoothstep(0.45, 0.6, dnoise(np, 64.0) * 0.6 + tn(posAbs, 20000.0) * 0.6);
-            crust = mix(crust, 0.55, smoothstep(4e4, 4e5, dist)); // filter sub-pixel detail
-            vec3 hot = vec3(1.0, 0.36, 0.06) * (0.6 + tn(posAbs + uTime * 3.0, 3000.0));
-            emissive = hot * (1.0 - crust) * uLavaRadiance;
-            base = mix(vec3(0.05), vec3(0.09, 0.07, 0.06), crust);
+            // Molten rock: rafts of dark crust, glowing in the gaps between them and
+            // where the convection below keeps the surface open.
+            float cd = zoomCracks(posAbs + uTime * 0.5, 40.0) + abs(zn.g) * 0.02;
+            float heat = tn(posAbs + uTime * 3.0, 90000.0) * 0.55 + tn(posAbs, 1.1e6) * 0.45 + zn.r * 0.12; // 0..1, ~0.5
+            float open = smoothstep(0.52, 0.66, heat);
+            float gap = 0.02 + 0.07 * smoothstep(0.35, 0.65, heat);
+            float glow = max(open * 0.75, 1.0 - smoothstep(gap * 0.3, gap, cd));
+            glow = max(glow, 0.12 * exp(-cd * 18.0));
+            // Deep red where it cools, orange to yellow where it is hottest.
+            vec3 hot = mix(vec3(1.0, 0.13, 0.01), vec3(1.0, 0.5, 0.12), smoothstep(0.3, 1.0, glow));
+            emissive = hot * glow * glow * uLavaRadiance;
+            float crust = 1.0 - glow;
+            base = vec3(0.045, 0.04, 0.038) * (1.0 + zn.b * 1.2) * (0.4 + 0.6 * crust);
             fres *= 0.3;
         }
         float ndl = max(dot(Nw, L), 0.0);
@@ -306,7 +372,10 @@ void main() {
         // Unresolved waves widen the glint with distance (normalised Phong lobe).
         float shin = mix(800.0, 40.0, smoothstep(2e3, 1.5e6, dist));
         float spec = pow(max(dot(Rr, L), 0.0), shin) * (shin + 2.0) / (2.0 * PI) * 0.6;
-        vec3 sky = amb * 3.0 + vec3(0.0);
+        // Mirrored sky: paler and brighter low down, plain grey under cloud.
+        float low = pow(1.0 - clamp(dot(Rr, up), 0.0, 1.0), 3.0);
+        vec3 sky = amb * mix(mix(1.1, 2.6, low), 1.4, overcast);
+        sky = mix(sky, vec3(dot(sky, vec3(0.3, 0.5, 0.2))), low * 0.5 * float(uLiquid == 1));
         color = diffuse * (1.0 - fres) + (sky * fres + E * spec * fres * step(0.0, muSun));
         if (riverFoam > 0.0) // foam scatters light like snow
             color = mix(color, vec3(0.85) / PI * E * max(dot(up, L), 0.0) + vec3(0.85) * amb, riverFoam);
@@ -315,7 +384,7 @@ void main() {
             color = mix(color, iceC / PI * E * max(dot(up, L), 0.0) + iceC * amb, ice);
         }
     } else {
-        vec3 alb = landAlbedo(temp, moist, extra, crater, wet, sand, slope, h, rough, np, dist, up, posAbs, steep, volc, cls);
+        vec3 alb = landAlbedo(temp, moist, extra, crater, wet, sand, slope, h, rough, np, dist, up, posAbs, steep, volc, cls, zn);
         // Wet soil near rivers, and anything rained on, is darker.
         alb *= (1.0 - 0.25 * wet * float(uLiquid == 1)) * (1.0 - 0.35 * rainWet);
         float ndl = max(dot(N, L), 0.0) * smoothstep(-0.05, 0.05, muSun);
@@ -327,17 +396,23 @@ void main() {
             float fd = d / 5000.0;
             flash += vec3(0.75, 0.8, 1.0) * uFlashes[f].w / (1.0 + fd * fd) * exp(-d / 8000.0);
         }
-        color = alb / PI * (E * ndl + flash) + alb * amb;
+        // Sky light comes from above; slopes facing away from it get what the ground
+        // around them bounces back.
+        float upN = dot(N, up);
+        vec3 ambN = amb * (0.5 + 0.5 * upN) + alb * E * max(muSun, 0.0) / PI * (0.5 - 0.5 * upN) * 0.6;
+        color = alb / PI * (E * ndl + flash) + alb * ambN;
         if (uType == 8 || uType == 9) {
             // Glowing volcanic vents and lava flows.
             float vent = uType == 8 ? smoothstep(0.55, 0.9, extra) * smoothstep(0.55, 0.75, tn(posAbs, 15000.0)) : 0.0;
             float cracks = 0.0;
             if (uType == 9) {
-                float n = tn(posAbs + 42000.0, 6000.0);
-                cracks = smoothstep(0.03, 0.0, abs(n - 0.5)) * 0.8;
-                cracks = mix(cracks, 0.08, smoothstep(2e4, 2e5, dist));
+                // Fissures: a thin hot core in a wider dull glow, only in active regions.
+                float cd = zoomCracks(posAbs + 42000.0, 60.0) + abs(zn.g) * 0.015;
+                float alight = smoothstep(0.38, 0.55, tn(posAbs + 9.0e4, 6.0e5) * 0.6 + tn(posAbs, 5.0e4) * 0.4);
+                cracks = (smoothstep(0.014, 0.003, cd) + 0.1 * exp(-cd * 40.0)) * alight;
             }
-            emissive = vec3(1.0, 0.3, 0.05) * (vent + cracks) * uLavaRadiance * uVolcanism;
+            float g = vent + cracks;
+            emissive = mix(vec3(1.0, 0.14, 0.01), vec3(1.0, 0.45, 0.1), smoothstep(0.2, 1.0, g)) * g * uLavaRadiance * uVolcanism;
         }
     }
     color += emissive;
@@ -346,7 +421,7 @@ void main() {
         vec3 dc = vec3(0.0);
         if (uDebug == 1) dc = mix(vec3(0.6, 0.3, 0.1), vec3(0.1, 0.4, 1.0), moist);
         else if (uDebug == 2) dc = mix(vec3(0.1, 0.2, 1.0), vec3(1.0, 0.2, 0.05), clamp((temp + 30.0) / 70.0, 0.0, 1.0));
-        else if (uDebug == 3) dc = isWater ? vec3(0.0, 0.1, 0.4) : landAlbedo(temp, moist, extra, crater, wet, sand, slope, h, rough, np, dist, up, posAbs, steep, volc, cls);
+        else if (uDebug == 3) dc = isWater ? vec3(0.0, 0.1, 0.4) : landAlbedo(temp, moist, extra, crater, wet, sand, slope, h, rough, np, dist, up, posAbs, steep, volc, cls, zn);
         else if (uDebug == 4) dc = N * 0.5 + 0.5;
         else if (uDebug == 5) dc = isWater ? vec3(0.0, 0.0, 0.3) : vec3(fract(h / 500.0), clamp(h / 5000.0, 0.0, 1.0), wet);
         else if (uDebug == 6) {

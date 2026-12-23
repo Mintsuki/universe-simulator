@@ -36,6 +36,7 @@ struct Shape {
 vec4 surfaceRelief(const OctaveSet& o, const Shape& s, float elev, float rough, float moist, float sand, int kEnd,
                    float texelM = 0.0f, float valley = 0.0f, float flat = 0.0f, float karst = 0.0f);
 vec2 craterHeight(const OctaveSet& o, const Shape& s, int kStart, int kEnd, float texelM = 0.0f);
+int craterStart(const Shape& s); // first crater octave not in the macro map
 // River helpers shared with the chunk generator (see terrain_shared.glsl).
 struct RiverHit { // as in terrain_shared.glsl
     vec4 a{1e30f, 1e30f, 0.0f, 0.0f};

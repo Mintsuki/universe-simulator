@@ -106,6 +106,8 @@ float pondMask(const OctaveSet& o, const Shape& s, float texelM) {
     return glsl::pondMask(conv(s), texelM);
 }
 
+int craterStart(const Shape& s) { return glsl::craterStart(conv(s)); }
+
 vec2 craterHeight(const OctaveSet& o, const Shape& s, int kStart, int kEnd, float texelM) {
     glsl::tlOct = &o;
     return glsl::craterHeight(conv(s), kStart, kEnd, texelM);
