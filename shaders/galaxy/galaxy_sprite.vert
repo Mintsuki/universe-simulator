@@ -22,6 +22,7 @@ flat out vec4 vShape3;
 flat out vec4 vColor;
 flat out vec4 vColor2;
 flat out float vAreaFix;
+flat out float vPxRadius; // on-screen radius (pixels)
 
 vec3 qrot(vec4 q, vec3 v) { return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v); }
 
@@ -35,17 +36,19 @@ void main() {
     vec3 up = abs(fwd.y) < 0.99 ? vec3(0, 1, 0) : vec3(1, 0, 0);
     vec3 right = normalize(cross(fwd, up));
     up = cross(right, fwd);
-    // Keep at least ~2 pixels of footprint; scale brightness to conserve flux.
+    // Keep a footprint of a few pixels, stretching the image over it; scale
+    // brightness to conserve flux.
     float pxAngle = 2.0 * uCamInfo.y / uViewport.y;
     float angR = R / dist;
-    float minAng = 2.0 * pxAngle;
+    float minAng = 2.5 * pxAngle;
     float grow = max(1.0, minAng / max(angR, 1e-12));
     // Cross-fade into the volumetric pass for galaxies that appear large.
     float fade = 1.0 - smoothstep(0.045, 0.06, iShape.x / dist);
     vAreaFix = fade / (grow * grow);
     vec3 p = c + (right * corner.x + up * corner.y) * R * grow;
     if (fade <= 0.0) p = vec3(0.0); // handled by the volume pass
-    vRdW = p;
+    vRdW = c + (right * corner.x + up * corner.y) * R; // (unstretched)
+    vPxRadius = max(angR, minAng) / pxAngle;
     vec4 qc = vec4(-iQuat.xyz, iQuat.w);
     vRo = qrot(qc, -c) / iShape.x;
     vQuat = iQuat;

@@ -9,6 +9,7 @@ flat in vec4 vShape3;
 flat in vec4 vColor;
 flat in vec4 vColor2;
 flat in float vAreaFix;
+flat in float vPxRadius;
 
 uniform float uGain;
 uniform sampler3D uNoise3D;
@@ -17,9 +18,10 @@ out vec4 fragColor;
 
 vec3 qrot(vec4 q, vec3 v) { return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v); }
 
-void main() {
+// Light along one view ray.
+vec3 galaxyLight(vec3 rdW) {
     vec4 qc = vec4(-vQuat.xyz, vQuat.w);
-    vec3 rd = normalize(qrot(qc, normalize(vRdW)));
+    vec3 rd = normalize(qrot(qc, normalize(rdW)));
     vec3 ro = vRo;
     int type = int(vShape.y + 0.5);
     float arms = vShape.z, pitchTan = vShape.w;
@@ -70,6 +72,22 @@ void main() {
         float bulge = bulgeAmp * exp(-(2.0 * sersic - 0.33) * pow(b / bulgeR, 1.0 / sersic)) * bulgeR * 2.0;
         col += vColor2.rgb * bulge;
     }
+    return col;
+}
+
+void main() {
+    // Arms, thin edge-on disks and bright cores are finer than a pixel in small
+    // galaxies: average several rays across it (and a little beyond).
+    int n = vPxRadius < 16.0 ? 4 : (vPxRadius < 90.0 ? 2 : 1);
+    vec3 dx = dFdx(vRdW), dy = dFdy(vRdW);
+    float width = mix(1.8, 1.0, smoothstep(4.0, 30.0, vPxRadius));
+    vec3 col = vec3(0.0);
+    for (int j = 0; j < n; j++)
+        for (int i = 0; i < n; i++) {
+            vec2 o = ((vec2(float(i), float(j)) + 0.5) / float(n) - 0.5) * (n > 1 ? width : 0.0);
+            col += galaxyLight(vRdW + dx * o.x + dy * o.y);
+        }
+    col /= float(n * n);
     float starNorm = vColor.w;
     // Radiance: surface luminosity density / 4pi, in the same units as the volume pass.
     vec3 L = col * starNorm * vShape.x / (4.0 * PI) * vAreaFix;

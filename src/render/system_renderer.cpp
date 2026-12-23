@@ -198,6 +198,9 @@ void SystemRenderer::render(Renderer& r, const FrameView& v, World& w, int selec
             star_.set("uRadius", (float)b.radius);
             star_.set("uBodyRot", rot);
             star_.set("uColor", blackbodyColor(b.temperature));
+            // A disc more than a few dozen pixels across is viewed as through a filter.
+            star_.set("uWhiteBalance", r.whiteBalance);
+            star_.set("uResolved", (float)smoothstepd(12.0, 60.0, b.radius / std::max(glm::length(sys.bodyPos((int)i) - v.camPos), b.radius) / pxAngle));
             double radiance = b.luminosity / (4.0 * PI * b.radius * b.radius) / PI * W_TO_SCENE;
             star_.set("uRadiance", (float)radiance);
             star_.set("uNoise3D", 5);
@@ -405,9 +408,14 @@ void SystemRenderer::render(Renderer& r, const FrameView& v, World& w, int selec
         size = std::max(size, angR / tanHalf * 4.0);
         glare_.set("uCenter", toF(rel));
         glare_.set("uSizeNdc", (float)size);
-        vec3 col = blackbodyColor(b.temperature) * (float)std::min(val * 0.02, 3.0);
+        vec3 col = blackbodyColor(b.temperature) * (float)(std::min(val * 0.02, 3.0) * lerpd(1.0, 0.12, smoothstepd(12.0, 60.0, angR / pxAngle)));
+        col /= glm::mix(vec3(1.0f), r.whiteBalance, 0.6f); // the glow keeps most of the star's colour
         glare_.set("uColor", col);
         glare_.set("uCore", 0.08f);
+        double discPx = angR / pxAngle;
+        float resolved = (float)smoothstepd(12.0, 60.0, discPx);
+        glare_.set("uDisc", (float)(angR / tanHalf / size) * resolved);
+        glare_.set("uSpikes", 1.0f - resolved);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     }
 
