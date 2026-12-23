@@ -18,6 +18,7 @@ struct TerrainNode {
     float hRange = 1e4f;      // conservative half range of heights in the chunk
     int layer = -1;
     uint32_t lastUsed = 0, lastVisited = 0;
+    uint32_t splitFrame = 0;  // last frame the view drew its children instead
     TerrainNode* parent = nullptr;
     std::unique_ptr<TerrainNode> child[4];
 };
@@ -80,6 +81,8 @@ public:
     void updateLightning(const FrameView& v, const StarSystem& sys, double simTime);
     void renderLightning(Renderer& r, const FrameView& v, const StarSystem& sys, double simTime);
     const LocalWeather& localWeather() const { return localWx_; }
+    // Moons and planets standing between a body and its star.
+    void setEclipses(Shader& s, const StarSystem& sys, int index, double simTime);
     double surfaceHeight(const Body& b, const dvec3& dirBody);
     const PlanetMacro* macro(uint64_t id) const {
         auto it = planets_.find(id);
@@ -101,6 +104,7 @@ public:
 
     float lodPixels = 640.0f; // split chunks wider than this on screen (64 cells each)
     int debugMode = 0;
+    bool terrainShadows = true, cloudShadows = true;
     int chunkBudget = 24;
     int chunksDrawn = 0;
     int chunksGenerated = 0;
@@ -157,6 +161,40 @@ private:
     } cloudPrev_;
     bool cloudNoiseReady_ = false;
     void ensureCloudTargets(int w, int h);
+    void ensureCloudNoise();
+    // Shadows on the body nearest to the camera. Terrain: cascades of square
+    // depth maps seen from the sun, redrawn only when something moved.
+    static constexpr int CASCADES = 4, SHADOW_SIZE = 2048;
+    struct Cascade {
+        bool valid = false;
+        dvec3 center{0.0};             // body frame (m)
+        dvec3 right{1, 0, 0}, up{0, 1, 0}, sun{0, 0, 1};
+        double radius = 1, depth = 1;  // half width and half depth (m)
+        uint32_t frame = 0;            // last redrawn
+    };
+    Cascade cascades_[CASCADES];
+    int cascadeCount_ = 0;
+    uint64_t shadowBody_ = 0;
+    Shader depth_;
+    Texture shadowTex_;
+    Framebuffer shadowFbo_[CASCADES];
+    GLuint shadowInst_ = 0;
+    void updateShadows(Renderer& r, const FrameView& v, PlanetGpu& pg, const Body& b, const dvec3& camBody, const dvec3& fwdB,
+                       const dvec3& sunB);
+    void setShadowUniforms(Shader& s, uint64_t body, const dvec3& camBody, double sunAngR);
+    // Clouds: their transmittance towards the sun over the surroundings.
+    static constexpr int CLOUD_SHADOW_SIZE = 512;
+    Shader cloudShadow_;
+    Texture cloudShadowTex_;
+    struct CloudShadowMap {
+        dvec3 n{0, 0, 1}, e1{1, 0, 0}, e2{0, 1, 0};
+        bool valid = false;
+        uint32_t frame = 0;
+        double time = 0;
+    } csMap_[2];
+    uint64_t csBody_ = 0;
+    void updateCloudShadow(PlanetGpu& pg, const Body& b, const dvec3& camBody, const dvec3& sunB, double simTime);
+    void setCloudShadowUniforms(Shader& s, uint64_t body);
     static constexpr int POOL = 1536;
     Texture poolP_, poolW_, poolN_, poolM_, poolM2_;
     Texture scratch_[3];

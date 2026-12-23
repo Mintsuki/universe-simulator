@@ -1,5 +1,6 @@
 // Gas and ice giants: latitudinal cloud bands with shear, turbulence and storms.
 #include "common/common.glsl"
+#include "planet/shadows.glsl"
 
 in vec3 vDirBody;
 in vec3 vWorldRel;
@@ -109,6 +110,7 @@ void main() {
         }
     }
     vec3 c = alb * diff * uLightColor * uIrradiance / PI;
+    c *= eclipse(transpose(uBodyRot) * (vWorldRel - uCenter), transpose(uBodyRot) * uLightDir); // moons' shadows
     // Night side: lightning flickering in the dark belts, and auroral ovals.
     float night = smoothstep(0.05, -0.15, ndl);
     if (night > 0.0) {

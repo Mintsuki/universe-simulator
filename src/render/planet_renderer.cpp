@@ -25,6 +25,23 @@ bool PlanetRenderer::init(Renderer& r) {
     ok &= probe_.loadCompute("planet/weather_probe.comp");
     ok &= precip_.loadGraphics("planet/precip.vert", "planet/precip.frag");
     ok &= bolt_.loadGraphics("planet/bolt.vert", "planet/bolt.frag");
+    ok &= depth_.loadGraphics("planet/terrain_depth.vert", "planet/terrain_depth.frag");
+    ok &= cloudShadow_.loadCompute("planet/cloud_shadow.comp");
+    shadowTex_.create2DArray(SHADOW_SIZE, SHADOW_SIZE, CASCADES, GL_DEPTH_COMPONENT32F);
+    shadowTex_.filter(GL_NEAREST, GL_NEAREST);
+    shadowTex_.wrap(GL_CLAMP_TO_EDGE);
+    for (int c = 0; c < CASCADES; c++) {
+        shadowFbo_[c].create();
+        shadowFbo_[c].attach(GL_DEPTH_ATTACHMENT, shadowTex_, 0, c);
+        glDrawBuffer(GL_NONE);
+        glReadBuffer(GL_NONE);
+        ok &= shadowFbo_[c].complete();
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glGenBuffers(1, &shadowInst_);
+    cloudShadowTex_.create2DArray(CLOUD_SHADOW_SIZE, CLOUD_SHADOW_SIZE, 2, GL_R16F);
+    cloudShadowTex_.filter(GL_LINEAR, GL_LINEAR);
+    cloudShadowTex_.wrap(GL_CLAMP_TO_EDGE);
 
     poolP_.create2DArray(65, 65, POOL, GL_RGBA32F);
     poolW_.create2DArray(65, 65, POOL, GL_RG32F); // water level, surface class
@@ -96,6 +113,9 @@ void PlanetRenderer::reload() {
     probe_.reload();
     precip_.reload();
     bolt_.reload();
+    depth_.reload();
+    cloudShadow_.reload();
+    for (auto& c : cascades_) c.valid = false;
     cloudNoiseReady_ = false;
     // Regenerate all terrain with the new shaders.
     for (auto& [id, pg] : planets_) {
@@ -505,6 +525,296 @@ double PlanetRenderer::surfaceHeight(const Body& b, const dvec3& dir) {
     return std::max(h, water);
 }
 
+// Angular radius of the dominant star seen from a body.
+static double sunAngularRadius(const StarSystem& sys, const Body& b) {
+    double best = 0, ang = 0;
+    for (auto& s : sys.bodies)
+        if (s.alive && s.type == BodyType::Star) {
+            double d2 = glm::length2(s.pos - b.pos), e = s.luminosity / std::max(d2, 1.0);
+            if (e > best) {
+                best = e;
+                ang = s.radius / std::sqrt(std::max(d2, 1.0));
+            }
+        }
+    return ang;
+}
+
+void PlanetRenderer::updateShadows(Renderer& r, const FrameView& v, PlanetGpu& pg, const Body& b, const dvec3& camBody,
+                                   const dvec3& fwdB, const dvec3& sunB) {
+    const double R = b.radius, D = glm::length(camBody);
+    if (shadowBody_ != b.id) {
+        shadowBody_ = b.id;
+        for (auto& c : cascades_) c.valid = false;
+    }
+    cascadeCount_ = 0;
+    if (D > R * 6.0 || !terrainShadows) return;
+    dvec3 n = camBody / D;
+    double ground = std::max((double)surfaceHeight(b, n), 0.0);
+    double alt = std::max(D - R - ground, 0.0);
+    dvec3 ahead = fwdB - n * glm::dot(fwdB, n);
+    double al = glm::length(ahead);
+    ahead = al > 1e-3 ? ahead / al : dvec3(0.0);
+
+    // Shadow axes for the sun as it stands now.
+    dvec3 right = glm::normalize(glm::cross(std::abs(sunB.z) < 0.9 ? dvec3(0, 0, 1) : dvec3(1, 0, 0), sunB));
+    dvec3 up = glm::cross(sunB, right);
+    double pxAngle = 2.0 * std::tan(v.fovY * 0.5) / v.height;
+    const double whole = R * 1.03 + std::max((double)pg.macro->maxH, 0.0);
+    double radius = std::clamp(alt * 0.8, 300.0, whole);
+    struct Inst {
+        vec4 refRel, dir0, info;
+    };
+    bool stateSet = false;
+    for (int c = 0; c < CASCADES; c++) {
+        Cascade& cs = cascades_[c];
+        cascadeCount_ = c + 1;
+        bool all = radius > R * 0.5;
+        if (all) radius = whole;
+        // Quantised, so that changing altitude does not resize it all the time.
+        double rad = all ? whole : std::pow(2.0, std::ceil(std::log2(radius) * 2.0) / 2.0);
+        dvec3 center = all ? dvec3(0.0) : n * (R + ground) + ahead * (rad * 0.5 * std::clamp(al, 0.0, 1.0));
+        bool redraw = !cs.valid || cs.radius != rad || glm::length(center - cs.center) > rad * 0.15 ||
+                      glm::length(cs.sun - sunB) > (c == 0 ? 2e-4 : 6e-4) || frame_ - cs.frame > 240u ||
+                      ((chunksGenerated > 0 || lastGenerated > 0) && frame_ - cs.frame > (1u << c));
+        if (redraw) {
+            cs.valid = true;
+            cs.frame = frame_;
+            cs.radius = rad;
+            cs.depth = all ? whole * 1.05 : rad * 1.6 + 40000.0;
+            cs.right = right;
+            cs.up = up;
+            cs.sun = sunB;
+            // Whole texels, so that edges do not crawl as the camera moves.
+            double texel = 2.0 * rad / SHADOW_SIZE;
+            double cx = std::round(glm::dot(center, right) / texel) * texel, cy = std::round(glm::dot(center, up) / texel) * texel;
+            cs.center = right * cx + up * cy + sunB * glm::dot(center, sunB);
+
+            // The same chunks as the view where it has them (any other mesh would
+            // shade itself), coarser ones outside of it.
+            std::vector<Inst> inst;
+            dmat3 toCs = glm::transpose(dmat3(right, up, sunB));
+            std::function<void(TerrainNode*)> collect = [&](TerrainNode* t) {
+                dvec3 rc = t->dir0 * (R + t->hCenter) - cs.center;
+                double tr = t->angRadius * (R + t->hCenter) + t->hRange;
+                double z = glm::dot(rc, sunB);
+                double lat = glm::length(rc - sunB * z);
+                if (lat > rad * 1.4143 + tr || z < -(rad * 1.5 + tr)) return;
+                t->lastUsed = t->lastVisited = frame_;
+                double dist = std::max(glm::length(t->dir0 * (R + t->hCenter) - camBody) - t->angRadius * R, 1.0);
+                double px = t->angRadius * 2.0 * R / dist / pxAngle;
+                bool want = t->splitFrame == frame_ || (px > lodPixels * 2.0 && t->level < 22);
+                if (want && t->child[0]) {
+                    bool ready = true;
+                    for (auto& ch : t->child) ready &= ch->layer >= 0;
+                    if (!ready)
+                        for (auto& ch : t->child)
+                            if (ch->layer < 0 && budget_ > 0 && free_.size() > 64) {
+                                generate(r, pg, b, ch.get());
+                                budget_--;
+                            }
+                    ready = true;
+                    for (auto& ch : t->child) ready &= ch->layer >= 0;
+                    if (ready) {
+                        for (auto& ch : t->child) collect(ch.get());
+                        return;
+                    }
+                } else if (want && budget_ > 0) makeChildren(t, pg.macro.get(), R);
+                if (t->layer < 0) return;
+                double arc = t->angRadius * 2.0 * R;
+                inst.push_back({vec4(vec3(toCs * (t->dir0 * R - cs.center)), (float)t->layer),
+                                vec4(vec3(t->dir0), (float)std::clamp(arc / 64.0 * 1.5 + 2.0, 2.0, 1500.0)), vec4(0.0f)});
+            };
+            for (auto& root : pg.roots) collect(root.get());
+
+            if (!stateSet) {
+                stateSet = true;
+                glEnable(GL_DEPTH_TEST);
+                glDepthMask(GL_TRUE);
+                glDepthFunc(GL_LESS);
+                glClearDepth(1.0);
+                glEnable(GL_DEPTH_CLAMP);
+                glDisable(GL_CULL_FACE);
+                glDisable(GL_BLEND);
+                glViewport(0, 0, SHADOW_SIZE, SHADOW_SIZE);
+                depth_.use();
+                depth_.set("uPoolP", 0);
+            }
+            // (Generating chunks above changes the program.)
+            depth_.use();
+            poolP_.bind(0);
+            shadowFbo_[c].bind();
+            glClear(GL_DEPTH_BUFFER_BIT);
+            if (!inst.empty()) {
+                glBindBuffer(GL_SHADER_STORAGE_BUFFER, shadowInst_);
+                glBufferData(GL_SHADER_STORAGE_BUFFER, inst.size() * sizeof(Inst), inst.data(), GL_STREAM_DRAW);
+                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, shadowInst_);
+                depth_.set("uRot", mat3(toCs));
+                depth_.set("uScale", vec2((float)cs.radius, (float)cs.depth));
+                glBindVertexArray(gridVao_);
+                glDrawElementsInstanced(GL_TRIANGLES, gridIndexCount_, GL_UNSIGNED_SHORT, nullptr, (GLsizei)inst.size());
+                glBindVertexArray(0);
+            }
+            if (getenv("SHADOW_DEBUG")) LOGI("shadow cascade %d: %zu chunks, half width %.0f m", c, inst.size(), rad);
+        }
+        if (all) break;
+        radius *= 6.0;
+    }
+    if (stateSet) {
+        glDisable(GL_DEPTH_CLAMP);
+        glClearDepth(0.0);
+        glDepthFunc(GL_GREATER);
+    }
+}
+
+void PlanetRenderer::setShadowUniforms(Shader& s, uint64_t body, const dvec3& camBody, double sunAngR) {
+    int n = body == shadowBody_ ? cascadeCount_ : 0;
+    mat3 rot[CASCADES];
+    vec3 off[CASCADES];
+    vec2 scale[CASCADES];
+    for (int c = 0; c < n; c++) {
+        const Cascade& cs = cascades_[c];
+        dmat3 m = glm::transpose(dmat3(cs.right, cs.up, cs.sun));
+        rot[c] = mat3(m);
+        off[c] = vec3(m * (camBody - cs.center));
+        scale[c] = vec2((float)cs.radius, (float)cs.depth);
+    }
+    s.set("uShadowCount", n);
+    if (n) {
+        glUniformMatrix3fv(s.loc("uShadowRot"), n, GL_FALSE, &rot[0][0][0]);
+        s.setArr("uShadowOff", off, n);
+        glUniform2fv(s.loc("uShadowScale"), n, &scale[0].x);
+    }
+    // Sun within ~25 degrees of the horizon: shadows reach far enough to see in the air.
+    double sunUp = n ? glm::dot(cascades_[0].sun, glm::normalize(camBody)) : 1.0;
+    s.set("uAirShadow", sunUp < 0.42 ? 1 : 0);
+    s.set("uSunAngR", (float)sunAngR);
+    s.set("uShadowMap", 11);
+    shadowTex_.bind(11);
+}
+
+void PlanetRenderer::updateCloudShadow(PlanetGpu& pg, const Body& b, const dvec3& camBody, const dvec3& sunB, double simTime) {
+    double D = glm::length(camBody);
+    bool on = b.atm.clouds && !b.atm.opaqueDeck && pg.cloudsReady && pg.elevCube.id && D - b.radius < 150000.0 && cloudShadows && !getenv("NO_CLOUDS");
+    if (csBody_ != b.id || !on) {
+        csBody_ = on ? b.id : 0;
+        csMap_[0].valid = csMap_[1].valid = false;
+    }
+    if (!on) return;
+    dvec3 n = camBody / D;
+    // Clouds drift slowly: redraw a map after a few frames, or when the camera or
+    // the clouds have moved a couple of its texels.
+    bool redraw[2];
+    for (int k = 0; k < 2; k++) {
+        const CloudShadowMap& m = csMap_[k];
+        double moved = glm::length(m.n - n) * b.radius + std::abs(simTime - m.time) * 15.0;
+        redraw[k] = !m.valid || frame_ - m.frame > (k == 0 ? 8u : 40u) || moved > (k == 0 ? 120.0 : 1500.0);
+    }
+    if (redraw[0] && redraw[1] && csMap_[0].valid && csMap_[1].valid) redraw[frame_ & 1] = false; // one a frame
+    if (!redraw[0] && !redraw[1]) return;
+    ensureCloudNoise();
+    cloudShadow_.use();
+    setAtmoUniforms(cloudShadow_, b);
+    cloudShadow_.set("uWeather", 6);
+    pg.cloudTex().bind(6);
+    cloudShadow_.set("uCloudNoise", 4);
+    cloudNoise_.bind(4);
+    cloudShadow_.set("uElevCube", 10);
+    pg.elevCube.bind(10);
+    cloudShadow_.set("uCloudR", (float)(b.radius + b.atm.cloudHeight));
+    cloudShadow_.set("uCloudThick", b.atm.cloudThickness);
+    cloudShadow_.set("uWeatherTexelM", (float)(b.radius * PI * 0.5 / 1024.0));
+    cloudShadow_.set("uCloudOffset", vec3(pg.cloudOffset));
+    cloudShadow_.set("uDensity", 0.04f);
+    cloudShadow_.set("uSunB", vec3(sunB));
+    cloudShadow_.set("uSize", CLOUD_SHADOW_SIZE);
+    glBindImageTexture(0, cloudShadowTex_.id, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_R16F);
+    for (int k = 0; k < 2; k++) {
+        CloudShadowMap& m = csMap_[k];
+        if (!redraw[k]) continue;
+        m.valid = true;
+        m.frame = frame_;
+        m.time = simTime;
+        m.n = n;
+        m.e1 = glm::normalize(glm::cross(std::abs(n.z) < 0.9 ? dvec3(0, 0, 1) : dvec3(1, 0, 0), n));
+        m.e2 = glm::cross(n, m.e1);
+        cloudShadow_.set("uLayer", k);
+        cloudShadow_.set("uExtent", k == 0 ? 14000.0f : 100000.0f);
+        cloudShadow_.set("uN", vec3(m.n));
+        cloudShadow_.set("uE1", vec3(m.e1));
+        cloudShadow_.set("uE2", vec3(m.e2));
+        glDispatchCompute(CLOUD_SHADOW_SIZE / 8, CLOUD_SHADOW_SIZE / 8, 1);
+    }
+    glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
+}
+
+void PlanetRenderer::setCloudShadowUniforms(Shader& s, uint64_t body) {
+    bool on = csBody_ != 0 && csBody_ == body;
+    s.set("uCloudShadowOn", on ? 1 : 0);
+    s.set("uCloudShadow", 12);
+    cloudShadowTex_.bind(12);
+    if (!on) return;
+    vec3 n[2] = {vec3(csMap_[0].n), vec3(csMap_[1].n)}, e1[2] = {vec3(csMap_[0].e1), vec3(csMap_[1].e1)},
+         e2[2] = {vec3(csMap_[0].e2), vec3(csMap_[1].e2)};
+    s.setArr("uCsN", n, 2);
+    s.setArr("uCsE1", e1, 2);
+    s.setArr("uCsE2", e2, 2);
+    s.set("uCsExtent", vec2(14000.0f, 100000.0f));
+}
+
+void PlanetRenderer::setEclipses(Shader& s, const StarSystem& sys, int index, double simTime) {
+    const Body& b = sys.bodies[index];
+    dvec3 sun;
+    sys.irradiance(b.pos, &sun);
+    dmat3 toBody = glm::transpose(glm::mat3_cast(b.orientation(simTime)));
+    double sa = sunAngularRadius(sys, b);
+    vec4 occ[4];
+    vec3 glow[4];
+    int n = 0;
+    for (size_t i = 0; i < sys.bodies.size() && n < 4; i++) {
+        const Body& o = sys.bodies[i];
+        if ((int)i == index || !o.alive || o.type == BodyType::Star) continue;
+        dvec3 d = o.pos - b.pos;
+        double along = glm::dot(d, sun);
+        if (along <= 0.0) continue;
+        double dist = glm::length(d);
+        if (o.radius / dist < sa * 0.05) continue; // a transit, too small to notice
+        double off = glm::length(d - sun * along);
+        if (off > b.radius + o.radius + along * sa * 1.1) continue;
+        occ[n] = vec4(vec3(toBody * d), (float)o.radius);
+        // Air around the body in front bends sunset light into its shadow.
+        glow[n++] = o.atm.present ? vec3(0.012f, 0.0028f, 0.0008f) : vec3(0.0f);
+    }
+    s.set("uOccCount", n);
+    if (n) {
+        s.setArr("uOcc", occ, n);
+        s.setArr("uOccGlow", glow, n);
+    }
+    s.set("uSunAngR", (float)sa);
+}
+
+void PlanetRenderer::ensureCloudNoise() {
+    if (cloudNoiseReady_) return;
+    cloudNoise_.create3D(128, 128, 128, GL_RGBA8, 8);
+    cloudNoiseGen_.use();
+    glBindImageTexture(0, cloudNoise_.id, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_RGBA8);
+    glDispatchCompute(16, 16, 16);
+    glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
+    cloudNoise_.bind(4);
+    glGenerateMipmap(GL_TEXTURE_3D); // far clouds filter instead of aliasing
+    cloudNoiseReady_ = true;
+    if (const char* path = getenv("CLOUDNOISE_DUMP")) { // raw 128^3 RGBA8, for analysis
+        glMemoryBarrier(GL_ALL_BARRIER_BITS);
+        std::vector<uint8_t> px((size_t)128 * 128 * 128 * 4);
+        cloudNoise_.bind(4);
+        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        glGetTexImage(GL_TEXTURE_3D, 0, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+        if (FILE* f = fopen(path, "wb")) {
+            fwrite(px.data(), 1, px.size(), f);
+            fclose(f);
+        }
+    }
+}
+
 void PlanetRenderer::renderBody(Renderer& r, const FrameView& v, const StarSystem& sys, int index, double simTime,
                                 const vec3& lightDir, float irradiance, const vec3& lightColor) {
     const Body& b = sys.bodies[index];
@@ -585,6 +895,7 @@ void PlanetRenderer::renderBody(Renderer& r, const FrameView& v, const StarSyste
         if (wantSplit) {
             if (!n->child[0]) makeChildren(n, pg.macro.get(), R);
             if (childrenReady()) {
+                n->splitFrame = frame_;
                 for (int i = 0; i < 4; i++)
                     if (vis[i]) visit(n->child[i].get());
                 return;
@@ -648,6 +959,24 @@ void PlanetRenderer::renderBody(Renderer& r, const FrameView& v, const StarSyste
 
     lastDraw_ = draw;
     if (draw.empty()) return;
+
+    // Shadows belong to the body the camera is at.
+    dvec3 sunB = glm::normalize(Ri * dvec3(lightDir));
+    {
+        uint64_t nearest = 0;
+        double best = 1e300;
+        for (size_t i = 0; i < sys.bodies.size(); i++) {
+            const Body& o = sys.bodies[i];
+            if (!o.alive || !isRocky(o.type)) continue;
+            double a = (glm::length(sys.bodyPos((int)i) - v.camPos) - o.radius) / o.radius;
+            if (a < best) { best = a; nearest = o.id; }
+        }
+        if (nearest == b.id) {
+            updateShadows(r, v, pg, b, camBody, cf, sunB);
+            updateCloudShadow(pg, b, camBody, sunB, simTime);
+            r.bindSceneFbo();
+        }
+    }
     struct Inst {
         vec4 refRel, dir0, info;
     };
@@ -709,6 +1038,10 @@ void PlanetRenderer::renderBody(Renderer& r, const FrameView& v, const StarSyste
     // sunlit ground even close to the star.
     terrain_.set("uLavaRadiance", (float)((b.type == BodyType::Lava ? 1.0e5 : 3.0e4) * W_TO_SCENE));
     terrain_.set("uDebug", debugMode);
+    terrain_.set("uCloudThick", b.atm.cloudThickness);
+    setShadowUniforms(terrain_, b.id, camBody, sunAngularRadius(sys, b));
+    setCloudShadowUniforms(terrain_, b.id);
+    setEclipses(terrain_, sys, index, simTime);
     {
         // Lightning lights up the land around it for an instant (per fragment).
         vec4 fl[8];
@@ -1178,27 +1511,7 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
         double camR = glm::length(v.camPos - sys.bodyPos(it.idx));
         bool vol = clouds && !b.atm.opaqueDeck && isRocky(b.type) && camR < b.radius * 4.0 && !getenv("FLAT_CLOUDS");
         if (vol) {
-            if (!cloudNoiseReady_) {
-                cloudNoise_.create3D(128, 128, 128, GL_RGBA8, 8);
-                cloudNoiseGen_.use();
-                glBindImageTexture(0, cloudNoise_.id, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_RGBA8);
-                glDispatchCompute(16, 16, 16);
-                glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
-                cloudNoise_.bind(4);
-                glGenerateMipmap(GL_TEXTURE_3D); // far clouds filter instead of aliasing
-                cloudNoiseReady_ = true;
-                if (const char* path = getenv("CLOUDNOISE_DUMP")) { // raw 128^3 RGBA8, for analysis
-                    glMemoryBarrier(GL_ALL_BARRIER_BITS);
-                    std::vector<uint8_t> px((size_t)128 * 128 * 128 * 4);
-                    cloudNoise_.bind(4);
-                    glPixelStorei(GL_PACK_ALIGNMENT, 1);
-                    glGetTexImage(GL_TEXTURE_3D, 0, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
-                    if (FILE* f = fopen(path, "wb")) {
-                        fwrite(px.data(), 1, px.size(), f);
-                        fclose(f);
-                    }
-                }
-            }
+            ensureCloudNoise();
             ensureCloudTargets(v.width, v.height);
             int prev = cloudCur_;
             cloudCur_ = 1 - cloudCur_;
@@ -1291,6 +1604,12 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
             atmo_.use();
         }
         atmo_.set("uVolClouds", vol ? 1 : 0);
+        {
+            dvec3 camBody = glm::inverse(b.orientation(simTime)) * (v.camPos - sys.bodyPos(it.idx));
+            setShadowUniforms(atmo_, b.id, camBody, sunAngularRadius(sys, b));
+            setCloudShadowUniforms(atmo_, b.id);
+            setEclipses(atmo_, sys, it.idx, simTime);
+        }
         {
             vec4 fl[8];
             int nf = 0;

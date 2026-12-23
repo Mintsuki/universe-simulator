@@ -3,6 +3,7 @@
 // blending: result = inscatter + scene * transmittance.
 #include "common/common.glsl"
 #include "planet/atmo_common.glsl"
+#include "planet/shadows.glsl"
 
 in vec2 vUV;
 layout(location = 0, index = 0) out vec4 outColor;
@@ -170,6 +171,7 @@ void main() {
     float pR = phaseRayleigh(cosT), pM = phaseMie(cosT, uMieG);
     vec3 L = vec3(0.0);
     vec3 Tv = vec3(1.0);
+    vec3 sunBs = transpose(uBodyRot) * uSunDir, rdB = transpose(uBodyRot) * rd;
     float seg = tEnd - t0;
     // Short rays (nearby ground) need few steps.
     int N = clamp(int(float(uSteps) * (0.3 + 0.7 * smoothstep(3000.0, 80000.0, seg))), 8, uSteps);
@@ -177,6 +179,7 @@ void main() {
     bool inside = length(ro) < uAtmTop;
     float tPrev = t0;
     int cloudsDone = 0;
+    float open = 1.0;
     for (int i = 0; i < N; i++) {
         float s1 = (float(i) + 1.0) / float(N);
         float sm = (float(i) + jitter) / float(N);
@@ -191,19 +194,27 @@ void main() {
         vec3 ext = uBetaR * dR + (uBetaM + uBetaMA) * dM + uBetaO * dO;
         float mu = dot(p / r, uSunDir);
         vec3 Ts = transmittanceToTop(r, mu);
+        vec3 pbs = transpose(uBodyRot) * p;
         // Cloud overhead (towards the sun) shades the air under it and replaces the
         // sunlight there with grey: overcast is not blue, and gaps let beams through.
         float lit = 1.0;
         if (uHasClouds == 1 && uOpaqueDeck == 0 && r < uCloudR) {
-            vec3 pcs = p + uSunDir * ((uCloudR - r) / max(mu, 0.15));
-            float cov = textureLod(uClouds, transpose(uBodyRot) * pcs, max(log2(t * 0.0013 / (uAtmR * 0.00153)), 0.0)).r;
-            lit = 1.0 - 0.92 * smoothstep(0.2, 0.85, cov);
+            vec2 cs = cloudShadowTap(pbs, sunBs, uCloudR, uCloudThick, false);
+            lit = 0.06 + 0.94 * cs.x;
+            if (cs.y < 1.0) { // beyond the maps: from the weather map
+                vec3 pcs = p + uSunDir * ((uCloudR - r) / max(mu, 0.15));
+                float cov = textureLod(uClouds, transpose(uBodyRot) * pcs, max(log2(t * 0.0013 / (uAtmR * 0.00153)), 0.0)).r;
+                lit = mix(1.0 - 0.92 * smoothstep(0.2, 0.85, cov), lit, cs.y);
+            }
         }
+        // Mountains cast their shadows through the haze, moons on all the air.
+        if ((i & 1) == 0) open = terrainShadowAir(rdB * t);
+        vec3 ecl = eclipse(pbs, sunBs);
         // Direct light scattered once, plus light arriving from the whole sky (it
         // has scattered before): that is what whitens the horizon and far haze.
         vec3 J = skyAmbientT(mu > 0.02 ? Ts : transmittanceToTop(r, 0.02), mu);
         J = mix(vec3(dot(J, vec3(0.3, 0.5, 0.2))) * 0.8, J * 0.35, lit);
-        vec3 scat = (uBetaR * dR * pR + uBetaM * dM * pM) * Ts * lit + (uBetaR * dR + uBetaM * dM) * J;
+        vec3 scat = ((uBetaR * dR * pR + uBetaM * dM * pM) * Ts * lit * open + (uBetaR * dR + uBetaM * dM) * J) * max(ecl, vec3(0.003));
         // Rain shafts below the cloud base: grey curtains, lit mostly by the sky
         // since the cloud above shades them.
         if (uHasClouds == 1 && uOpaqueDeck == 0 && uVolClouds == 0 && r < uCloudR) {

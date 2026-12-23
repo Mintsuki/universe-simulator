@@ -1,0 +1,38 @@
+// Cloud shadow map: how much sunlight gets through the clouds, for each point of
+// the cloud base around the camera (a square of the tangent plane, one layer for
+// the surroundings and one for the distance).
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(r16f, binding = 0) uniform writeonly image2DArray oShadow;
+
+const float PI = 3.14159265358979;
+#include "planet/atmo_common.glsl"
+#include "planet/cloud_shape.glsl"
+
+uniform int uLayer;
+uniform int uSize;
+uniform vec3 uN, uE1, uE2;  // map centre and axes (body frame)
+uniform float uExtent;      // half width (m)
+uniform vec3 uSunB;
+uniform vec3 uCloudOffset;
+uniform float uDensity;
+
+void main() {
+    ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+    if (id.x >= uSize || id.y >= uSize) return;
+    vec2 q = ((vec2(id) + 0.5) / float(uSize) * 2.0 - 1.0) * uExtent;
+    gWind = uCloudOffset;
+    vec3 d = normalize(uN * uCloudR + uE1 * q.x + uE2 * q.y);
+    float base = cloudBase(d);
+    float mu = max(dot(d, uSunB), 0.07);
+    const int N = 14;
+    float ds = uCloudThick / mu / float(N);
+    gFoot = max(2.0 * uExtent / float(uSize), ds * 0.35);
+    float od = 0.0;
+    vec3 p = d * (base + 1.0) + uSunB * ds * 0.5;
+    for (int i = 0; i < N; i++) {
+        od += cloudDensity(p, length(p), 0.7) * ds;
+        if (od * uDensity > 7.0) break;
+        p += uSunB * ds;
+    }
+    imageStore(oShadow, ivec3(id, uLayer), vec4(exp(-od * uDensity * 0.6)));
+}

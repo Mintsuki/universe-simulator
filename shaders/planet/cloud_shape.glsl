@@ -1,0 +1,88 @@
+// The shape of the volumetric clouds: density at a point from the weather map and
+// tileable noise. Shared by the ray march, and by the map of their shadows.
+#ifndef CLOUD_SHAPE_GLSL
+#define CLOUD_SHAPE_GLSL
+
+uniform samplerCube uWeather;
+uniform sampler3D uCloudNoise;
+uniform float uCloudR;        // cloud base radius over low ground
+uniform float uCloudThick;
+uniform samplerCube uElevCube; // ground level for the weather (m)
+uniform float uWeatherTexelM; // weather map texel size on the ground (m)
+
+float remap(float v, float lo, float hi, float nlo, float nhi) {
+    return nlo + (v - lo) / max(hi - lo, 1e-5) * (nhi - nlo);
+}
+
+vec3 gWind = vec3(0.0);
+float gFoot = 1.0; // pixel footprint (m) at the current sample
+float gRain = 0.0; // precipitation at the last density sample
+
+// Cloud base above a direction: the set height, or ~700 m above high ground.
+float cloudBase(vec3 dirB) {
+    return uCloudR + max(textureLod(uElevCube, dirB, 0.0).r + 700.0 - (uCloudR - uAtmR), 0.0);
+}
+
+vec4 gW = vec4(0.0);  // weather and cloud base at the last density sample
+float gBase = 0.0;
+
+// Cloud density 0..1 at a body-frame point, for given weather and base there;
+// detail 0..1 erodes the edges.
+float cloudShape(vec3 pb, float r, vec4 W, float baseR, float detail) {
+    float alt = r - baseR;
+    float hf = alt / uCloudThick;
+    if (hf <= 0.0 || hf >= 1.0) return 0.0;
+    float cov = W.r;
+    if (cov < 0.03) return 0.0;
+    float type = W.g;
+    // Stratus: a low flat sheet; cumulus: mid height, rounded; cumulonimbus: the
+    // whole shell, widening into an anvil near the top.
+    float top = mix(0.2, 1.0, type);
+    float prof = smoothstep(0.0, mix(0.04, 0.12, type), hf) * (1.0 - smoothstep(top * mix(0.5, 0.8, type), top, hf));
+    if (prof <= 0.0) return 0.0;
+    // Perlin-Worley: value fbm carved by Worley fbm; roughly uniform over 0..1,
+    // so cover maps to about the same cloud fraction.
+    // Two incommensurate tilings (16 and 43 km) so the repetition never lines up.
+    // Compressed vertically: billows stack up the sides of a cloud instead of
+    // being drawn out into walls.
+    vec3 pn = pb + gWind + pb / r * alt * 1.3;
+    vec4 n = textureLod(uCloudNoise, pn / 16000.0, max(log2(gFoot / 125.0), 0.0));
+    vec4 n2 = textureLod(uCloudNoise, pn / 43000.0 + vec3(0.37, 0.71, 0.13), max(log2(gFoot / 336.0), 0.0));
+    float wfbm = n.g * 0.625 + n.b * 0.25 + n.a * 0.125;
+    float shape = clamp(n.r * wfbm * 2.0, 0.0, 1.0);
+    float shape2 = clamp(n2.r * (n2.g * 0.625 + n2.b * 0.25 + n2.a * 0.125) * 2.0, 0.0, 1.0);
+    shape = clamp(shape * 0.6 + shape2 * 0.55 - 0.08, 0.0, 1.0);
+    float anvil = type * smoothstep(0.75, 0.95, hf) * 0.4;
+    float base = shape * prof + anvil;
+    // Heaped clouds narrow towards their tops: flat bases, domed crowns. Sheets
+    // and anvils do not.
+    float heap = smoothstep(0.12, 0.4, type) * (1.0 - 0.6 * smoothstep(0.75, 1.0, type));
+    float up01 = clamp(hf / top, 0.0, 1.0);
+    float covH = cov * (1.0 - 0.5 * heap * up01 * up01);
+    float d = clamp(remap(base, 1.0 - covH, 1.0, 0.0, 1.0), 0.0, 1.0);
+    if (d > 0.0 && detail > 0.0) {
+        // Erode the normalised shape (only its edges), before the density scale,
+        // so thin fair-weather clouds keep their cores up close.
+        // (Scales divide the 688 km drift wrap, so the wrap is seamless.)
+        vec4 dn = textureLod(uCloudNoise, pn / 2000.0, max(log2(gFoot / 16.0), 0.0));
+        float e = dn.g * 0.625 + dn.b * 0.25 + dn.a * 0.125;
+        if (gFoot < 25.0) { // small puffs, close up
+            vec4 dn2 = textureLod(uCloudNoise, pn / 500.0, max(log2(gFoot / 4.0), 0.0));
+            e = mix(e, e * 0.6 + (dn2.g * 0.7 + dn2.b * 0.3) * 0.4, 1.0 - smoothstep(8.0, 25.0, gFoot));
+        }
+        e = mix(1.0 - e, e, clamp(hf * 3.0, 0.0, 1.0)); // wispy bases, billowy tops
+        d = clamp(remap(d, e * 0.42 * detail, 1.0, 0.0, 1.0), 0.0, 1.0);
+    }
+    return d * (0.5 + 0.5 * cov);
+}
+
+float cloudDensity(vec3 pb, float r, float detail) {
+    gBase = cloudBase(pb / r);
+    float hf = (r - gBase) / uCloudThick;
+    if (hf <= 0.0 || hf >= 1.0) return 0.0;
+    gW = textureLod(uWeather, pb / r, max(log2(gFoot / uWeatherTexelM), 0.0));
+    gRain = gW.b;
+    return cloudShape(pb, r, gW, gBase, detail);
+}
+
+#endif

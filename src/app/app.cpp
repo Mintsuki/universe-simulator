@@ -620,6 +620,15 @@ void App::drawLabels(const FrameView& v) {
                 show = dp < sys.bodies[b.parent].radius * 400.0;
             }
             if (si.pixelRadius > height_ * 0.6f) show = false;
+            // Behind the ground (or another body in front of it)?
+            dvec3 to = sys.bodyPos(si.index) - cam_.pos;
+            double toLen = glm::length(to);
+            for (auto& o : systemRenderer_->screenInfo()) {
+                if (o.index == si.index || o.pixelRadius < 20.0f || o.distance > toLen) continue;
+                dvec3 c = sys.bodyPos(o.index) - cam_.pos;
+                double along = glm::dot(c, to) / toLen, rr = sys.bodies[o.index].radius * 0.999;
+                if (along > 0.0 && glm::length2(c) - along * along < rr * rr) show = false;
+            }
             if (sel_.kind == Selection::BodyK && sel_.id == b.id) show = true;
             if (!show) continue;
             ImU32 col = b.type == BodyType::Star ? IM_COL32(255, 230, 160, 230) : (b.level == 1 ? IM_COL32(170, 210, 255, 220) : IM_COL32(200, 200, 200, 200));
@@ -1004,6 +1013,9 @@ void App::drawUi() {
                 systemRenderer_->planets()->lodPixels = 1000.0f / detail;
         }
         ImGui::Checkbox("Orbits (O)", &systemRenderer_->showOrbits);
+        ImGui::Checkbox("Mountain shadows", &systemRenderer_->planets()->terrainShadows);
+        ImGui::SameLine();
+        ImGui::Checkbox("Cloud shadows", &systemRenderer_->planets()->cloudShadows);
         float fov = (float)(cam_.fovY * 180.0 / PI);
         if (ImGui::SliderFloat("Field of view", &fov, 5, 120)) cam_.fovY = fov * PI / 180.0;
         ImGui::End();
@@ -1343,6 +1355,43 @@ void App::runScript() {
                 o << "surface " << i << " " << alt << " " << bl << " " << bo << " " << pitch;
                 script_.push_front(o.str());
             }
+        } else if (cmd == "lowsun") {
+            // lowsun <body> <sun elevation deg> <altitude m> <pitch> <heading from the sun deg>: the most
+            // rugged land where the sun stands that high
+            int i;
+            double elev, alt, pitch, head;
+            ss >> i >> elev >> alt >> pitch >> head;
+            const PlanetMacro* m = world_->system ? systemRenderer_->planets()->macro(world_->system->bodies[i].id) : nullptr;
+            if (m) {
+                StarSystem& sys = *world_->system;
+                const Body& b = sys.bodies[i];
+                dvec3 sunDir;
+                sys.irradiance(b.pos, &sunDir);
+                dquat q = b.orientation(world_->simTime);
+                dvec3 sb = glm::normalize(glm::inverse(q) * sunDir);
+                dvec3 e1 = glm::normalize(glm::cross(std::abs(sb.z) < 0.9 ? dvec3(0, 0, 1) : dvec3(1, 0, 0), sb)), e2 = glm::cross(sb, e1);
+                double best = -1e9;
+                dvec3 bd = sb;
+                for (int k = 0; k < 720; k++) {
+                    double a = k * PI / 360.0, z = (90.0 - elev) * PI / 180.0;
+                    dvec3 d = sb * std::cos(z) + (e1 * std::cos(a) + e2 * std::sin(a)) * std::sin(z);
+                    if (std::abs(d.z) > 0.85) continue;
+                    vec4 a0, a1;
+                    m->sample(d, a0, a1);
+                    if (m->hasSea && a0.x < 50.0f) continue;
+                    double score = a1.z + a0.x * 1e-5;
+                    if (score > best) { best = score; bd = d; }
+                }
+                dvec3 up = q * bd;
+                double h = std::max(systemRenderer_->surfaceHeight(*world_, i, bd), 0.0);
+                cam_.pos = sys.bodyPos(i) + up * (b.radius + h + alt);
+                dvec3 toSun = glm::normalize(sunDir - up * glm::dot(sunDir, up));
+                dvec3 side = glm::cross(toSun, up);
+                double hr = head * PI / 180.0, p = pitch * PI / 180.0;
+                lookAt((toSun * std::cos(hr) + side * std::sin(hr)) * std::cos(p) + up * std::sin(p), &up);
+                attachToBody(i);
+                LOGI("lowsun: lat %.3f lon %.3f, roughness %.2f, ground %.0f m", std::asin(bd.z) * 180.0 / PI, std::atan2(bd.y, bd.x) * 180.0 / PI, best, h);
+            }
         } else if (cmd == "nightview") {
             // nightview <body> <distance in radii>: look at the dark side of a body
             int i;
@@ -1646,6 +1695,12 @@ void App::runScript() {
             int u;
             ss >> u;
             systemRenderer_->showOrbits = u != 0;
+        } else if (cmd == "shadows") {
+            // shadows <0..3>: 1 terrain, 2 clouds
+            int u;
+            ss >> u;
+            systemRenderer_->planets()->terrainShadows = (u & 1) != 0;
+            systemRenderer_->planets()->cloudShadows = (u & 2) != 0;
         } else if (cmd == "fps") {
             LOGI("fps %.1f (%.1f ms)", fps_, frameMs_);
         } else if (cmd == "info") {

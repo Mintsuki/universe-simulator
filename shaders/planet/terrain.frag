@@ -3,6 +3,7 @@
 // sunlight attenuated by the atmosphere.
 #include "common/common.glsl"
 #include "planet/atmo_common.glsl"
+#include "planet/shadows.glsl"
 
 in vec3 vTex;
 in vec3 vWorldRel;
@@ -40,6 +41,7 @@ uniform vec3 uVeg;
 uniform vec3 uIce;
 uniform int uHasClouds;
 uniform float uCloudR;
+uniform float uCloudThick;
 uniform samplerCube uElevCube; // ground level for the weather (cloud bases rise over highlands)
 uniform float uLavaRadiance;
 uniform int uDebug;
@@ -236,6 +238,7 @@ void main() {
     float r = length(posAbs);
     vec3 up = posAbs / r;
     vec3 N = normalize(nr.xyz);
+    vec3 Ng = N; // the lie of the land, without bumps
     float dist = length(vBodyRel);
     vec3 V = -vBodyRel / max(dist, 1e-6);
     vec3 L = uSunDirBody;
@@ -270,13 +273,22 @@ void main() {
         // footprint over the weather map's texel (pi/2 R / 1024).
         float cd = textureLod(uClouds, normalize(cp), max(log2(dist * 0.0013 / (uAtmR * 0.00153)), 0.0)).r;
         shadow = 1.0 - 0.75 * smoothstep(0.1, 0.8, cd);
+        // Near the camera, the shadows of the very clouds in the sky.
+        vec2 cs = cloudShadow(posAbs, L, cloudR, uCloudThick);
+        shadow = mix(shadow, 0.08 + 0.92 * cs.x, cs.y);
         // Ground wet from the rain falling on it now.
         vec4 wx = textureLod(uClouds, up, max(log2(dist * 0.0013 / (uAtmR * 0.00153)), 0.0));
         rainWet = smoothstep(0.05, 0.4, wx.b);
         overcast = smoothstep(0.45, 0.95, wx.r);
     }
-    vec3 E = uSunIrr * uSunColor * sunT * shadow;
-    vec3 amb = uSunIrr * uSunColor * mix(skyAmbient(r, muSun), overcastAmbient(r, muSun) * 0.8, overcast);
+    // Mountains between here and the sun, and moons.
+    if (muSun > -0.05 && uShadowCount > 0) {
+        float ndg = isWater ? muSun : dot(Ng, L);
+        shadow *= ndg > 0.0 ? terrainShadow(vBodyRel, isWater ? up : Ng, ndg) : 0.0;
+    }
+    vec3 ecl = eclipse(posAbs, L);
+    vec3 E = uSunIrr * uSunColor * sunT * shadow * ecl;
+    vec3 amb = uSunIrr * uSunColor * max(ecl, vec3(0.004)) * mix(skyAmbient(r, muSun), overcastAmbient(r, muSun) * 0.8, overcast);
 
     vec3 color;
     vec3 emissive = vec3(0.0);
