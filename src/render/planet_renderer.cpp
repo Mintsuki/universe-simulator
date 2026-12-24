@@ -1641,7 +1641,7 @@ bool PlanetRenderer::setLightning(Shader& s, uint64_t body, double now, const dv
     // glows through it, less. By day that is a flicker; an eye used to the night would see
     // nothing but white, so there it is held to some times what white is just then.
     auto held = [&](double w, double most) { return w * most / (most + w * shown); };
-    const float BOLT = (float)(held(30.0, 11.0) * unit), GLOW = (float)((clouds ? held(60.0, 7.0) / 6.0 : held(10.0, 5.0)) * unit);
+    const float BOLT = (float)((clouds ? held(30.0, 11.0) : held(60.0, 60.0)) * unit), GLOW = (float)((clouds ? held(60.0, 7.0) / 6.0 : held(10.0, 5.0)) * unit);
     struct One { const Flash* f; float I, near; };
     std::vector<One> all;
     for (const Flash& f : flashes_) {

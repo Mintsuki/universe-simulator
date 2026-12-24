@@ -123,7 +123,10 @@ void main() {
         vec3 prevRel = uToPrev * (rd * tRef) + uPrevShift;
         vec4 pc = uPrevViewProj * vec4(prevRel, 1.0);
         vec2 puv = pc.xy / max(pc.w, 1e-6) * 0.5 + 0.5;
-        if (pc.w > 0.0 && all(greaterThan(puv, vec2(0.0))) && all(lessThan(puv, vec2(1.0)))) {
+        // (A little way out will do, or the rim of the picture would never have a past.)
+        vec2 rim = 3.0 / uViewport.xy;
+        if (pc.w > 0.0 && all(greaterThan(puv, -rim)) && all(lessThan(puv, 1.0 + rim))) {
+            puv = clamp(puv, 0.5 / uViewport.xy, 1.0 - 0.5 / uViewport.xy);
             vec4 info = texelFetch(uPrevInfo, clamp(ivec2(puv * uViewport.xy), ivec2(0), pxMax), 0);
             float hd = info.r >= NONE * 0.99 ? 1e30 : info.r * 1000.0;
             float hs = info.g >= NONE * 0.99 ? 1e30 : info.g * 1000.0;
@@ -151,6 +154,11 @@ void main() {
                     vec4 mean = sum / n, dev = sqrt(max(sum2 / n - mean * mean, vec4(0.0)));
                     float slack = mix(3.0, 1.3, smoothstep(0.5, 5.0, motion));
                     rough = smoothstep(0.04, 0.3, dev.a); // looks that disagree: a thin edge, better smoothed
+                    // (In the thick of a cloud what is far brighter or darker than all of them is out of
+                    // date for certain: a storm has come up there. Not at an edge, where they may all have
+                    // missed the cloud, or hit it, by chance.)
+                    vec3 most = dev.rgb * 3.0 + mean.rgb * 0.6 + 0.02;
+                    past.rgb = mix(past.rgb, clamp(past.rgb, mean.rgb - most, mean.rgb + most), smoothstep(0.3, 0.08, max(mean.a, past.a)));
                     past = mix(past, clamp(past, mean - dev * slack - 0.004, mean + dev * slack + 0.004), smoothstep(0.2, 2.0, motion));
                 }
                 looks = min(info.b + (fresh ? 1.0 : 0.0), 20.0);

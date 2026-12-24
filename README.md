@@ -15,6 +15,7 @@ ceiling of the weather, opens into an anvil, rains, and falls apart.*
 |---|---|
 | ![Cumulus clouds forming and dissolving](docs/cumulus.gif) Fair weather cumulus over forty minutes | ![A tornado under its storm](docs/tornado.gif) A tornado under its parent storm |
 | ![The same hills through the seasons](docs/seasons.gif) The same hills through a year | ![Fog in the valleys at dawn](docs/fog.jpg) Fog in the valleys at dawn |
+| ![Lightning at night](docs/lightning.jpg) Lightning lights its storm, the sea and the air | ![Cumulus over the sea](docs/clouds.jpg) Cumulus over the sea, tufts of altocumulus above |
 | ![The home planet from space](docs/planet.jpg) The home planet | ![Mountains in autumn](docs/autumn.jpg) Autumn in the lee of a mountain range |
 | ![A black hole and its accretion disk](docs/blackhole.jpg) A black hole bends the light of its own disk | ![A gas giant with rings](docs/giant.jpg) A ringed giant with cyclones round its pole |
 | ![A spiral galaxy](docs/galaxy.jpg) A spiral galaxy | ![A river delta](docs/delta.jpg) A river ends in a bird's-foot delta |
@@ -286,9 +287,9 @@ window at the top left names what is overhead.
   ground, the rain and the bases above, and glitters on water. The air scatters it
   too (Rayleigh and haze), so at night the sky flashes blue around it.
 - *From orbit* one sees the same clouds in the same places as from below: a thin sheet
-  made of the same patterns takes over from the volumes some 85 to 145 km away, and sooner where one looks down on them. What
-  gets too small to be told apart stays as the haze it is on average, instead of
-  vanishing or turning into specks.
+  made of the same patterns takes over from the volumes some 85 to 145 km away, and
+  sooner where one looks down on them. What gets too small to be told apart stays as
+  the haze it is on average, instead of vanishing or turning into specks.
 - *What falls depends on the cloud.* Small cumulus stays dry, stratus gives a
   drizzle at most, a deep closed sheet (nimbostratus) steady rain, and showers
   take towering cumulus or a thunderstorm; in the cold, less will do.

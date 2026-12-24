@@ -211,7 +211,7 @@ vec4 cloudBody(vec3 pb, float r, vec4 W, float baseR) {
             }
             vec2 t = stormShape(S, hf, n, n2, clamp(n.g * 0.25 + n.b * 0.45 + n.a * 0.3, 0.0, 1.0), fibre);
             float up01 = clamp(hf / S.g, 0.0, 1.0);
-            if (t.x > 0.0 && t.x > B.x * B.w) B = vec4(t.x, 1.0, max(up01, 0.13 * smoothstep(0.0, 0.03, up01)), 1.0);
+            if (t.x > 0.0 && t.x > B.x * B.w) B = vec4(t.x, 1.0, max(up01, 0.13), 1.0); // (billows down to its base)
             // The anvil is ice, not billows: brushed out by the wind, wisps at its rim.
             if (t.y * 0.14 > B.x * B.w) B = vec4(t.y, 0.0, 0.05, 0.14);
         }

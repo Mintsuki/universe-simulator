@@ -276,6 +276,8 @@ private:
     uint64_t fieldBody_ = 0;
     double fieldTime_ = 0, fieldMap_ = 0;
     uint32_t fieldTurn_ = 0;
+    int stormsSudden_ = 0;     // storms that were set down, or came with a tornado
+    bool fieldJumped_ = false;
     bool updateCloudField(PlanetGpu& pg, const Body& b, const dvec3& camBody, const dvec3& sunB, double simTime);
     void setBoxes(Shader& s);
     void setFieldUniforms(Shader& s, uint64_t body, int unit, int unitColumn, int unitLight);

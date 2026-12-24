@@ -22,7 +22,7 @@ float flashOn(vec3 p, vec3 N, vec3 up, vec3 R, float shin, out float glint) {
             float d = length(to), e = uBolts[f * 4 + j].w * exp(-d / FLASH_FAR) / (d * d * 1e-6 + 0.004);
             to /= max(d, 1.0);
             E += e * max(dot(N, to) * 0.92 + 0.08, 0.0);
-            glint += e * pow(max(dot(R, to), 0.0), shin) * (shin + 2.0) / 6.2832;
+            glint += 0.35 * e * pow(max(dot(R, to), 0.0), shin) * (shin + 2.0) / 6.2832; // (waves break most of it up)
         }
     for (int f = 0; f < uFlashCount; f++) { // the glow of the cloud around it
         vec3 to = uFlashes[f].xyz - p;

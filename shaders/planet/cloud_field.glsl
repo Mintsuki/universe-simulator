@@ -15,7 +15,7 @@ const float FIELD_SQUASH = 1.6;              // height goes with this power of t
 
 // Light is kept as exp(-optical depth / this): between a cell in the sun and one in the depth of a
 // cloud the shadow then begins gradually, not with a step where the first cell ends.
-const float FIELD_DIM = 6.0;
+const float FIELD_DIM = 22.0;
 
 uniform int uFieldOn;
 uniform vec3 uFieldN[3], uFieldE1[3], uFieldE2[3]; // middle and axes of each box (body frame)

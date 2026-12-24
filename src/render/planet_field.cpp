@@ -30,7 +30,10 @@ bool PlanetRenderer::updateCloudField(PlanetGpu& pg, const Body& b, const dvec3&
         fieldColumn_.wrap(GL_CLAMP_TO_EDGE);
     }
     const dvec3 n = glm::normalize(camBody);
-    const bool leap = fieldBody_ != b.id || std::abs(simTime - fieldTime_) > 900.0 || fieldMap_ != pg.cloudFront + 100.0 * pg.cloudTime;
+    // After a single jump in time all is renewed at once (when time runs that fast, bit by bit as ever).
+    const double passed = std::abs(simTime - fieldTime_);
+    const bool jump = passed > 60.0, leap = fieldBody_ != b.id || passed > 900.0 || (jump && !fieldJumped_) || fieldMap_ != pg.cloudFront + 100.0 * pg.cloudTime;
+    fieldJumped_ = jump;
     fieldBody_ = b.id;
     fieldTime_ = simTime;
     fieldMap_ = pg.cloudFront + 100.0 * pg.cloudTime;
@@ -102,13 +105,15 @@ bool PlanetRenderer::updateCloudField(PlanetGpu& pg, const Body& b, const dvec3&
     if (any) return true;
     // Otherwise a piece of one box a frame: eight pieces of clouds, then two of light. The inner
     // boxes come round more often.
+    // (More of it when time runs fast, or the pieces would show the clouds of different times.)
     static const int turn[4] = {0, 1, 0, 2};
-    int k = turn[fieldTurn_ & 3];
-    FieldBox& B = box_[k];
-    if (B.step < 8) fill(k, B.step * FIELD_Z / 8, (B.step + 1) * FIELD_Z / 8);
-    else light(k, (B.step - 8) * LIGHT_Z / 2, (B.step - 7) * LIGHT_Z / 2);
-    B.step = (B.step + 1) % 10;
-    fieldTurn_++;
+    for (int n = std::clamp((int)std::ceil(passed / 1.5), 1, 5); n > 0; n--) {
+        int k = turn[fieldTurn_++ & 3];
+        FieldBox& B = box_[k];
+        if (B.step < 8) fill(k, B.step * FIELD_Z / 8, (B.step + 1) * FIELD_Z / 8);
+        else light(k, (B.step - 8) * LIGHT_Z / 2, (B.step - 7) * LIGHT_Z / 2);
+        B.step = (B.step + 1) % 10;
+    }
     return true;
 }
 

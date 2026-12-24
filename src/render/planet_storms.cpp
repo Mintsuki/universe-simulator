@@ -148,6 +148,13 @@ void PlanetRenderer::updateStorms(const StarSystem& sys, int index, const dvec3&
             s.dir = glm::normalize(t.dirB + go * (2900.0 / R));
             all.push_back(s);
         }
+    // One that stands there all of a sudden: new clouds, and nothing to remember of the old.
+    const int sudden = (int)(all.size() - storms_.size());
+    if (sudden > stormsSudden_) {
+        cloudPrev_ = CloudHistory();
+        fieldBody_ = 0;
+    }
+    stormsSudden_ = sudden;
     std::sort(all.begin(), all.end(), [&](const Storm& p, const Storm& q) { return glm::length2(p.at(simTime, R) - n) < glm::length2(q.at(simTime, R) - n); });
     if (all.size() > 40) all.resize(40);
     stormsNow_ = all;
@@ -238,4 +245,5 @@ void PlanetRenderer::forceStorm(const Body& b, const dvec3& dirB, double simTime
     s.radius = s.anvil ? 2300.0 + 2700.0 * s.power : 1900.0;
     s.top = s.anvil ? 0.78 + 0.15 * s.power : 0.45;
     forcedStorm_ = s;
+    stormsSudden_ = 0;
 }

@@ -86,7 +86,7 @@ vec2 lightHere(vec3 pb) {
     // (Coarser than the bodies: keep half a cell away from the next box in the stack.)
     float z = uv.z * 3.0 - float(box);
     uv.z = (clamp(z, 0.5 / 32.0, 1.0 - 0.5 / 32.0) + float(box)) / 3.0;
-    return -FIELD_DIM * log(max(textureLod(uFieldLight, uv, 0.0).rg, vec2(1e-5)));
+    return -FIELD_DIM * log(max(textureLod(uFieldLight, uv, 0.0).rg, vec2(0.05)));
 }
 
 // Light scattered towards the eye by cloud with od of cloud before the sun and sky of it overhead.
