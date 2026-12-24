@@ -84,6 +84,7 @@ float precipDensity(vec3 pb, float r) {
 }
 
 #include "planet/tornado.glsl"
+#include "planet/high_volume.glsl"
 
 uniform int uFogOn;
 uniform vec2 uFogBand;   // lowest and highest it can lie (m above datum)
@@ -127,7 +128,8 @@ vec4 marchFog(vec3 ro, vec3 rd, float tStop, mat3 toBody, float jitter, out floa
         }
         // A ragged top, in slow heaps.
         float n = textureLod(uCloudNoise, (pb + gWind * 0.2) / 3200.0, max(log2(t * uPxAngle * 2.0 / 23.0), 0.0)).g;
-        float d = o.a * smoothstep(-25.0, 45.0, depth + (n - 0.45) * 90.0);
+        // (Known only around the camera: it thins out towards the end of that, or it would stop at an edge.)
+        float d = o.a * smoothstep(-25.0, 45.0, depth + (n - 0.45) * 90.0) * smoothstep(88000.0, 35000.0, t);
         if (d < 0.003) continue;
         float sigma = d * 0.011;
         float mu = dot(pb / r, toBody * uSunDir);
@@ -363,6 +365,19 @@ void main() {
         float rest = max(T - 0.035, 0.0) / 0.965;
         L *= (1.0 - rest) / max(1.0 - T, 1e-4);
         T = rest;
+    }
+
+    // The layers above, where they are close enough to have depth.
+    for (int k = 0; k < 2; k++) {
+        if (uHasHigh == 0 || uHighNear[k] <= 0.0) continue;
+        float tH;
+        vec4 h = marchHigh(k, ro, rd, tStop, toBody, jitter, tH);
+        if (h.a > 0.999) continue;
+        bool front = wsum < 1e-4 || tH < tsum / wsum;
+        L = front ? h.rgb + h.a * L : L + T * h.rgb;
+        wsum = front ? (1.0 - h.a) + h.a * wsum : wsum + T * (1.0 - h.a);
+        tsum = front ? (1.0 - h.a) * tH + h.a * tsum : tsum + T * (1.0 - h.a) * tH;
+        T *= h.a;
     }
 
     // Rain and snow shafts: grey (rain) or whitish (snow) veils lit by what gets

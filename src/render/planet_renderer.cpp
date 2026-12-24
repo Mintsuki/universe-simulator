@@ -1366,7 +1366,7 @@ std::string PlanetRenderer::cloudNames(const Body& b) const {
         n.push_back(low);
     }
     if (x.ground > 900.0f && x.windSpeed > 6.0) n.push_back("lenticular clouds");
-    if (x.high.z > 0.25f) n.push_back(x.high.w < 0.45f ? "altostratus" : "altocumulus");
+    if (x.high.z > (x.high.w < 0.45f ? 0.42f : 0.25f)) n.push_back(x.high.w < 0.45f ? "altostratus" : "altocumulus"); // (less of a sheet is only shreds)
     if (x.high.x > 0.22f) n.push_back(x.high.y < 0.4f ? "cirrus" : x.high.y < 0.72f ? "cirrostratus" : "cirrocumulus");
     if (n.empty()) return "";
     std::string s;
@@ -2063,6 +2063,17 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
         // Volumetric clouds when near enough for them to matter; far away (and for
         // opaque decks) the cover map is drawn as a layer.
         double camR = glm::length(v.camPos - sys.bodyPos(it.idx));
+        // The clouds above the main layer: where they are, and how far they are volumes, being close.
+        const bool high = highClouds && clouds && !b.atm.opaqueDeck && isRocky(b.type) && pg.high[pg.cloudFront].id;
+        vec2 highR(0.0f), highNear(0.0f);
+        float windStrong = 0.0f;
+        if (high) {
+            double base = b.radius + b.atm.cloudHeight, thick = b.atm.cloudThickness;
+            highR = vec2((float)(base + std::min(thick * 0.42, 6000.0)), (float)(base + thick * 1.04));
+            for (int k = 0; k < 2; k++) highNear[k] = (float)(1.0 - smoothstepd(2600.0, 4800.0, std::abs(camR - highR[k])));
+            dvec3 dirB = glm::normalize(glm::inverse(b.orientation(simTime)) * (v.camPos - sys.bodyPos(it.idx)));
+            windStrong = (float)smoothstepd(5.0, 13.0, glm::length(weather::wind(b, dirB, simTime, 1.0)));
+        }
         bool vol = clouds && !b.atm.opaqueDeck && isRocky(b.type) && camR < b.radius * 4.0 && !getenv("FLAT_CLOUDS");
         if (vol) {
             ensureCloudNoise();
@@ -2102,6 +2113,18 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
             cloudVol_.set("uBodyRot", mat3(glm::mat3_cast(b.orientation(simTime))));
             setWeatherUniforms(cloudVol_, pg, 6, 3, simTime);
             setStormUniforms(cloudVol_, b.id, 2);
+            cloudVol_.set("uHasHigh", high ? 1 : 0);
+            cloudVol_.set("uHighR", highR);
+            cloudVol_.set("uHighNear", highNear);
+            cloudVol_.set("uWindStrong", windStrong);
+            cloudVol_.set("uHigh", 13);
+            cloudVol_.set("uHighNext", 12);
+            cloudVol_.set("uNoise3D", 5);
+            if (high) {
+                pg.high[pg.cloudFront].bind(13);
+                setNextMap(cloudVol_, "uHighNext", pg, true, 12, simTime);
+                r.noise3DMip().bind(5);
+            }
             cloudVol_.set("uCloudNoise", 4);
             cloudNoise_.bind(4);
             cloudVol_.set("uCloudR", (float)(b.radius + b.atm.cloudHeight));
@@ -2252,7 +2275,6 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
             atmo_.set("uVolClouds", vol ? 1 : 0);
             {
                 // The clouds above the main layer, and dust.
-                bool high = highClouds && clouds && !b.atm.opaqueDeck && isRocky(b.type) && pg.high[pg.cloudFront].id;
                 atmo_.set("uHasHigh", high ? 1 : 0);
                 atmo_.set("uHigh", 13);
                 pg.high[pg.cloudFront].bind(13);
@@ -2263,13 +2285,10 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
                 vec3 evo[4];
                 for (int k = 0; k < 4; k++) evo[k] = vec3(pg.evo[k]);
                 atmo_.setArr("uEvo", evo, 4);
-                double base = b.radius + b.atm.cloudHeight, thick = b.atm.cloudThickness;
-                atmo_.set("uHighR", vec2((float)(base + std::min(thick * 0.42, 6000.0)), (float)(base + thick * 1.04)));
-                dvec3 dirB = glm::normalize(glm::inverse(b.orientation(simTime)) * (v.camPos - sys.bodyPos(it.idx)));
-                dvec3 w = weather::wind(b, dirB, simTime, 1.0);
-                double ws = glm::length(w);
+                atmo_.set("uHighR", highR);
+                atmo_.set("uHighNear", highNear);
                 atmo_.set("uHighDrift", vec3(pg.cloudOffset));
-                atmo_.set("uWindStrong", (float)smoothstepd(5.0, 13.0, ws));
+                atmo_.set("uWindStrong", windStrong);
                 setOroUniforms(atmo_, b.id, 1);
                 // Damp air is hazy, dry air clear.
                 double target = localWx_.body == b.id ? glm::mix(0.5, 2.3, smoothstepd(0.3, 0.97, localWx_.humidity)) : 1.0;

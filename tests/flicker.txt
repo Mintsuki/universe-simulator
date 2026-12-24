@@ -8,6 +8,8 @@ a infog       | oroview 6 fog 0 170 -3
 b lowsun      | lowsun 6 12 900 -4 60
 b woods       | oroview 6 woods 0 900 -10
 b ripples     | cloudview 6 ripples 0 200 40
+b amongtufts  | cloudview 6 altocumulus 0 7800 -14
+b swells      | cloudview 6 altostratus 0 7800 -14
 b tufts       | cloudview 6 altocumulus 0 200 30
 c windward    | oroview 6 windward 40000 600 6
 c rolls       | cloudview 6 stratocumulus 0 200 12

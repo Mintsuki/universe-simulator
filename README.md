@@ -269,7 +269,8 @@ window at the top left names what is overhead.
   weather and towering cumulus, nimbostratus, and cumulonimbus with anvils and
   mammatus. Above them float altostratus and altocumulus, lens-shaped clouds
   in the lee of mountains, and cirrus, cirrocumulus and cirrostratus, whose ice
-  crystals draw a 22° halo and sundogs around the sun.
+  crystals draw a 22° halo and sundogs around the sun. Fly up to one of these and it
+  has depth as well: swells of fog, domed lumps, fibres of falling ice.
 - *They live.* A cumulus wells up, stands dense and hard-edged, then thins, frays
   and is gone, all in some twenty minutes, while others form beside it.
   Thunderstorms take an hour or two at most: a cauliflower tower that opens into an
