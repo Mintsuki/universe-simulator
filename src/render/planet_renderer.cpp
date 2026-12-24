@@ -2081,9 +2081,12 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
             const ivec2 sub = block == 2 ? order2[frame_ & 3] : block == 3 ? order3[frame_ % 9] : order4[frame_ & 15];
             vec3 drift(0.0f);
             float flash = 0.0f;
-            // Dual-source blend factors with two draw buffers are invalid even when
-            // blending is off.
-            glDisable(GL_BLEND);
+            // Dual-source blend factors with two draw buffers are invalid even when blending is off.
+            // (So it stays on, with factors that amount to none: were it off, virgl would not tell
+            // the host of the new factors, which are still those of the atmosphere if another planet
+            // was drawn just before. The host refuses the draw, and all that ever comes after it:
+            // a window black or frozen for good.)
+            glEnable(GL_BLEND);
             glBlendFunc(GL_ONE, GL_ZERO);
             cloudVol_.use();
             setAtmoUniforms(cloudVol_, b);
