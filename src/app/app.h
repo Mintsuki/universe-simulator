@@ -135,6 +135,7 @@ private:
 
     // Script
     std::deque<std::string> script_;
+    double listenSince_ = -1.0, listenSaid_ = 0.0; // see the script command "listen"
     int scriptWait_ = 0;
     std::string pendingShot_;
     // The flicker command watches the picture for some frames: what jumps, what trembles, and

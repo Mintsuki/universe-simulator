@@ -277,8 +277,16 @@ window at the top left names what is overhead.
   anvil under the ceiling of the weather, with a dome where the updraught shoots
   through, rain and lightning below, and at last only the anvil, drifting off.
   The interface tells which stage the storms around are in.
+- *Their light is traced.* The bodies of all clouds around the camera are kept in a
+  grid that drifts with the wind. From every cell of it, rays look for the sun and the
+  sky through all the cloud on the way, so tops shine, bases are dark, and a storm
+  stands in its own shadow. The rays of the picture then carve the billows.
+- *Lightning* is a light like the sun. Rays from each flash light the cloud it is in
+  from inside, and those around it, with their shadows; a bolt also lights the
+  ground, the rain and the bases above, and glitters on water. The air scatters it
+  too (Rayleigh and haze), so at night the sky flashes blue around it.
 - *From orbit* one sees the same clouds in the same places as from below: a thin sheet
-  made of the same patterns takes over from the volumes some 80 to 300 km away. What
+  made of the same patterns takes over from the volumes some 85 to 145 km away, and sooner where one looks down on them. What
   gets too small to be told apart stays as the haze it is on average, instead of
   vanishing or turning into specks.
 - *What falls depends on the cloud.* Small cumulus stays dry, stratus gives a
@@ -287,7 +295,7 @@ window at the top left names what is overhead.
 - *Rain, snow and hail* fall on the wind and hang below their clouds as shafts.
   Drops splash on the ground and throw up crowns, rings and spray on water,
   snow settles where it is cold enough, and hailstones bounce on land and
-  plunge into water. Thunderstorms flash and throw bolts.
+  plunge into water.
 - *Tornadoes* hang from the strongest thunderstorms over warm, fairly flat
   land, *waterspouts* from towering clouds over warm water, and *dust devils*
   rise from hot, dry ground in the sun. Each has a likelihood that follows from
@@ -390,6 +398,8 @@ state                     (what is open, selected and going on, into the log)
 passes FRAMES LABEL       (how long each drawing pass takes, on average)
 shaders DIR               (go on with the shaders of another directory, to compare the same
                            picture; best after `pause`)
+listen FILE [SECONDS]     (take further lines from a file as soon as it is there, again and
+                           again, until none has come for so long: to steer a running game)
 env NAME [VALUE]          (set or clear one of the environment variables below on the way)
 validate I                (is the terrain on screen the same as the CPU computes?)
 groundmap I LAT LON KM FILE.png                     (the ground there from above; explains its
@@ -410,13 +420,16 @@ frame: parts that *jump* from one frame to the next, that *tremble* all the time
 change smoothly but too fast (*rush*; drifting clouds do not count), or that show a
 *mesh* repeating every few pixels. Failures leave a map of the trouble spots in
 `build/flicker`. `tests/flicker.sh ab` runs only the parts a and b of the list; using
-the keyboard or mouse in the window makes a result invalid.
+the keyboard or mouse in the window makes a result invalid. There is no lightning during
+the test: that is meant to be sudden.
 
 A few environment variables help with testing: `PROFILE=1` logs the GPU time of
 each pass, `FORCE_PRECIP=rain|snow` and `FORCE_HAIL=MM` bring on precipitation
 anywhere, `FORCE_FOG=0..1` sets the fog, `NO_OROGRAPHY=1` leaves land, water and
 seasons out of the weather, `NO_STORMS=1` leaves out single thunderstorms, and
 `NO_HAZE_GRID=1` marches the haze per pixel instead of through the grid.
+`FORCE_FLASH=KM` throws a bolt so far ahead every 1.5 s, `HOLD_FLASH=1` keeps flashes at
+full strength while they last, and `NO_LIGHTNING=1` leaves them out.
 `CLOUD_BLOCK=2..4` fixes how many pixels squared share one ray through the clouds
 each frame (3, and 4 where they take long), and `NO_HIDING=1` colours the ground
 even where the clouds hide it.

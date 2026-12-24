@@ -34,6 +34,9 @@ bool PlanetRenderer::init(Renderer& r) {
     ok &= splash_.loadGraphics("planet/splash.vert", "planet/splash.frag");
     ok &= depth_.loadGraphics("planet/terrain_depth.vert", "planet/terrain_depth.frag");
     ok &= cloudShadow_.loadCompute("planet/cloud_shadow.comp");
+    ok &= cloudGrid_.loadCompute("planet/cloud_grid.comp");
+    ok &= cloudLight_.loadCompute("planet/cloud_light.comp");
+    ok &= highGrid_.loadCompute("planet/high_grid.comp");
     shadowTex_.create2DArray(SHADOW_SIZE, SHADOW_SIZE, CASCADES, GL_DEPTH_COMPONENT32F);
     shadowTex_.filter(GL_NEAREST, GL_NEAREST);
     shadowTex_.wrap(GL_CLAMP_TO_EDGE);
@@ -127,6 +130,9 @@ void PlanetRenderer::reload() {
     haze_.reload();
     depth_.reload();
     cloudShadow_.reload();
+    cloudGrid_.reload();
+    cloudLight_.reload();
+    highGrid_.reload();
     for (auto& c : cascades_) c.valid = false;
     cloudNoiseReady_ = false;
     // Regenerate all terrain with the new shaders.
@@ -804,7 +810,7 @@ void PlanetRenderer::updateCloudShadow(PlanetGpu& pg, const Body& b, const dvec3
     cloudShadow_.set("uCloudThick", b.atm.cloudThickness);
     cloudShadow_.set("uWeatherTexelM", (float)(b.radius * PI * 0.5 / 1024.0));
     cloudShadow_.set("uCloudOffset", vec3(pg.cloudOffset));
-    cloudShadow_.set("uDensity", 0.04f);
+    cloudShadow_.set("uDensity", CLOUD_DENSITY);
     setOroUniforms(cloudShadow_, b.id, 1);
     {
         vec3 evo[4];
@@ -1189,18 +1195,7 @@ bool PlanetRenderer::renderBody(Renderer& r, const FrameView& v, const StarSyste
     setShadowUniforms(terrain_, b.id, camBody, sunAngularRadius(sys, b));
     setCloudShadowUniforms(terrain_, b.id);
     setEclipses(terrain_, sys, index, simTime);
-    {
-        // Lightning lights up the land around it for an instant (per fragment).
-        vec4 fl[8];
-        int nf = 0;
-        for (const Flash& f : flashes_) {
-            float I = flashIntensity(f, v.time);
-            if (f.body != b.id || I < 0.01f || nf == 8) continue;
-            fl[nf++] = vec4(vec3(f.posB), I * (float)(1.5 * W_TO_SCENE)); // ~1.5 W/m2 below the flash
-        }
-        terrain_.set("uFlashCount", nf);
-        if (nf) glUniform4fv(terrain_.loc("uFlashes"), nf, &fl[0].x);
-    }
+    setLightning(terrain_, b.id, v.time, camBody, W_TO_SCENE, W_TO_SCENE / PI * r.exposure(), false, vec3(1.0f)); // the land around it lights up for an instant
     glDisable(GL_CULL_FACE);
     glEnable(GL_DEPTH_TEST);
     glDepthMask(GL_TRUE);
@@ -1633,11 +1628,45 @@ double PlanetRenderer::rnd() {
 float PlanetRenderer::flashIntensity(const Flash& f, double now) const {
     double t = now - f.start;
     if (t < 0.0 || t > f.dur + 0.4) return 0.0f;
+    if (getenv("HOLD_FLASH")) return f.strength; // testing
     // Return strokes: sharp pulses, with a dimmer continuing current between them.
     double I = t < f.dur ? 0.12 : 0.12 * std::exp(-(t - f.dur) / 0.08);
     for (int k = 0; k < f.nStrokes; k++)
         if (t >= f.strokes[k]) I += std::exp(-(t - f.strokes[k]) / 0.035);
     return (float)(I * f.strength);
+}
+
+bool PlanetRenderer::setLightning(Shader& s, uint64_t body, double now, const dvec3& camB, double unit, double shown, bool clouds, const vec3& color) {
+    // At 1 km a bolt gives some 30 W/m2 for as long as a stroke is seen; one inside a cloud, which only
+    // glows through it, less. By day that is a flicker; an eye used to the night would see
+    // nothing but white, so there it is held to some times what white is just then.
+    auto held = [&](double w, double most) { return w * most / (most + w * shown); };
+    const float BOLT = (float)(held(30.0, 11.0) * unit), GLOW = (float)((clouds ? held(60.0, 7.0) / 6.0 : held(10.0, 5.0)) * unit);
+    struct One { const Flash* f; float I, near; };
+    std::vector<One> all;
+    for (const Flash& f : flashes_) {
+        float I = flashIntensity(f, now);
+        if (f.body != body || I < 0.01f) continue;
+        double d = glm::length(f.posB - camB) / 10000.0;
+        all.push_back({&f, I, (float)(I / (1.0 + d * d))});
+    }
+    std::sort(all.begin(), all.end(), [](const One& a, const One& b) { return a.near > b.near; });
+    vec4 in[8], along[16];
+    int n = 0, m = 0;
+    for (const One& o : all) {
+        if (n < 8) in[n++] = vec4(vec3(o.f->posB), o.I * GLOW);
+        if (m < 4 && !o.f->bolt.empty()) {
+            for (int k = 0; k < 4; k++) along[m * 4 + k] = vec4(vec3(o.f->light[k]), o.I * BOLT * 0.25f);
+            m++;
+        }
+    }
+    s.set("uFlashCount", n);
+    s.set("uBoltCount", m);
+    s.set("uFlashAir", (float)(held(40.0, 200.0) / held(30.0, 11.0)));
+    s.set("uFlashCol", vec3(0.72f, 0.8f, 1.0f) / glm::max(color, vec3(0.05f)));
+    if (n) glUniform4fv(s.loc("uFlashes"), n, &in[0].x);
+    if (m) glUniform4fv(s.loc("uBolts"), m * 4, &along[0].x);
+    return n > 0;
 }
 
 void PlanetRenderer::updateLightning(const FrameView& v, const StarSystem& sys, double simTime) {
@@ -1782,6 +1811,7 @@ void PlanetRenderer::updateLightning(const FrameView& v, const StarSystem& sys, 
                 }
             };
             addPath(pts, 3.0f, 1.0f);
+            for (int k = 0; k < 4; k++) f.light[k] = pts[(size_t)((k + 0.5) / 4.0 * (double)(pts.size() - 1))];
             // Branches forking off the upper part of the channel.
             int nb = 2 + (int)(rnd() * 4.0);
             for (int k = 0; k < nb; k++) {
@@ -1845,7 +1875,9 @@ void PlanetRenderer::renderLightning(Renderer& r, const FrameView& v, const Star
     glBlendFunc(GL_ONE, GL_ONE);
     bolt_.use();
     // A hot channel: many times brighter than a sunlit white surface.
-    bolt_.set("uBoltColor", vec3(0.8f, 0.85f, 1.0f) * (float)(1000.0 * W_TO_SCENE * 15.0 / PI));
+    // (Held at night to what an eye still sees as a line, not as a ball of glare.)
+    double glare = 15000.0 / PI, most = 60.0 / (W_TO_SCENE * std::max(r.exposure(), 1e-30f));
+    bolt_.set("uBoltColor", vec3(0.8f, 0.85f, 1.0f) * (float)(W_TO_SCENE * glare * most / (most + glare)));
     glBindVertexArray(emptyVao_);
     glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, (GLsizei)(segs.size() / 2));
     glBindVertexArray(0);
@@ -1998,6 +2030,11 @@ void PlanetRenderer::ensureCloudTargets(int w, int h) {
         fbo.complete();
     };
     pair(cloudRawFbo_, cloudRawCol_, cloudRawDist_, (w + 1) / 2, (h + 1) / 2, GL_R32F); // (larger blocks use a corner of it)
+    cloudRawGlow_.create2D((w + 1) / 2, (h + 1) / 2, GL_RGBA16F);
+    cloudRawGlow_.filter(GL_LINEAR, GL_LINEAR);
+    cloudRawGlow_.wrap(GL_CLAMP_TO_EDGE);
+    cloudRawFbo_.attach(GL_COLOR_ATTACHMENT2, cloudRawGlow_);
+    cloudRawFbo_.complete();
     for (int k = 0; k < 2; k++) pair(cloudFbo_[k], cloudCol_[k], cloudDist_[k], w, h, GL_RGBA16F);
     cloudPrev_ = CloudHistory(); // no valid history after a resize
 }
@@ -2074,7 +2111,9 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
             dvec3 dirB = glm::normalize(glm::inverse(b.orientation(simTime)) * (v.camPos - sys.bodyPos(it.idx)));
             windStrong = (float)smoothstepd(5.0, 13.0, glm::length(weather::wind(b, dirB, simTime, 1.0)));
         }
-        bool vol = clouds && !b.atm.opaqueDeck && isRocky(b.type) && camR < b.radius * 4.0 && !getenv("FLAT_CLOUDS");
+        bool vol = clouds && !b.atm.opaqueDeck && isRocky(b.type) && camR < b.radius + FIELD_REACH + 20000.0 && !getenv("FLAT_CLOUDS");
+        bool flash = false;   // lightning lights up the clouds just now (see uCloudGlow in atmosphere.frag),
+        ivec2 glowSub(0);     // seen in this pixel of every block
         if (vol) {
             ensureCloudNoise();
             ensureCloudTargets(v.width, v.height);
@@ -2084,9 +2123,17 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
             dmat3 bodyRot = glm::mat3_cast(b.orientation(simTime));
             dvec3 centerRel = sys.bodyPos(it.idx) - v.camPos;
             bool history = cloudPrev_.body == b.id && cloudPrev_.frame + 1 == frame_ && std::abs(simTime - cloudPrev_.time) < 20.0 && !getenv("NO_CLOUD_TAA");
+            {
+                dquat toB = glm::inverse(b.orientation(simTime));
+                dvec3 camB = toB * (v.camPos - sys.bodyPos(it.idx)), sunB = toB * lightDir;
+                updateCloudField(pg, b, camB, sunB, simTime);
+                if (high && std::max(highNear.x, highNear.y) > 0.0f) updateHighMap(pg, b, camB, sunB, simTime, {highR, highNear, windStrong}, r.noise3DMip());
+                else highBody_ = 0;
+                gpuProfile("cloud field");
+            }
             cloudRawFbo_.bind();
-            GLenum bufs[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
-            glDrawBuffers(2, bufs);
+            GLenum bufs[3] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1, GL_COLOR_ATTACHMENT2};
+            glDrawBuffers(3, bufs);
             const int block = cloudBlock_;
             glViewport(0, 0, (cloudW_ + block - 1) / block, (cloudH_ + block - 1) / block);
             static const ivec2 order2[4] = {{0, 0}, {1, 1}, {1, 0}, {0, 1}};
@@ -2094,7 +2141,7 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
             static const ivec2 order4[16] = {{0, 0}, {2, 2}, {2, 0}, {0, 2}, {1, 1}, {3, 3}, {3, 1}, {1, 3}, {1, 0}, {3, 2}, {3, 0}, {1, 2}, {0, 1}, {2, 3}, {2, 1}, {0, 3}};
             const ivec2 sub = block == 2 ? order2[frame_ & 3] : block == 3 ? order3[frame_ % 9] : order4[frame_ & 15];
             vec3 drift(0.0f);
-            float flash = 0.0f;
+            glowSub = sub;
             // Dual-source blend factors with two draw buffers are invalid even when blending is off.
             // (So it stays on, with factors that amount to none: were it off, virgl would not tell
             // the host of the new factors, which are still those of the atmosphere if another planet
@@ -2112,6 +2159,8 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
             cloudVol_.set("uSunDir", vec3(lightDir));
             cloudVol_.set("uBodyRot", mat3(glm::mat3_cast(b.orientation(simTime))));
             setWeatherUniforms(cloudVol_, pg, 6, 3, simTime);
+            setFieldUniforms(cloudVol_, b.id, 8, 9, 11);
+            setHighMap(cloudVol_, 14);
             setStormUniforms(cloudVol_, b.id, 2);
             cloudVol_.set("uHasHigh", high ? 1 : 0);
             cloudVol_.set("uHighR", highR);
@@ -2140,22 +2189,11 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
                 cloudVol_.set("uFogOn", fog ? 1 : 0);
                 if (fog) cloudVol_.set("uFogBand", vec2(relief_->lo - 20.0f, relief_->hi + 200.0f));
             }
-            cloudVol_.set("uSteps", 112); // at most: rays end early in cloud
-            cloudVol_.set("uDensity", 0.04f);
+            cloudVol_.set("uSteps", 130); // at most: rays end early in cloud
+            cloudVol_.set("uDensity", CLOUD_DENSITY);
             cloudVol_.set("uPxAngle", (float)(2.0 * std::tan(v.fovY * 0.5) / v.height));
             cloudVol_.set("uWeatherTexelM", (float)(b.radius * PI * 0.5 / 1024.0));
-            {
-                vec4 fl[8];
-                int nf = 0;
-                for (const Flash& f : flashes_) {
-                    float I = flashIntensity(f, v.time);
-                    if (f.body != b.id || I < 0.01f || nf == 8) continue;
-                    fl[nf++] = vec4(vec3(f.posB), I * 0.03f); // ~3% of a sunlit cloud
-                }
-                cloudVol_.set("uFlashCount", nf);
-                for (int k = 0; k < nf; k++) flash = std::max(flash, std::min(fl[k].w * 60.0f, 1.0f));
-                if (nf) glUniform4fv(cloudVol_.loc("uFlashes"), nf, &fl[0].x);
-            }
+            flash = setLightning(cloudVol_, b.id, v.time, glm::inverse(b.orientation(simTime)) * (v.camPos - sys.bodyPos(it.idx)), 1.0 / std::max(E, 1e-3), W_TO_SCENE * r.exposure(), true, lightColor);
             cloudVol_.set("uSub", sub);
             cloudVol_.set("uBlock", block);
             // The turns of one pixel (every 4th, 9th or 16th frame) must each come well apart from
@@ -2247,7 +2285,6 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
                 cloudResolve_.set("uToPrev", mat3(toPrev));
                 cloudResolve_.set("uPrevShift", vec3(cloudPrev_.centerRel - toPrev * centerRel + cloudPrev_.bodyRot * dvec3(drift)));
             }
-            cloudResolve_.set("uFlash", flash);
             r.drawFullscreen();
             gpuProfile("cloud resolve");
             cloudPrev_.body = b.id;
@@ -2306,15 +2343,12 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
                 setEclipses(atmo_, sys, it.idx, simTime);
             }
             {
-                vec4 fl[8];
-                int nf = 0;
-                for (const Flash& f : flashes_) {
-                    float I = flashIntensity(f, v.time);
-                    if (f.body != b.id || I < 0.01f || nf == 8) continue;
-                    fl[nf++] = vec4(vec3(f.posB), I * 0.03f); // ~3% of a sunlit cloud
-                }
-                atmo_.set("uFlashCount", nf);
-                if (nf) glUniform4fv(atmo_.loc("uFlashes"), nf, &fl[0].x);
+                setLightning(atmo_, b.id, v.time, glm::inverse(b.orientation(simTime)) * (v.camPos - sys.bodyPos(it.idx)), 1.0 / std::max(E, 1e-3), W_TO_SCENE * r.exposure(), true, lightColor);
+                atmo_.set("uGlowBlock", vol && flash ? cloudBlock_ : 0);
+                atmo_.set("uGlowSub", glowSub);
+                atmo_.set("uCloudGlow", 17);
+                if (vol) cloudRawGlow_.bind(17);
+                setStormUniforms(atmo_, b.id, 16);
             }
             atmo_.set("uCloudVol", 8);
             atmo_.set("uCloudDist", 9);

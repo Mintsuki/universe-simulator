@@ -49,7 +49,7 @@ vec2 stormShape(vec4 S, float hf, vec4 n, vec4 n2, float big, float fibre) {
         // Not one column but turrets of unequal height, the tallest in the middle.
         float zt = z / clamp(0.62 + 0.55 * n2.b + 0.22 * clamp(S.r, 0.0, 1.0), 0.6, 1.12);
         // Radius of the column at this height, over that of the storm.
-        float P = mix(0.94, 0.82, smoothstep(0.0, 0.14, z));
+        float P = mix(0.9, 0.84, smoothstep(0.0, 0.3, z));
         P = mix(P, 0.96, smoothstep(0.35, 0.7, z));
         float dome = clamp((zt - 0.55) / 0.5, 0.0, 1.0), open = smoothstep(0.12, 0.5, S.b);
         float crown = P * sqrt(max(1.0 - dome * dome, 0.0));
@@ -62,8 +62,8 @@ vec2 stormShape(vec4 S, float hf, vec4 n, vec4 n2, float big, float fibre) {
         P = mix(crown, flared, open);
         float inside = S.r - (1.0 - P);
         // Billows stand out from it by a third of its radius, less at the base.
-        float body = inside * 2.6 + (big - 0.5) * mix(0.5, 1.8, smoothstep(0.02, 0.25, z)) * mix(0.35, 1.0, min(P, 1.0));
-        d.x = clamp(body, 0.0, 1.0) * smoothstep(0.0, 0.012, hf) * smoothstep(0.0, 0.08, P);
+        float body = inside * 2.6 + (big - 0.5) * mix(1.5, 2.8, smoothstep(0.0, 0.25, z)) * mix(0.35, 1.0, min(P, 1.0));
+        d.x = clamp(body * 2.2, 0.0, 1.0) * smoothstep(0.0, 0.012, hf) * smoothstep(0.0, 0.08, P);
     }
     if (S.b > 0.01) {
         // Ice under the ceiling: a flat top; underneath it slopes up from the tower's

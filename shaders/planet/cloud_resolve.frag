@@ -20,7 +20,6 @@ uniform int uHistory;         // the previous picture is valid
 uniform mat4 uPrevViewProj;   // previous frame (rotation-only view, camera at origin)
 uniform mat3 uToPrev;         // from a place relative to the camera now to the same bit of
 uniform vec3 uPrevShift;      // cloud relative to the camera then: turn, then move (m)
-uniform float uFlash;         // lightning lights them up: 0..1
 
 const float NONE = 60000.0;
 
@@ -71,7 +70,6 @@ void main() {
             vec4 c = texelFetch(uRawCol, h, 0);
             float d = texelFetch(uRawDist, h, 0).r;
             if (d < 0.0) { d = -d; turning = 1.0; }
-            turning = max(turning, uFlash);
             if (at == px) { fresh = true; mine = c; mineD = d; }
             float z = texelFetch(uDepth, at, 0).r; // (reversed: near over distance)
             vec2 off = vec2(at - px);
@@ -156,7 +154,7 @@ void main() {
                     past = mix(past, clamp(past, mean - dev * slack - 0.004, mean + dev * slack + 0.004), smoothstep(0.2, 2.0, motion));
                 }
                 looks = min(info.b + (fresh ? 1.0 : 0.0), 20.0);
-                float least = mix(uBlock == 2 ? 0.055 : 0.11, 0.3, max(smoothstep(1.0, 8.0, motion), 0.6 * turning));
+                float least = mix(uBlock == 2 ? 0.05 : 0.07, 0.3, max(smoothstep(1.0, 8.0, motion), 0.6 * turning));
                 float k = fresh ? max(1.0 / looks, least) : wb > 0.0 ? max(0.25 / (info.b * info.b), 0.008 + 0.06 * max(rough, turning)) : 0.0;
                 col = mix(past, now, k);
                 if (fresh && m >= 3) {

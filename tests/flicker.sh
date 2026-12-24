@@ -9,7 +9,7 @@ PARTS=${1:-abcd} FRAMES=${2:-240} OUT=${OUT:-build/flicker} SEED=${SEED:-1}
 mkdir -p "$OUT"
 S="$OUT/flicker_$PARTS.script" L="$OUT/flicker_$PARTS.log"
 {
-    printf 'ready 6\nui 0\norbits 0\n'
+    printf 'ready 6\nui 0\norbits 0\nenv NO_LIGHTNING 1\n' # (flashes are meant to be sudden)
     grep -v '^#' tests/flicker.txt | while read -r part name _ how; do
         case "$PARTS" in *"$part"*) ;; *) continue ;; esac
         printf '%s\nwait 90\nshot %s/%s.png\nflicker %s %s %s/%s_map.png\n' "$(sed 's/; */\n/g' <<< "$how")" "$OUT" "$name" "$FRAMES" "$name" "$OUT" "$name"

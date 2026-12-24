@@ -1,0 +1,52 @@
+// The middle and high clouds around the camera, worked out ahead some rows at a time (planet_field.cpp):
+// what high_volume.glsl needs to know of every place, so that its rays can take short steps. A square
+// of the tangent plane that drifts along with the wind, like the boxes of cloud_field.glsl.
+//   slices 0, 2 (middle, high layer): r how much it hides, g how thick its heaps are,
+//     b its kind (middle) or how much of it is heaps (high), a that and a lens cloud, negative (middle), or how much is streaks (high)
+//   slices 1, 3: r how far it swings up or down (m); g how its swells face the sun (middle), or
+//     gb the way its streaks run (high)
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(rgba16f, binding = 0) uniform writeonly image2DArray oHigh;
+
+#include "common/common.glsl"
+#include "planet/atmo_common.glsl"
+uniform float uWeatherMix;
+uniform sampler3D uNoise3D;
+uniform vec3 uHighDrift;
+#include "planet/high_clouds.glsl"
+
+uniform int uSize;
+uniform ivec2 uRows;        // from, to
+uniform vec3 uHighN, uHighE1, uHighE2;
+uniform float uHighHalf;    // half its width (m)
+uniform vec2 uHighShift;    // how far the wind has carried what is in it
+uniform vec3 uSunB;
+
+void main() {
+    ivec2 id = ivec2(gl_GlobalInvocationID.xy) + ivec2(0, uRows.x);
+    if (id.y >= uRows.y || id.x >= uSize) return;
+    vec2 q = ((vec2(id) + 0.5) / float(uSize) * 2.0 - 1.0) * uHighHalf - uHighShift;
+    float foot = 2.0 * uHighHalf / float(uSize) * 0.6;
+    for (int k = 0; k < 2; k++) {
+        vec4 A = vec4(0.0), C = vec4(0.0);
+        if (uHighNear[k] > 0.0) {
+            float R = uHighR[k];
+            vec3 up = normalize(uHighN * R + uHighE1 * q.x + uHighE2 * q.y), place = up * R, p = place + uHighDrift;
+            HighLayer H = highLayer(k, place, foot / pxRad(), foot, 2);
+            if (k == 0) {
+                A = vec4(H.alpha, H.tufts, H.kind, H.lens > 0.002 ? -H.lens : H.fill);
+                // Swells, and how they face the sun.
+                vec3 side = uSunB - up * dot(uSunB, up);
+                side /= max(length(side), 1e-3);
+                float swell = hcNoise(p, 43000.0, foot) + 0.4 * hcNoiseG(p, 17200.0, foot);
+                C.r = (swell - 0.7) * 850.0;
+                C.g = (swell - hcNoise(p + side * 500.0, 43000.0, foot) - 0.4 * hcNoiseG(p + side * 500.0, 17200.0, foot)) * 1.7;
+            } else {
+                A = vec4(H.alpha, H.tufts, H.fill, H.wS);
+                C = vec4((hcNoiseG(p, 43000.0, foot) - 0.5) * 600.0 * (1.0 - clamp(H.fill, 0.0, 1.0)), dot(H.along, uHighE1), dot(H.along, uHighE2), 0.0);
+            }
+        }
+        imageStore(oHigh, ivec3(id, k * 2), A);
+        imageStore(oHigh, ivec3(id, k * 2 + 1), C);
+    }
+}

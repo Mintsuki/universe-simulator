@@ -1,0 +1,44 @@
+// Fills a box of the cloud field (cloud_field.glsl) with the bodies of the clouds, some slices at a
+// time; with the first slices, the weather of every column.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(rgba8, binding = 0) uniform writeonly image3D oBody;       // see cloudBody()
+layout(rgba16f, binding = 1) uniform writeonly image2DArray oColumn; // height of the base above uCloudR (m), type, rain, how high the clouds reach (m)
+
+const float PI = 3.14159265358979;
+#include "planet/atmo_common.glsl"
+#include "planet/cloud_shape.glsl"
+#include "planet/cloud_field.glsl"
+
+uniform int uBox;
+uniform ivec2 uSlices;     // from, to
+uniform vec3 uCloudOffset;
+
+void main() {
+    ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+    vec2 q = ((vec2(id) + 0.5) / FIELD_N * 2.0 - 1.0) * uFieldHalf[uBox] - uFieldShift[uBox];
+    gWind = uCloudOffset;
+    float cell = 2.0 * uFieldHalf[uBox] / FIELD_N;
+    gFoot = cell * 0.7;
+    vec3 d = normalize(uFieldN[uBox] * uCloudR + uFieldE1[uBox] * q.x + uFieldE2[uBox] * q.y);
+    float base = cloudBase(d);
+    vec4 W = weatherAt(d);
+    bool noStorm = gNoStorm || uStormOn == 0;
+    float top = W.r < 0.03 ? 0.0 : uCloudThick * (cloudTop(W.g) * 1.3 + 0.02 + 0.22 * smoothstep(0.2, 0.7, W.b));
+    if (!noStorm) {
+        float w;
+        vec4 S = stormAt(d, w);
+        if (S.r > -1.6 || S.b > 0.0) top = max(top, uCloudThick * min(S.g * 1.2, 1.0));
+    }
+    if (uSlices.x == 0) imageStore(oColumn, ivec3(id, uBox), vec4(base - uCloudR, W.g, W.b, top));
+    gKeepVig = false;
+    for (int k = uSlices.x; k < uSlices.y; k++) {
+        float hf = pow((float(k) + 0.5) / FIELD_Z, FIELD_SQUASH);
+        vec4 B = vec4(0.0);
+        if (hf * uCloudThick <= top) {
+            float r = base + hf * uCloudThick;
+            B = cloudBody(d * r, r, W, base);
+            gKeepVig = true; // (one life for the whole column)
+        }
+        imageStore(oBody, ivec3(id, uBox * int(FIELD_Z) + k), B);
+    }
+}

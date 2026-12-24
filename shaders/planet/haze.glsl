@@ -28,6 +28,7 @@ uniform vec3 uDustCol;
 uniform float uDustH;            // its scale height (m)
 uniform float uHazeHumid;        // haze droplets swell in damp air: times the usual haze near the ground
 uniform vec3 uHighDrift;     // drift with the wind (body frame, m, wrapped at 688 km)
+#include "planet/lightning.glsl"
 
 vec2 sphereHit(vec3 ro, vec3 rd, float R) {
     // Numerically stable: closest approach first.
@@ -48,10 +49,10 @@ vec2 hazeSpan(vec3 ro, vec3 rd) {
     return vec2(max(air.x, 0.0), ground.x < 1e29 ? ground.x : air.y);
 }
 
-// ro, rd: camera from the planet's centre and view ray (world); t: distance;
+// ro, rd: camera from the planet's centre and view ray (world); t: distance; dt: length of the step about it;
 // sunBs, rdB: sun and ray in the body frame; pR, pM: phase functions; fresh:
 // look the shadows up again (else keep lit and open from the last call).
-void hazeStep(vec3 ro, vec3 rd, float t, vec3 sunBs, vec3 rdB, float cosT, float pR, float pM, bool fresh, inout float lit, inout float open,
+void hazeStep(vec3 ro, vec3 rd, float t, float dt, vec3 sunBs, vec3 rdB, float cosT, float pR, float pM, bool fresh, inout float lit, inout float open,
               out vec3 ext, out vec3 scat) {
     vec3 p = ro + rd * t;
     float r = length(p);
@@ -85,6 +86,12 @@ void hazeStep(vec3 ro, vec3 rd, float t, vec3 sunBs, vec3 rdB, float cosT, float
     vec3 J = skyAmbientT(Tj, mu);
     J = mix(vec3(dot(J, vec3(0.3, 0.5, 0.2))) * 0.8, J * 0.35, lit);
     scat = ((uBetaR * dR * pR + uBetaM * dM * pM) * Ts * lit * open + (uBetaR * dR + uBetaM * dM) * J) * max(ecl, vec3(0.003));
+    if (uFlashCount + uBoltCount > 0) {
+        // Lightning. (The clouds keep that of a bolt below them from most of the sky above.)
+        float under = r < uCloudR + 1500.0 ? 1.0 : 1.0 - 0.85 * smoothstep(0.1, 0.7, cloudsAt(pbs / r, 2.0).r);
+        vec3 drops = vec3(1.0e-5) * smoothstep(uCloudR + 800.0, uCloudR - 500.0, r);
+        scat += flashScatter(transpose(uBodyRot) * ro, rdB, t - 0.5 * dt, t + 0.5 * dt, uBetaR * dR, uBetaM * dM + drops, ext * 0.8, under);
+    }
     // Rain shafts below the cloud base: grey curtains, lit mostly by the sky
     // since the cloud above shades them.
     if (uHasClouds == 1 && uOpaqueDeck == 0 && uVolClouds == 0 && r < uCloudR && uDusty == 0.0) {

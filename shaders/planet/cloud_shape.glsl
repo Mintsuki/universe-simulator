@@ -30,7 +30,6 @@ uniform vec3 uEvo[4];
 float gVig = 1.0;  // 0 fading .. 1 growing, at the last sample
 bool gKeepVig = false; // take it from the last sample (steps towards the sun)
 float gFoot = 1.0; // pixel footprint (m) at the current sample
-float gRain = 0.0; // precipitation at the last density sample
 
 // Cloud base above a direction: the set height, or ~700 m above high ground.
 float cloudBase(vec3 dirB) {
@@ -58,11 +57,8 @@ vec4 weatherAt(vec3 dirB) {
     return W;
 }
 
-vec4 gW = vec4(0.0);  // weather and cloud base at the last density sample
-float gBase = 0.0;
-
+float gCrease = 0.5; // 0 on the knobs of a billowy cloud .. 1 in the creases between them, at the last sample
 float gWorn = 0.0;  // 0..1: how much of the billows' work is done on average instead of one by one (far away)
-float gClear = 0.0; // 1: no cloud anywhere near the last sample (clear weather, or above the tops)
 
 // Carves the billows and wisps into the edge of a cloud of density d (the
 // normalised shape, before the density scale, so thin clouds keep their cores).
@@ -73,16 +69,17 @@ float carve(float d, vec3 pd, float crisp, float up01, float vig, float detail) 
     // would grow together with distance.)
     float all = min(detail + gWorn, 1.0), one = detail / max(all, 1e-3);
     detail = all;
-    float most = mix(0.7, mix(0.85, 0.66, vig), crisp) * detail; // the most the noise can take away
-    vec2 heartAt = vec2(mix(0.34, 0.07, vig), mix(0.95, 0.42, vig));
+    float most = mix(0.7, mix(0.85, 0.55, vig), crisp) * detail; // the most the noise can take away
+    vec2 heartAt = vec2(mix(0.06, 0.0, vig), mix(0.4, 0.1, sqrt(vig)));
     // Where even that leaves the heart of the cloud, there is no need to look at the noise.
     bool hard = crisp * detail > 0.999;
     if (hard && d >= most + (1.0 - most) * heartAt.y) return 1.0;
     // Wispy bases and fading clouds, billowy tops.
-    // (Billows are the pattern itself, wisps its inverse; half of each would be
-    // nothing at all, so the change from one to the other is quick.)
+    // (The pattern is high in the middle of its round cells. Eaten away between them, a cloud is
+    // left with round knobs and creases, like cauliflower; eaten away in the middles, with thin
+    // walls and rags. Half of each would be nothing at all, so the change is quick.)
     float frayed = smoothstep(0.35, 0.65, max(1.0 - smoothstep(0.03, 0.12, up01), 0.8 * smoothstep(0.42, 0.2, vig) * crisp));
-    float e = 0.49;
+    float e = 0.49, sharp = mix(1.35, mix(1.8, 2.5, vig), crisp);
     if (one > 0.0) {
         vec4 dn = textureLod(uCloudNoise, pd / 2000.0, max(log2(gFoot / 16.0), 0.0));
         e = mix(e, dn.g * 0.55 + dn.b * 0.27 + dn.a * 0.18, one);
@@ -92,8 +89,8 @@ float carve(float d, vec3 pd, float crisp, float up01, float vig, float detail) 
         // The finer noise is only worth looking at where it can make a difference: not where
         // the cloud is gone whatever it says, nor deep inside.
         vec2 lim = vec2(e * (1.0 - k2), e * (1.0 - k2) + k2) + vec2(-0.5, 0.5) * k3;
-        lim = mix(lim, 1.0 - lim, frayed);
-        lim = clamp((vec2(min(lim.x, lim.y), max(lim.x, lim.y)) - 0.5) * 1.35 + 0.5, 0.0, 1.0) * most;
+        lim = mix(1.0 - lim, lim, frayed);
+        lim = clamp((vec2(min(lim.x, lim.y), max(lim.x, lim.y)) - 0.5) * sharp + 0.5, 0.0, 1.0) * most;
         if (d <= lim.x) return 0.0;
         if (hard && d >= lim.y + (1.0 - lim.y) * heartAt.y) return 1.0;
         vec4 dn2 = textureLod(uCloudNoise, pd / 500.0, max(log2(gFoot / 4.0), 0.0));
@@ -103,8 +100,9 @@ float carve(float d, vec3 pd, float crisp, float up01, float vig, float detail) 
             e += (dn3.g * 0.65 + dn3.b * 0.35 - 0.5) * k3;
         }
     }
-    e = mix(e, 1.0 - e, frayed);
-    float bite = clamp((e - 0.5) * 1.35 + 0.5, 0.0, 1.0) * most, x = d - bite;
+    gCrease = mix(1.0 - e, 0.5, max(frayed, 1.0 - one));
+    e = mix(1.0 - e, e, frayed);
+    float bite = clamp((e - 0.5) * sharp + 0.5, 0.0, 1.0) * most, x = d - bite;
     // (On average, some is left of clouds that the average billow would eat up.)
     float some = mix(0.02, 0.07, crisp) * (1.0 - one);
     d = clamp(0.5 * (x + sqrt(x * x + 4.0 * some * some)) / (1.0 - bite), 0.0, 1.0) * mix(smoothstep(0.0, 0.12, d), 1.0, one);
@@ -116,15 +114,16 @@ float carve(float d, vec3 pd, float crisp, float up01, float vig, float detail) 
     return mix(d, veil + heart * (1.0 - veil), crisp * detail);
 }
 
-// Cloud density 0..1 at a body-frame point, for given weather and base there;
-// detail 0..1 erodes the edges.
-float plainCloud(vec3 pb, float r, vec4 W, float baseR, float detail) {
+// The body of a cloud at a point, for given weather and base there, before the billows are carved
+// into it: x how deep inside (0..1), y what the billows make of it (0: a sheet, with soft edges;
+// 0.5: a heap that is fading; 1: one that is growing), z how high in the cloud (0..1), w how much
+// water it holds.
+vec4 plainBody(vec3 pb, float r, vec4 W, float baseR) {
     float alt = r - baseR;
     float hf = alt / uCloudThick;
-    if (hf <= 0.0 || hf >= 1.0) return 0.0;
+    if (hf <= 0.0 || hf >= 1.0) return vec4(0.0);
     float cov = W.r;
-    gClear = 1.0;
-    if (cov < 0.03) return 0.0;
+    if (cov < 0.03) return vec4(0.0);
     float type = W.g;
     float top = cloudTop(type);
     // Every heap has its own life of some twenty minutes: it wells up, stands dense
@@ -132,7 +131,7 @@ float plainCloud(vec3 pb, float r, vec4 W, float baseR, float detail) {
     float heapy = smoothstep(0.2, 0.36, type) * (1.0 - smoothstep(0.86, 0.97, type));
     if (heapy <= 0.0) gVig = 1.0;
     else {
-        if (hf > top * 1.25 + 0.02) return 0.0;
+        if (hf > top * 1.25 + 0.02) return vec4(0.0);
         if (!gKeepVig) {
             vec4 nv = textureLod(uCloudNoise, (pb / r * uCloudR + gWind + gWarp + uEvo[2]) / 43000.0 + 0.43, max(log2(gFoot / 336.0), 0.0));
             gVig = mix(1.0, smoothstep(0.25, 0.72, nv.b * 0.55 + nv.a * 0.45), heapy);
@@ -145,8 +144,7 @@ float plainCloud(vec3 pb, float r, vec4 W, float baseR, float detail) {
     float tower = smoothstep(0.8, 0.97, type); // cumulonimbus: with an anvil
     // Sheets have lumpy tops (seen from above, a level one is a sheet of paper).
     float sheet = 1.0 - smoothstep(0.2, 0.36, type);
-    if (hf > top * (1.0 + 0.45 * sheet) + 0.02 && tower <= 0.0) return 0.0;
-    gClear = 0.0;
+    if (hf > top * (1.0 + 0.45 * sheet) + 0.02 && tower <= 0.0) return vec4(0.0);
     vec3 pn = pb + gWind + gWarp + pb / r * alt * 1.3;
     vec4 n = textureLod(uCloudNoise, (pn + uEvo[0]) / 16000.0, max(log2(gFoot / 125.0), 0.0));
     if (sheet > 0.0) top *= 1.0 + sheet * clamp((n.g * 0.5 + n.b * 0.3 + n.a * 0.2 - 0.5) * 1.8, -0.5, 0.45);
@@ -177,7 +175,7 @@ float plainCloud(vec3 pb, float r, vec4 W, float baseR, float detail) {
         float under = 0.76 - 0.05 * (n.g - 0.4) * 2.0;
         base = max(base, tower * smoothstep(under - 0.02, under + 0.07, hf) * (1.0 - smoothstep(0.9, 0.99, hf)) * (0.42 + 0.4 * n2.r));
     }
-    if (base <= 0.0) return 0.0;
+    if (base <= 0.0) return vec4(0.0);
     // Heaped clouds narrow towards their tops: flat bases, domed crowns. Sheets
     // and anvils do not.
     float heap = smoothstep(0.25, 0.45, type) * (1.0 - tower);
@@ -185,23 +183,20 @@ float plainCloud(vec3 pb, float r, vec4 W, float baseR, float detail) {
     float covH = cov * (1.0 - 0.55 * heap * up01 * up01 * up01 * up01 - 0.1 * heap * up01);
     // (Little cover in sheets means thin ones.)
     float d = clamp((base - 1.0 + covH) / max(covH, 0.4 * sheet), 0.0, 1.0);
-    if (d > 0.0 && detail + gWorn > 0.0) d = carve(d, pn + uEvo[3], smoothstep(0.16, 0.4, type), up01, gVig, detail); // heaps have hard edges, sheets soft ones
     // The water in a heap grows with height above its base; fading ones hold little.
-    d *= mix(1.0, mix(0.28, 1.0, smoothstep(0.0, 0.5, up01)) * mix(0.3, 1.0, gVig), heapy);
-    return d * (0.5 + 0.5 * cov);
+    float water = mix(1.0, mix(0.28, 1.0, smoothstep(0.0, 0.5, up01)) * mix(0.3, 1.0, gVig), heapy) * (0.5 + 0.5 * cov);
+    // (Heaps have hard edges, sheets soft ones.)
+    return vec4(d, smoothstep(0.16, 0.4, type) * (0.5 + 0.5 * gVig), up01, water);
 }
 
 // The same with the thunderstorms.
-float gStorm = 0.0; // up to 1 inside or under one, at the last sample (light has far to come)
-float cloudShape(vec3 pb, float r, vec4 W, float baseR, float detail) {
-    gStorm = 0.0;
-    float dS = 0.0, alt = r - baseR, hf = alt / uCloudThick;
-    bool near = false;
+vec4 cloudBody(vec3 pb, float r, vec4 W, float baseR) {
+    vec4 B = plainBody(pb, r, W, baseR);
+    float alt = r - baseR, hf = alt / uCloudThick;
     if (uStormOn == 1 && !gNoStorm && hf > 0.0 && hf < 1.0) {
         float w;
         vec4 S = stormAt(pb / r, w);
-        near = S.r > -1.3 || S.b > 0.01;
-        if (near) gStorm = max(smoothstep(-1.2, -0.1, S.r), smoothstep(0.02, 0.4, S.b));
+        bool near = S.r > -1.3 || S.b > 0.01;
         // (Between base and anvil, away from the tower, there is nothing of it.)
         if (near && hf < S.g * 1.15 && (S.r > -1.3 || hf > S.g * 0.72)) {
             // Everything in it wells upwards, several metres a second.
@@ -214,39 +209,38 @@ float cloudShape(vec3 pb, float r, vec4 W, float baseR, float detail) {
                 vec4 nf = textureLod(uCloudNoise, pf / 16000.0, max(log2(gFoot / 125.0), 0.0));
                 fibre = nf.g * 0.35 + nf.b * 0.35 + nf.a * 0.3;
             }
-            vec2 t = stormShape(S, hf, n, n2, clamp(n.g * 0.3 + n.b * 0.4 + n.a * 0.3, 0.0, 1.0), fibre);
+            vec2 t = stormShape(S, hf, n, n2, clamp(n.g * 0.25 + n.b * 0.45 + n.a * 0.3, 0.0, 1.0), fibre);
             float up01 = clamp(hf / S.g, 0.0, 1.0);
-            if (detail > 0.0) {
-                // (Deep inside there is no edge to carve.)
-                if (t.x > 0.0 && t.x < 0.98) t.x = carve(t.x, pn + uEvo[3] * 3.0, 1.0, max(up01, 0.13 * smoothstep(0.0, 0.03, up01)), 1.0, detail);
-                // The anvil is ice, not billows: brushed out by the wind, wisps at its rim.
-                if (t.y > 0.0) t.y = carve(t.y, pn, 0.0, 0.05, 1.0, detail * 0.6);
-            }
-            dS = max(t.x, t.y * 0.14);
-            if (dS > 0.5) {
-                gClear = 0.0;
-                return dS; // nothing a lesser cloud could add
-            }
+            if (t.x > 0.0 && t.x > B.x * B.w) B = vec4(t.x, 1.0, max(up01, 0.13 * smoothstep(0.0, 0.03, up01)), 1.0);
+            // The anvil is ice, not billows: brushed out by the wind, wisps at its rim.
+            if (t.y * 0.14 > B.x * B.w) B = vec4(t.y, 0.0, 0.05, 0.14);
         }
     }
-    float d = plainCloud(pb, r, W, baseR, detail);
-    if (near) gClear = 0.0;
-    return max(d, dS);
+    return B;
 }
 
-bool gLooked = false; // the last sample was within the layer, and gW is the weather there
-float cloudDensity(vec3 pb, float r, float detail) {
-    gBase = cloudBase(pb / r);
-    float hf = (r - gBase) / uCloudThick;
-    gLooked = hf > 0.0 && hf < 1.0;
-    if (!gLooked) {
-        gW = vec4(0.0);
-        gClear = 0.0;
-        return 0.0;
+// Cloud density 0..1 of a body B at pb, alt metres above its base; detail 0..1: how far the single
+// billows show.
+float cloudCarved(vec4 B, vec3 pb, float alt, float detail) {
+    if (B.x <= 0.0) return 0.0;
+    float d = B.x;
+    if (uStormOn == 1 && B.y < 0.3 && alt > 0.5 * uCloudThick) {
+        // An anvil: ice drawn out into streaks by the wind, that run out into nothing at its rim.
+        vec3 pn = pb + gWind + normalize(pb) * alt * 0.25;
+        pn -= uStormAlong * dot(pn, uStormAlong) * 0.875;
+        vec4 a = textureLod(uCloudNoise, pn / 16000.0, max(log2(gFoot / 125.0), 0.0)), b = textureLod(uCloudNoise, pn / 4300.0 + 0.37, max(log2(gFoot / 34.0), 0.0));
+        float bite = clamp((a.g * 0.35 + a.b * 0.25 + a.a * 0.1 + b.g * 0.2 + b.a * 0.1 - 0.5) * 1.9 + 0.5, 0.0, 1.0) * 0.75;
+        gCrease = 0.5;
+        return smoothstep(0.0, 0.6, d - bite * (1.0 - 0.45 * d)) * B.w;
     }
-    gW = weatherAt(pb / r);
-    gRain = gW.b;
-    return cloudShape(pb, r, gW, gBase, detail);
+    if (detail + gWorn > 0.0) d = carve(d, pb + gWind + normalize(pb) * alt * mix(1.3, 0.25, B.y) + uEvo[3], clamp(B.y * 2.0, 0.0, 1.0), B.z, clamp(B.y * 2.0 - 1.0, 0.0, 1.0), detail);
+    return d * B.w;
+}
+
+float cloudDensity(vec3 pb, float r, float detail) {
+    float base = cloudBase(pb / r), hf = (r - base) / uCloudThick;
+    if (hf <= 0.0 || hf >= 1.0) return 0.0;
+    return cloudCarved(cloudBody(pb, r, weatherAt(pb / r), base), pb, r - base, detail);
 }
 
 #endif

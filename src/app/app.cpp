@@ -1688,7 +1688,7 @@ void App::runScript() {
         std::string cmd;
         ss >> cmd;
         if (cmd.empty() || cmd[0] == '#') continue;
-        LOGI("script: %s", line.c_str());
+        if (cmd != "listen") LOGI("script: %s", line.c_str());
         if (cmd == "wait") ss >> scriptWait_;
         else if (cmd == "seed") {
             std::string s;
@@ -2700,7 +2700,7 @@ void App::runScript() {
                 std::vector<vec4> w;
                 pr->probeWeather(b, dirs, w);
                 double top = -1e9;
-                dvec3 pos = at;
+                dvec3 pos(dirs[2]); // (if the weather is not known yet)
                 for (int k = 0; k < 24 && w.size() == dirs.size(); k++) {
                     dvec3 d(dirs[k * 3 + 2]), side = glm::normalize(d - at * glm::dot(d, at));
                     double score = 0.8 * glm::dot(side, sun) - w[k * 3].x * 0.4 - w[k * 3 + 1].x * 1.2 - w[k * 3 + 2].x * 1.6;
@@ -3116,6 +3116,38 @@ void App::runScript() {
             setShaderDir(dir);
             renderer_.reloadShaders();
             systemRenderer_->reload();
+        } else if (cmd == "listen") {
+            // listen <file> [seconds]: take further lines from a file as soon as it is there (it is removed), again
+            // and again, until none has come for so long
+            std::string file;
+            double limit = 240.0;
+            ss >> file >> limit;
+            const double now = SDL_GetTicks() * 0.001;
+            if (listenSince_ < 0.0) {
+                listenSince_ = listenSaid_ = now;
+                LOGI("listen: ready");
+            } else if (now - listenSaid_ > 20.0) {
+                listenSaid_ = now;
+                LOGI("listen: still waiting");
+            }
+            script_.push_front(line);
+            std::ifstream in(file);
+            if (in) {
+                std::vector<std::string> more;
+                for (std::string l; std::getline(in, l);)
+                    if (!l.empty()) more.push_back(l);
+                in.close();
+                std::remove(file.c_str());
+                for (size_t k = more.size(); k-- > 0;) script_.push_front(more[k]);
+                listenSince_ = -1.0;
+            } else if (now - listenSince_ > limit) {
+                LOGI("listen: nothing more came");
+                script_.clear();
+                script_.push_back("quit");
+            } else {
+                scriptWait_ = 2;
+                break;
+            }
         } else if (cmd == "env") {
             // env <NAME> [value]: set or clear one of the switches for testing that are read every frame
             std::string name, value;

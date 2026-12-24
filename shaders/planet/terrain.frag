@@ -53,8 +53,7 @@ uniform float uCloudThick;
 uniform samplerCube uElevCube; // ground level for the weather (cloud bases rise over highlands)
 uniform float uLavaRadiance;
 uniform int uDebug;
-uniform int uFlashCount;  // lightning lighting up the landscape
-uniform vec4 uFlashes[8]; // xyz body-frame position (m), w irradiance right below (scene units)
+#include "planet/lightning.glsl"
 uniform float uRain;       // rain or hail on the water around the camera, 0..1
 uniform vec3 uRipE1, uRipE2; // axes of the water surface there
 uniform float uDropScale;  // size of the rings (1: raindrops)
@@ -482,6 +481,10 @@ void main() {
         vec3 sky = amb * mix(mix(1.1, 2.6, low), 1.4, overcast);
         sky = mix(sky, vec3(dot(sky, vec3(0.3, 0.5, 0.2))), low * 0.5 * float(uLiquid == 1));
         color = diffuse * (1.0 - fres) + (sky * fres + E * spec * fres * step(0.0, muSun));
+        if (uFlashCount + uBoltCount > 0) {
+            float glint, flash = flashOn(posAbs, Nw, up, Rr, min(shin, 200.0), glint);
+            color += uFlashCol * (flash * mix(base, vec3(0.85), riverFoam) / PI + glint * fres);
+        }
         if (riverFoam > 0.0) // foam scatters light like snow
             color = mix(color, vec3(0.85) / PI * E * max(dot(up, L), 0.0) + vec3(0.85) * amb, riverFoam);
         if (ice > 0.0) {
@@ -505,12 +508,10 @@ void main() {
         }
         float ndl = max(dot(N, L), 0.0) * smoothstep(-0.05, 0.05, muSun);
         vec3 flash = vec3(0.0);
-        for (int f = 0; f < uFlashCount; f++) {
-            // Inverse square near the flash, cut off where starlight and airglow
-            // would outshine it anyway.
-            float d = length(posAbs - uFlashes[f].xyz);
-            float fd = d / 5000.0;
-            flash += vec3(0.75, 0.8, 1.0) * uFlashes[f].w / (1.0 + fd * fd) * exp(-d / 8000.0);
+        if (uFlashCount + uBoltCount > 0) {
+            float wetGlint;
+            flash = uFlashCol * flashOn(posAbs, N, up, reflect(-V, N), 30.0, wetGlint);
+            flash += uFlashCol * wetGlint * 0.05 * rainWet;
         }
         // Sky light comes from above; slopes facing away from it get what the ground
         // around them bounces back.

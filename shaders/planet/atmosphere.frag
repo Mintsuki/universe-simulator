@@ -25,10 +25,11 @@ uniform vec3 uCloudColor;
 uniform float uTime;
 uniform int uSteps;
 uniform int uAtmoDebug;
-uniform int uFlashCount;         // lightning lighting the cloud layer from inside
-uniform vec4 uFlashes[8];        // xyz body-frame position (m), w strength
 uniform sampler2D uCloudVol;     // rgb light (unit sun), a transmittance
 uniform sampler2D uCloudDist;    // metres to the cloud
+uniform sampler2D uCloudGlow;    // light of lightning in them, and opacity: of one pixel of every ...
+uniform int uGlowBlock;          // ... so many across and down (0: no lightning now),
+uniform ivec2 uGlowSub;          // this one of each
 
 
 #include "planet/high_clouds.glsl"
@@ -72,20 +73,20 @@ vec3 cloudLight(vec3 pw, vec3 rd, float dens, float relief) {
     float towards = cloudsAt(normalize(pb + sb * uCloudThick * 3.0), 2.0).r;
     float shade = exp(-towards * 1.6) * 0.65 + 0.35;
     float cosT = dot(rd, uSunDir);
-    float phase = 0.75 + 0.6 * pow(max(cosT, 0.0), 8.0);
+    float phase = 0.84 + 0.6 * pow(max(cosT, 0.0), 8.0);
     float day = smoothstep(-0.08, 0.15, mu);
     float below = smoothstep(0.0, -0.3, dot(rd, up)); // looking down at the top
     float thick = mix(0.45, 1.0, below) * mix(1.0, 0.75, dens);
     // Normalised to unit sun irradiance; the caller applies the sun colour and intensity.
     vec3 direct = T * day * phase * shade * thick * relief * max(mu * 0.7 + 0.3, 0.0) / PI;
-    vec3 amb = skyAmbient(length(pw), mu) * 0.9;
+    vec3 amb = mix(skyAmbient(length(pw), mu), overcastAmbient(length(pw), mu), 0.5) * 0.9;
     return uCloudColor * (direct + amb);
 }
 
 // The main cloud layer seen from afar, as a sheet: light times opacity, and opacity.
 vec4 flatCloud(vec3 pc, vec3 rd, float tc) {
     // With volumetric clouds the layer only covers the far range they fade out in.
-    float fade = uVolClouds == 1 ? smoothstep(80000.0, 300000.0, tc) : 1.0;
+    float fade = uVolClouds == 1 ? 1.0 - cloudVolume(tc, dot(normalize(uCenterRel), rd)) : 1.0;
     if (fade <= 0.0) return vec4(0.0);
     float dens = 1.0;
     if (uOpaqueDeck == 0) {
@@ -106,7 +107,7 @@ vec4 flatCloud(vec3 pc, vec3 rd, float tc) {
     }
     // Lightning shows the cloud's own structure, lit from inside.
     for (int f = 0; f < uFlashCount; f++)
-        cl += vec3(0.75, 0.8, 1.0) * uFlashes[f].w * exp(-length(pcb - uFlashes[f].xyz) / 9000.0) * (0.25 + 0.75 * dens * dens);
+        cl += uFlashCol * uFlashes[f].w * 1.2 * exp(-length(pcb - uFlashes[f].xyz) / 9000.0) * (0.25 + 0.75 * dens * dens);
     return vec4(cl * alpha, alpha);
 }
 
@@ -148,6 +149,13 @@ void main() {
         if (km < 59000.0) {
             tvol = min(km * 1000.0, tScene * 0.9999);
             cvol = texelFetch(uCloudVol, ivec2(gl_FragCoord.xy), 0);
+            if (uGlowBlock > 0) {
+                // (Smoothed over the nearest looks: this frame's are all there is.)
+                vec2 at = (gl_FragCoord.xy - 0.5 - vec2(uGlowSub)) / float(uGlowBlock) + 0.5, px = 1.0 / vec2(textureSize(uCloudGlow, 0));
+                vec4 g = textureLod(uCloudGlow, at * px, 0.0) * 0.2;
+                for (int k = 0; k < 4; k++) g += textureLod(uCloudGlow, (at + vec2((k & 1) * 2 - 1, (k >> 1) * 2 - 1) * 0.9) * px, 0.0) * 0.2;
+                cvol.rgb += g.rgb * ((1.0 - cvol.a) / max(g.a, max(1.0 - cvol.a, 0.02) * 0.5));
+            }
         }
     }
 
@@ -272,7 +280,7 @@ void main() {
         float dt = tn - tPrev;
         tPrev = tn;
         vec3 ext, scat;
-        hazeStep(ro, rd, t, sunBs, rdB, cosT, pR, pM, (i & 1) == 0, lit, open, ext, scat);
+        hazeStep(ro, rd, t, dt, sunBs, rdB, cosT, pR, pM, (i & 1) == 0, lit, open, ext, scat);
         vec3 stepT = exp(-ext * dt);
         // Integrate in-scattering analytically over the step.
         vec3 src = scat / max(ext, vec3(1e-12));

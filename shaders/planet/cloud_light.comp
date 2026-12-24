@@ -1,0 +1,61 @@
+// How light gets to every place in a box of the cloud field: rays traced through the bodies of the
+// clouds, towards the sun and up to the sky.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 4) in;
+layout(rg16f, binding = 0) uniform writeonly image3D oLight; // towards the sun, and up to the sky: exp(-optical depth / FIELD_DIM)
+
+const float PI = 3.14159265358979;
+#include "planet/atmo_common.glsl"
+uniform float uCloudR, uCloudThick;
+#include "planet/cloud_field.glsl"
+uniform sampler3D uField;
+uniform sampler2DArray uFieldColumn;
+uniform int uBox;
+uniform ivec2 uSlices;
+uniform vec3 uSunB;
+uniform float uDensity;
+const vec3 LIGHT_SIZE = vec3(128.0, 128.0, 32.0);
+
+// What is left of a body once the billows have taken their share, on average.
+float worn(vec4 B) {
+    float bite = mix(0.34, mix(0.42, 0.28, clamp(B.y * 2.0 - 1.0, 0.0, 1.0)), clamp(B.y * 2.0, 0.0, 1.0));
+    float d = clamp((B.x - bite) / (1.0 - bite), 0.0, 1.0);
+    return mix(d, smoothstep(0.0, 0.35, d), clamp(B.y * 2.0, 0.0, 1.0)) * B.w;
+}
+
+// (Beyond the box: from the next one out.)
+float bodyAt(vec3 p) {
+    float r = length(p);
+    vec3 d = p / r;
+    for (int k = uBox; k < FIELD_BOXES; k++) {
+        vec2 q;
+        if (!fieldPlace(k, d, uCloudR, q)) continue;
+        float base = uCloudR + textureLod(uFieldColumn, vec3(q * 0.5 + 0.5, float(k)), 0.0).r, hf = (r - base) / uCloudThick;
+        if (hf <= 0.0 || hf >= 1.0) return 0.0;
+        return worn(textureLod(uField, fieldUV(k, q, hf), 0.0));
+    }
+    return 0.0;
+}
+
+void main() {
+    ivec3 id = ivec3(gl_GlobalInvocationID) + ivec3(0, 0, uSlices.x);
+    if (id.z >= uSlices.y) return;
+    vec2 q = ((vec2(id.xy) + 0.5) / LIGHT_SIZE.xy * 2.0 - 1.0);
+    vec3 d = normalize(uFieldN[uBox] * uCloudR + uFieldE1[uBox] * (q.x * uFieldHalf[uBox] - uFieldShift[uBox].x) + uFieldE2[uBox] * (q.y * uFieldHalf[uBox] - uFieldShift[uBox].y));
+    vec4 C = textureLod(uFieldColumn, vec3(q * 0.5 + 0.5, float(uBox)), 0.0);
+    float hf = pow((float(id.z) + 0.5) / LIGHT_SIZE.z, FIELD_SQUASH), r = uCloudR + C.r + hf * uCloudThick;
+    vec3 p = d * r;
+    float sun = 0.0, sky = 0.0, cell = 2.0 * uFieldHalf[uBox] / FIELD_N, mu = dot(d, uSunB);
+    // Towards the sun, until it is out of the layer.
+    float far = min((1.0 - hf) * uCloudThick / max(mu, 0.05), 45000.0), s = 0.0;
+    const int N = 12;
+    for (int i = 0; i < N; i++) {
+        float a = float(i) / float(N), b = float(i + 1) / float(N), s1 = far * b * b, ds = s1 - far * a * a;
+        sun += bodyAt(p + uSunB * (far * a * a + 0.5 * ds)) * ds;
+        if (sun * uDensity > 60.0) break;
+    }
+    for (int i = 0; i < 6; i++) {
+        float a = float(i) / 6.0, b = float(i + 1) / 6.0, H = (1.0 - hf) * uCloudThick, ds = H * (b * b - a * a);
+        sky += bodyAt(d * (r + H * a * a + 0.5 * ds)) * ds;
+    }
+    imageStore(oLight, ivec3(id.xy, id.z + uBox * int(LIGHT_SIZE.z)), vec4(exp(-vec2(sun, sky) * uDensity / FIELD_DIM), 0.0, 0.0));
+}

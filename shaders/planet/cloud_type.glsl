@@ -20,4 +20,12 @@ float cloudHides(vec4 W) {
     return min((0.62 + 0.2 * max(sc, 0.0)) * pow(cloudClosed(clamp(W.r, 0.0, 1.0)), mix(1.7, 1.1, smoothstep(0.2, 0.6, t))), 0.97);
 }
 
+// How far the clouds are volumes, 1 to 0, along a ray that goes down (0: level, 1: straight down)
+// from the camera: from there on they are a sheet (cloud_far.glsl). From above one sees little of
+// their depth, and the sheet is the sharper of the two.
+float cloudVolume(float t, float down) {
+    float k = mix(1.0, 0.55, smoothstep(0.04, 0.3, down));
+    return 1.0 - smoothstep(85000.0 * k, 145000.0 * k, t);
+}
+
 #endif

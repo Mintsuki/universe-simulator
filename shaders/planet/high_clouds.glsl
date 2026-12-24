@@ -14,8 +14,10 @@ uniform sampler3D uCloudNoise; // b: round cells, 8 to a tile, 1 in their middle
 uniform vec2 uHighNear;      // 0..1: the camera is close to the middle, the high layer: they are volumes there
 
 // How much of the layer k is a volume so far away (m).
-float highVolume(int k, float t) { return uHighNear[k] * (1.0 - smoothstep(14000.0, 34000.0, t)); }
+const float HIGH_FAR = 24000.0;
+float highVolume(int k, float t) { return uHighNear[k] * (1.0 - smoothstep(13000.0, HIGH_FAR, t)); }
 #include "planet/orography.glsl"
+#include "planet/storm.glsl"
 
 float hcNoise(vec3 p, float period, float foot) { return textureLod(uNoise3D, p / period, max(log2(foot * 128.0 / period), 0.0)).r; }
 float hcNoiseG(vec3 p, float period, float foot) { return textureLod(uNoise3D, p / period, max(log2(foot * 128.0 / period), 0.0)).g; }
@@ -49,6 +51,11 @@ float heaps(vec3 p, float pitch, float fill, float soft, float foot) {
     float rolls = hcNoise(q * vec3(1.0, 1.0, 0.3), roll, foot) - 0.5;
     float x = fill + rolls * 1.1 * (1.0 - 0.5 * fill), f = clamp(x, 0.0, 1.0), lod = max(log2(foot * 16.0 / pitch), 0.0);
     float cell = gone < 1.0 ? textureLod(uCloudNoise, q * (tiles / DRIFT_WRAP), lod).b : 0.497;
+    // (Ragged rims: smaller lumps on them, and smaller ones still.)
+    if (gone < 0.6) {
+        vec4 n = textureLod(uCloudNoise, q * (tiles * 2.0 / DRIFT_WRAP) + 0.31, lod + 1.0), n2 = textureLod(uCloudNoise, q * (tiles * 8.0 / DRIFT_WRAP), lod + 3.0);
+        cell += ((n.b - 0.5) * 0.3 + (n.a - 0.5) * 0.22 + (n2.b - 0.5) * 0.14 + (n2.a - 0.5) * 0.08) * smoothstep(0.6, 0.2, gone);
+    }
     float th = mix(0.8, 0.12, f);
     float lostR = 1.1 * (1.0 - 0.5 * fill) * hcLost(roll, foot), lostC = gone * 0.223;
     return hcStep(th, th + soft, cell, sqrt(lostC * lostC + 0.46 * lostR * lostR)) * hcStep(0.0, 0.35, x, lostR);
@@ -90,6 +97,11 @@ HighLayer highLayer(int k, vec3 pb, float t, float foot, int taps) {
     float wlod = max(log2(t * pxRad() / (uAtmR * 0.00153)), 0.0);
     vec4 W = textureLod(uHigh, up, wlod);
     if (uWeatherMix > 0.0) W = mix(W, textureLod(uHighNext, up, wlod), uWeatherMix);
+    if (uStormOn == 1) { // a thunderstorm pierces these layers, and the air that sinks around it clears them
+        float w;
+        vec4 S = stormAt(up, w);
+        W.rb *= (1.0 - smoothstep(-1.5, -0.6, S.r)) * (1.0 - smoothstep(0.0, 0.15, S.b));
+    }
     vec3 p = pb + uHighDrift;
     if (k == 0) {
         float amt = W.b, lens = 0.0;
@@ -128,7 +140,7 @@ HighLayer highLayer(int k, vec3 pb, float t, float foot, int taps) {
             // (A film of the same cloud hangs between the heaps where they are dense.)
             film = H.fill * H.fill * 0.22;
         }
-        H.alpha = max(mix(sheet, film + (0.93 - film) * (1.0 - exp(-mix(4.0, 2.6, heapsLost(ALTO_PITCH, foot)) * H.tufts)), H.kind), lens * 0.92);
+        H.alpha = max(mix(sheet, film + (0.93 - film) * (1.0 - exp(-mix(4.6 * pow(H.tufts, 0.5), 2.6, heapsLost(ALTO_PITCH, foot)) * H.tufts)), H.kind), lens * 0.92);
     } else {
         float amt = W.r;
         H.kind = W.g;
@@ -200,7 +212,7 @@ vec4 highCloud(int k, vec3 pw, float t, vec3 rd) {
         vec3 o = side / max(length(side), 1e-3) * ALTO_PITCH * 0.4;
         float toSun = heapsLost(ALTO_PITCH, foot) < 0.95 ? heaps(p + o, ALTO_PITCH, H.fill, ALTO_SOFT, foot) : H.tufts;
         // Bright where the light comes in, grey in the thick of a heap and behind it.
-        shade = 1.05 - (0.4 * toSun * smoothstep(0.0, 0.5, H.tufts) + 0.35 * H.tufts) * H.kind - 0.12 * alpha;
+        shade = 1.16 - (0.3 * smoothstep(0.0, 0.7, toSun) * smoothstep(0.0, 0.5, H.tufts) + 0.36 * smoothstep(0.05, 0.75, H.tufts)) * H.kind - 0.12 * alpha;
         // Thick in the middle, bright at the rim, faintly and unevenly layered towards
         // it (in the middle, seen from above, layers would draw a target).
         float lens = 1.0 - exp(-5.0 * H.lens);
@@ -224,7 +236,9 @@ vec4 highCloud(int k, vec3 pw, float t, vec3 rd) {
     // (As far as it is not a volume.)
     alpha = clamp(alpha / mix(1.0, slant, 0.35), 0.0, k == 0 ? 0.96 : 0.8) * (uVolClouds == 1 ? 1.0 - highVolume(k, t) : 1.0);
     // From orbit the layers melt into the main one.
-    vec3 light = T * day * (forward * shade * max(mu * 0.6 + 0.4, 0.0) / PI) + skyAmbient(length(pw), mu) * 0.8;
+    // (What comes through the thick of it is grey, no longer the blue of the sky.)
+    vec3 amb = mix(skyAmbient(length(pw), mu) * 0.8, overcastAmbient(length(pw), mu) * 0.75, k == 0 ? H.kind * smoothstep(0.05, 0.6, H.tufts) : 0.0);
+    vec3 light = T * day * (forward * shade * max(mu * 0.6 + 0.4, 0.0) / PI) + amb;
     return vec4((uCloudColor * light) * alpha + extra, alpha);
 }
 #endif

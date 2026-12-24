@@ -249,6 +249,36 @@ private:
         float lo = 0, hi = 0;
     };
     void updateStorms(const StarSystem& sys, int index, const dvec3& camBody, double simTime, double now);
+    // The clouds around the camera, worked out ahead (planet_field.cpp).
+    static constexpr double FIELD_REACH = 145000.0; // as far as they are volumes (m)
+    static constexpr float CLOUD_DENSITY = 0.045f;  // extinction of the densest cloud (1/m)
+    struct FieldBox {
+        bool valid = false;
+        dvec3 n{0, 0, 1}, e1{1, 0, 0}, e2{0, 1, 0}, ref{0.0}; // middle and axes; the drift of the patterns when it was set down
+        dvec2 shift{0.0};                                     // how far the wind has carried it since (m)
+        int step = 0;                                         // which piece of it is next to be renewed
+    };
+    FieldBox box_[3];
+    Texture field_, fieldColumn_, fieldLight_;
+    Shader cloudGrid_, cloudLight_;
+    // The same for the layers above, as a map (high_grid.comp).
+    static constexpr double HIGH_HALF = 30000.0;
+    static constexpr int HIGH_N = 1024;
+    FieldBox highBox_;
+    Texture highMap_;
+    Shader highGrid_;
+    uint64_t highBody_ = 0;
+    double highTime_ = 0, highKept_ = 0;
+    vec2 highWas_{0.0f};
+    struct HighNow { vec2 R{0.0f}, near{0.0f}; float windStrong = 0.0f; };
+    void updateHighMap(PlanetGpu& pg, const Body& b, const dvec3& camBody, const dvec3& sunB, double simTime, const HighNow& now, const Texture& noise);
+    void setHighMap(Shader& s, int unit);
+    uint64_t fieldBody_ = 0;
+    double fieldTime_ = 0, fieldMap_ = 0;
+    uint32_t fieldTurn_ = 0;
+    bool updateCloudField(PlanetGpu& pg, const Body& b, const dvec3& camBody, const dvec3& sunB, double simTime);
+    void setBoxes(Shader& s);
+    void setFieldUniforms(Shader& s, uint64_t body, int unit, int unitColumn, int unitLight);
     void setStormUniforms(Shader& s, uint64_t body, int unit);
     void setWeatherUniforms(Shader& s, const PlanetGpu& pg, int unit, int unitNext, double t);
     // The map that follows cloudTex() or highTex(), for shaders that fade from one to the
@@ -289,6 +319,7 @@ private:
         int nStrokes = 1;
         float strength = 1;
         std::vector<dvec3> bolt;  // segment end points (pairs), body frame
+        dvec3 light[4];           // four places along it
         std::vector<float> boltW; // per segment: width (px)
         std::vector<float> boltB; // per segment: brightness
     };
@@ -304,13 +335,16 @@ private:
     Shader bolt_;
     GLuint boltSsbo_ = 0;
     float flashIntensity(const Flash& f, double now) const;
+    // Hands the flashes and bolts of now to a shader (lightning.glsl). unit: what 1 W/m2 is there; shown: how
+    // bright white in so much light is on the screen now. Returns whether there are any.
+    bool setLightning(Shader& s, uint64_t body, double now, const dvec3& camB, double unit, double shown, bool clouds, const vec3& color);
     double rnd(); // 0..1, for lightning
     size_t probeCap_ = 0;
     // Volumetric clouds: tileable noise; what the march saw this frame, at half
     // resolution (light and transmittance, distance); and the full picture put
     // together from it over the frames, which the atmosphere pass composites (two
     // of them, alternating).
-    Texture cloudNoise_, cloudRawCol_, cloudRawDist_, cloudCol_[2], cloudDist_[2];
+    Texture cloudNoise_, cloudRawCol_, cloudRawDist_, cloudRawGlow_, cloudCol_[2], cloudDist_[2];
     Framebuffer cloudRawFbo_, cloudFbo_[2];
     Shader cloudResolve_;
     int cloudCur_ = 0;
