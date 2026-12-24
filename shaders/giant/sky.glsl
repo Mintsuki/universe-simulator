@@ -128,17 +128,32 @@ vec2 crossing(float h0, float mu, float h) {
     return vec2(min(t1, t2), max(t1, t2));
 }
 
+// What of the sun moons and rings leave at a place (from the planet's centre, km).
+uniform vec2 uRingRadii;     // inner, outer (km; 0: none)
+vec3 gSun = vec3(1.0);
+vec3 sunLeft(vec3 pB) {
+    vec3 left = eclipse(pB * 1000.0, uSunB);
+    if (uRingRadii.y > 0.0) {
+        float t = -pB.z / (abs(uSunB.z) > 1e-6 ? uSunB.z : 1e-6);
+        if (t > 0.0) {
+            float q = length(pB + uSunB * t);
+            left *= 1.0 - 0.6 * smoothstep(uRingRadii.x, uRingRadii.x * 1.05, q) * smoothstep(uRingRadii.y, uRingRadii.y * 0.97, q);
+        }
+    }
+    return left;
+}
+
 // Sunlight that gets down to h (km) through the gas, for the sine mu of the sun's height.
 vec3 sunDown(float h, float mu) {
     float m = max(mu, 0.0), air = 1.0 / (m + 0.025 * exp(-11.0 * m));
     // (Seen against the curve of the planet the path is no longer than this.)
     air = min(air, sqrt(1.5708 * uR / uGasH));
     vec3 od = (uGasR + uGasM * 1.1 + uGasO) * uGasH * exp(-max(h, -4.0 * uGasH) / uGasH) * air;
-    return exp(-min(od, vec3(40.0))) * smoothstep(-0.06, 0.03, mu + sqrt(max(2.0 * h / uR, 0.0)));
+    return gSun * exp(-min(od, vec3(40.0))) * smoothstep(-0.06, 0.03, mu + sqrt(max(2.0 * h / uR, 0.0)));
 }
 vec3 skyLight(float h, float mu) {
     vec3 tint = sqrt(uGasR / max(uGasR.r, max(uGasR.g, uGasR.b)));
-    return mix(tint, vec3(1.0), 0.68) * exp(-(uGasR + uGasO) * uGasH * exp(-h / uGasH) * 0.6) * 0.085 * smoothstep(-0.12, 0.25, mu);
+    return mix(tint, vec3(1.0), 0.68) * exp(-(uGasR + uGasO) * uGasH * exp(-h / uGasH) * 0.6) * 0.085 * smoothstep(-0.12, 0.25, mu) * mix(vec3(0.06), vec3(1.0), gSun);
 }
 
 #endif

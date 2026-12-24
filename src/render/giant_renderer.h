@@ -6,11 +6,13 @@
 #include "system/giant_weather.h"
 #include "system/system.h"
 
+class PlanetRenderer;
+
 class GiantRenderer {
 public:
     bool init();
     void reload();
-    void render(Renderer& r, const FrameView& v, const StarSystem& sys, int index, double simTime, const Texture& cloudNoise, float fade);
+    void render(Renderer& r, const FrameView& v, const StarSystem& sys, int index, double simTime, PlanetRenderer& planets, float fade);
     // What a shader that includes giant/clouds.glsl needs to know (noise on unit 5).
     static void setClouds(Renderer& r, Shader& s, const Body& b, double simTime, double sunZ);
 

@@ -1,4 +1,5 @@
 #include "render/giant_renderer.h"
+#include "render/planet_renderer.h"
 #include "render/system_renderer.h"
 #include "core/log.h"
 #include "core/rng.h"
@@ -234,8 +235,9 @@ static double ringShine(const Body& b, const dvec3& up, const dvec3& sun) {
     return sum;
 }
 
-void GiantRenderer::render(Renderer& r, const FrameView& v, const StarSystem& sys, int index, double simTime, const Texture& cloudNoise, float fade) {
+void GiantRenderer::render(Renderer& r, const FrameView& v, const StarSystem& sys, int index, double simTime, PlanetRenderer& planets, float fade) {
     const Body& b = sys.bodies[index];
+    const Texture& noise = planets.cloudNoise(); // (makes it when it is not there yet: before any shader is set up here)
     targets(v.width, v.height);
     frame_++;
     const double unit = giants::cloudUnit(b), cell = unit / 27000.0, WRAP = 5504.0 * cell; // (km)
@@ -298,7 +300,10 @@ void GiantRenderer::render(Renderer& r, const FrameView& v, const StarSystem& sy
     s.set("uMapB", 1);
     mapB_.bind(1);
     s.set("uCloudNoise", 4);
-    cloudNoise.bind(4);
+    noise.bind(4);
+    planets.setEclipses(s, sys, index, simTime);
+    s.set("uRingRadii", b.rings ? vec2((float)(b.ringInner * 0.001), (float)(b.ringOuter * 0.001)) : vec2(0.0f));
+    s.set("uWall", (float)std::fmod(v.time, 3600.0));
     s.set("uPat", vec3(glm::mod(camB * 0.001 + pattern_, dvec3(WRAP))));
     vec3 evo[3] = {vec3(evo_[0]), vec3(evo_[1]), vec3(evo_[2])};
     s.setArr("uEvo", evo, 3);

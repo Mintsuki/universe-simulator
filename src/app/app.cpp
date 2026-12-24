@@ -3227,8 +3227,8 @@ void App::runScript() {
                     if (c.seed == g.seed) best = &c;
                 if (!best) LOGW("giantstorm: it is gone");
             } else {
-                const dvec3 side = glm::normalize(glm::cross(dvec3(0, 0, 1), sunB));
-                giants::cells(b, world_->simTime, glm::normalize(g.age < 0.0 ? -sunB + side * 0.5 : sunB + side * 0.9 + dvec3(0, 0, 0.2)), 0.25 * b.radius, all);
+                const dvec3 side = glm::normalize(glm::cross(dvec3(0, 0, 1), sunB)); // (in the morning, to have some hours of light)
+                giants::cells(b, world_->simTime, glm::normalize(g.age < 0.0 ? -sunB + side * 0.5 : sunB - side * 0.9 + dvec3(0, 0, 0.2)), 0.25 * b.radius, all);
                 double score = -1e9;
                 for (const giants::Cell& c : all) {
                     const double x = c.radius / 40000.0 / (giants::cloudUnit(b) / 27000.0) - 6.0 * std::abs(c.age - std::abs(g.age));

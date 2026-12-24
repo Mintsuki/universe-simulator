@@ -21,7 +21,7 @@ d valley      | noon 6 -18.3180 -51.3290; surface 6 300 -18.3180 -51.3290 -12
 d high        | noon 6 -5.21 140.31; surface 6 90000 -5.21 140.31 -50
 d desert      | dayview 2 3; ready 2; landview 2 400 -5
 d moon        | dayview 8 3; ready 8; landview 8 400 -5
-d giant       | dayview 3 3
+d giant       | dayview 3 3; wait 150
 d giantoval   | dayview 3 3; wait 5; giantview 3 oval 0 1.35
 e giantsky    | dayview 3 3; wait 5; daysurface 3 100000 12 20 -6
 e giantstorm  | dayview 3 3; wait 5; giantstorm 3 0.45 650000 110000 0 70

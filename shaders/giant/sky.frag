@@ -2,6 +2,7 @@
 // (planet/cloud_resolve.frag puts the picture together): gas, two layers of cloud, thunderstorms.
 // Light is for unit sunlight.
 #include "common/common.glsl"
+#include "planet/shadows.glsl"
 #include "giant/sky.glsl"
 
 in vec2 vUV;
@@ -33,7 +34,9 @@ float wsum = 0.0, tsum = 0.0, cosT = 0.0;
 void gas(float t0, float t1, float mu, vec3 rdB, float shade) {
     if (t1 <= t0) return;
     float t = 0.5 * (t0 + t1), h = heightAt(uH0, mu, t), thin = exp(-h / uGasH);
-    float muS = dot(normalize(uCamB + rdB * t), uSunB);
+    vec3 pB = uCamB + rdB * t;
+    float muS = dot(normalize(pB), uSunB);
+    gSun = sunLeft(pB);
     vec3 R = uGasR * thin, M = uGasM * thin * thin, ext = R + M * 1.1 + uGasO * thin;
     // Under the clouds the air is full of brown haze, thicker and thicker the deeper.
     float mist = 0.0005 / uCell * exp(clamp((BASE + 0.1 - h / uU) / 0.6, -6.0, 6.0));
@@ -64,6 +67,22 @@ vec3 tintOf(Place P, float hh) {
 }
 vec3 deepTint(Place P) { return mix(P.colour * vec3(0.8, 0.62, 0.46), vec3(0.46, 0.3, 0.18), 0.45); }
 
+// The aurora: curtains in a ring round each pole, high over the clouds.
+uniform float uWall;         // seconds
+float tn3(vec3 p) { return textureLod(uCloudNoise, p / 4.0, 0.0).r * 2.0 - 1.0; }
+void aurora(float t, vec3 rdB, float slant) {
+    vec3 d = normalize(uCamB + rdB * t);
+    float colat = acos(min(abs(d.z), 1.0));
+    if (colat > 0.45) return;
+    float lon = atan(d.y, d.x), night = smoothstep(0.05, -0.15, dot(d, uSunB));
+    vec2 e = vec2(cos(lon), sin(lon));
+    // (Bands within the ring that fold and wander.)
+    float fold = tn3(vec3(e * 1.6, uWall * 0.004)) * 0.02 + tn3(vec3(e * 6.0, uWall * 0.013)) * 0.006, x = (colat - 0.28 + fold) / 0.035;
+    float band = exp(-x * x) * (0.25 + 0.75 * pow(0.5 + 0.5 * cos(x * 9.0 + 3.0 * tn3(vec3(e * 3.0, uWall * 0.01 + 5.0))), 5.0));
+    band *= 0.4 + 0.6 * smoothstep(-0.4, 0.5, tn3(vec3(e * 1.1, uWall * 0.02 + 9.0)));
+    L += T * vec3(0.55, 0.35, 1.0) * 1.1e-4 * band * night / max(slant, 0.12);
+}
+
 void main() {
     outCloud = vec4(0.0, 0.0, 0.0, 1.0);
     outDist = 1e30;
@@ -85,6 +104,8 @@ void main() {
     if (uH0 > ROOF * uU && (roof.x <= 0.0 || roof.x > 1e8)) tCloud = 1e9;
     if (sheet) tCloud = top.x, tOut = top.x;
     if (tCloud > tEnd) tCloud = tEnd;
+    vec2 high = crossing(uH0, mu, 9.0 * uU);
+    if (high.x > 0.0 && high.x < 1e8 && (deep.x <= 0.0 || high.x < deep.x)) aurora(high.x, rdB, abs(dot(normalize(uCamB + rdB * high.x), rdB)));
     // Down to where the clouds begin.
     for (int i = 0; i < 8; i++) {
         float a = float(i) / 8.0, b = float(i + 1) / 8.0;
@@ -102,7 +123,10 @@ void main() {
             float foot = max(t * uPxAngle * 1.3, 0.001), late = 1.0 + 0.08 * max(float(i) - 75.0, 0.0);
             float roofHere = P.tower > 0.02 ? 1.85 : P.anvil > 0.02 ? 1.7 : max(P.lift, 0.0) * 0.75 + 0.75;
             gVert = pB / r;
+            gSun = sunLeft(pB);
             float dt = clamp(t * 0.011, 0.12 * uCell, max(7.0 * uCell, t * 0.008)) * late;
+            const bool lid = P.anvil > 0.02 && hh > 1.1 && hh < 1.75; // (a storm's lid is thin: some steps through it at least)
+            if (lid) dt = min(dt, 0.07 * uU / max(abs(sink), 0.05));
             float shade = mix(1.0, 0.14, smoothstep(0.35, 0.95, P.cover) * smoothstep(-0.1, -0.9, hh));
             // The lower deck: rolling brown cloud, thicker and darker the deeper one sinks into it.
             float over = 9.0; // how far above it (uU)
@@ -140,6 +164,7 @@ void main() {
                 else if (over < 5.0) stride = max(min(free, over * uU / max(-sink, 0.15) * 0.7), dt);
                 else if (hh < BASE) stride = sink > 0.0 ? max((BASE - hh) * uU / max(sink, 0.02) * 0.9, dt) : max(min((hh - DEEP - 0.5) * uU / max(-sink, 0.02), dt * 6.0), dt);
                 stride = min(stride, max(P.away, walk > 0 ? dt : free)); // (not past a storm)
+                if (lid) stride = dt;
                 walk = max(walk - 1, 0);
                 float s1 = min(stride * (0.75 + 0.5 * fract(jitter + float(i) * 0.618034)), tOut - t + 0.01);
                 gas(t, t + s1, mu, rdB, shade);
@@ -208,6 +233,7 @@ void main() {
     if (sheet) {
         vec3 pB = uCamB + rdB * top.x;
         Place P = placeAt(pB);
+        gSun = sunLeft(pB);
         float foot = top.x * uPxAngle * 1.3, muS = dot(pB / uR, uSunB);
         // Its hills throw their light and shade as far as they can still be told apart.
         vec3 p = uPat + rdB * top.x, o = uSunB * 14.0 * uCell;
@@ -232,11 +258,13 @@ void main() {
             Place P = placeAt(pB);
             float muS = dot(normalize(pB), uSunB), h = DEEP * uU, shade = mix(1.0, 0.14, smoothstep(0.35, 0.95, P.cover));
             gas(t, floor_.x, mu, rdB, shade);
+            gSun = sunLeft(pB);
             L += T * deepTint(P) * (sunDown(h, muS) * shade * max(muS * 0.8 + 0.2, 0.0) * 0.27 + skyLight(-uGasH, muS) * 0.45 + uRingShine * shade * 0.2);
             T = vec3(0.0);
             t = tEnd;
         }
         // Out through the top.
+        if (tEnd > air.y - 1.0 && high.y > 0.0 && T.g > 0.0) aurora(high.y, rdB, abs(dot(normalize(uCamB + rdB * high.y), rdB)));
         for (int i = 0; i < 4; i++) {
             float a = float(i) / 4.0, b = float(i + 1) / 4.0;
             gas(mix(t, tEnd, a * a), mix(t, tEnd, b * b), mu, rdB, 1.0);

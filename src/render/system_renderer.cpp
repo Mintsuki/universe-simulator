@@ -475,7 +475,7 @@ void SystemRenderer::renderPost(Renderer& r, const FrameView& v, World& w) {
     planets_->gone = near;
     planets_->goneBody = giant >= 0 ? sys.bodies[giant].id : 0;
     planets_->renderAtmospheres(r, v, sys, w.simTime);
-    if (giant >= 0) sky_->render(r, v, sys, giant, w.simTime, planets_->cloudNoise(), near);
+    if (giant >= 0) sky_->render(r, v, sys, giant, w.simTime, *planets_, near);
     planets_->renderPrecipitation(r, v, *w.system, w.simTime);
     planets_->renderLightning(r, v, *w.system, w.simTime);
 }
