@@ -13,8 +13,10 @@ c windward    | oroview 6 windward 40000 600 6
 c rolls       | cloudview 6 stratocumulus 0 200 12
 c above       | cloudview 6 cloud 0 9000 -12
 c orbit       | dayview 6 2.2
+c space       | bodyframe 6 -3190612.7 6208714.2 3071662.5 -0.641405659 0.099116261 0.684075779 0.332888984
 c gaps        | noon 6 49.0300 -127.1324; surface 6 260 49.0300 -127.1324 -12
 d valley      | noon 6 -18.3180 -51.3290; surface 6 300 -18.3180 -51.3290 -12
+d high        | noon 6 -5.21 140.31; surface 6 90000 -5.21 140.31 -50
 d desert      | dayview 2 3; ready 2; landview 2 400 -5
 d moon        | dayview 8 3; ready 8; landview 8 400 -5
 d giant       | dayview 3 3

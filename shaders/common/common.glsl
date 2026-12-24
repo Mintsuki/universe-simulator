@@ -23,6 +23,7 @@ vec3 rayDirFromNdc(vec2 ndc) {
 }
 
 // Linear view distance along -Z from a reversed-Z depth value.
+float pxRad() { return sqrt(uCamInfo.w); } // how wide a pixel looks (rad)
 float viewZFromDepth(float d) { return uCamInfo.x / max(d, 1e-30); }
 
 float hash12(vec2 p) {

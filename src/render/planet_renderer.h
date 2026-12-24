@@ -265,6 +265,12 @@ private:
     Shader oro_;
     Texture reliefTex_, oroTex_;
     uint64_t oroBody_ = 0;
+    // What the land around the camera does to the clouds comes and goes little by little, unless
+    // the camera has just been put there.
+    double oroFade_ = 0.0, oroClock_ = 0.0, oroJump_ = -1e9; // 0..1; wall clock now, and when the camera last leapt (s)
+    uint64_t oroNear_ = 0;
+    dvec3 oroCam_{0.0};
+    void fadeOrography(const Body* b, const dvec3& camBody, double now);
     float oroHeat_ = 0.0f; // 0..1, see orography.glsl
     uint32_t oroFrame_ = 0;
     double oroTime_ = -1e30;

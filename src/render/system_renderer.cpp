@@ -370,7 +370,9 @@ void SystemRenderer::render(Renderer& r, const FrameView& v, World& w, int selec
         glDrawArrays(GL_POINTS, 0, (GLsizei)points.size());
     }
 
+    gpuProfile("bodies");
     small_->renderComets(r, v, w, *this, starGain);
+    gpuProfile("comets");
 
     // Orbits
     if (showOrbits) {

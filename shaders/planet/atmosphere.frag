@@ -31,24 +31,17 @@ uniform sampler2D uCloudVol;     // rgb light (unit sun), a transmittance
 uniform sampler2D uCloudDist;    // metres to the cloud
 
 
-vec2 sphereHit(vec3 ro, vec3 rd, float R) {
-    // Numerically stable: closest approach first.
-    float tc = -dot(ro, rd);
-    vec3 pc = ro + rd * tc;
-    float d2 = dot(pc, pc);
-    float R2 = R * R;
-    if (d2 > R2) return vec2(1e30, -1e30);
-    float s = sqrt(R2 - d2);
-    return vec2(tc - s, tc + s);
-}
+#include "planet/high_clouds.glsl"
+#include "planet/cloud_far.glsl"
 
-// Cloud cover with finer structure, unsaturated: about the height of the tops.
+// About the height of the cloud tops around a point (body frame).
 float cloudField(vec3 pb, float viewDist) {
-    vec4 W = cloudsAt(normalize(pb), max(log2(viewDist * 0.0013 / (uAtmR * 0.00153)), 0.0));
-    float foot = viewDist * 0.0013 * 128.0;
-    float wide = textureLod(uNoise3D, pb / 420000.0, max(log2(foot / 420000.0), 0.0)).g * 0.6 +
-                 textureLod(uNoise3D, pb / 130000.0, max(log2(foot / 130000.0), 0.0)).b * 0.4;
-    return W.r + W.g * 0.6 + (wide - 0.5) * 0.9;
+    vec3 up = normalize(pb);
+    vec4 W = cloudsAt(up, max(log2(viewDist * pxRad() / (uAtmR * 0.00153)), 0.0));
+    float foot = viewDist * pxRad();
+    cloudBanks(up * uCloudR + uHighDrift, foot, W);
+    vec2 k = farKind(W);
+    return k.x + k.y * 0.6 + (farShape(pb + uHighDrift + gWarp + up * cloudTop(k.y) * uCloudThick * 0.4, k.y, foot).x - 0.5) * 1.1;
 }
 
 // How the cloud tops face the sun: below 1 in the shade of higher cloud towards
@@ -67,25 +60,6 @@ float cloudRelief(vec3 pw, float viewDist) {
     float rise2 = cloudField(pb + side / len * step1 * 3.0, viewDist * 2.0) - h0;
     float lowSun = 1.0 + 1.5 * (1.0 - clamp(mu, 0.0, 1.0));
     return clamp(1.0 - (rise * 0.9 + max(rise2, 0.0) * 0.4) * lowSun, 0.3, 1.35);
-}
-
-float cloudDensityAt(vec3 pw, float viewDist) {
-    vec3 pb = transpose(uBodyRot) * pw;
-    vec3 d = normalize(pb);
-    // Pixel footprint (~0.0013 rad) over the weather map's texel (pi/2 R / 1024).
-    float base = cloudsAt(d, max(log2(viewDist * 0.0013 / (uAtmR * 0.00153)), 0.0)).r;
-    if (uOpaqueDeck == 1) return 1.0;
-    float near = 1.0 - smoothstep(30000.0, 600000.0, viewDist);
-    float near2 = 1.0 - smoothstep(5000.0, 60000.0, viewDist);
-    float foot = viewDist * 0.0013 * 128.0;
-    float det = textureLod(uNoise3D, pb / 30000.0, max(log2(foot / 30000.0), 0.0)).r * 0.55 +
-                textureLod(uNoise3D, pb / 7000.0, max(log2(foot / 7000.0), 0.0)).g * 0.3 +
-                textureLod(uNoise3D, pb / 1800.0, max(log2(foot / 1800.0), 0.0)).b * 0.15 * near2;
-    // Farther out, ragged edges and gaps on scales that still show from orbit.
-    float wide = textureLod(uNoise3D, pb / 420000.0, max(log2(foot / 420000.0), 0.0)).g * 0.55 +
-                 textureLod(uNoise3D, pb / 130000.0, max(log2(foot / 130000.0), 0.0)).b * 0.45;
-    float c = base + (det - 0.5) * 0.6 * near + (wide - 0.5) * 0.7 * (1.0 - 0.6 * near);
-    return smoothstep(0.3, 0.78, c);
 }
 
 vec3 cloudLight(vec3 pw, vec3 rd, float dens, float relief) {
@@ -108,21 +82,26 @@ vec3 cloudLight(vec3 pw, vec3 rd, float dens, float relief) {
     return uCloudColor * (direct + amb);
 }
 
-#include "planet/high_clouds.glsl"
-
 // The main cloud layer seen from afar, as a sheet: light times opacity, and opacity.
 vec4 flatCloud(vec3 pc, vec3 rd, float tc) {
-    float dens = cloudDensityAt(pc, tc);
-    float graze = abs(dot(normalize(pc), rd));
-    float alpha = clamp(dens * (uOpaqueDeck == 1 ? 1.0 : mix(1.0, 0.85, graze)), 0.0, 1.0);
     // With volumetric clouds the layer only covers the far range they fade out in.
-    if (uVolClouds == 1) alpha *= smoothstep(80000.0, 300000.0, tc);
+    float fade = uVolClouds == 1 ? smoothstep(80000.0, 300000.0, tc) : 1.0;
+    if (fade <= 0.0) return vec4(0.0);
+    float dens = 1.0;
+    if (uOpaqueDeck == 0) {
+        vec3 pb = transpose(uBodyRot) * pc, up = normalize(pb);
+        // (Pixel footprint over the weather map's texel, pi/2 R / 1024.)
+        vec4 W = cloudsAt(up, max(log2(tc * pxRad() / (uAtmR * 0.00153)), 0.0));
+        float base = uCloudR + (uHasElev == 1 ? max(textureLod(uElevCube, up, 0.0).r + 700.0 - (uCloudR - uAtmR), 0.0) : 0.0);
+        dens = farClouds(pb, transpose(uBodyRot) * rd, base, W, tc * pxRad() / sqrt(max(abs(dot(up, transpose(uBodyRot) * rd)), 0.1)));
+    }
+    float alpha = dens * fade;
     if (alpha <= 0.002) return vec4(0.0);
     vec3 cl = cloudLight(pc, rd, dens, uOpaqueDeck == 1 ? 1.0 : cloudRelief(pc, tc));
     vec3 pcb = transpose(uBodyRot) * pc;
     if (uOpaqueDeck == 1) {
         // Darker, yellower bands where something in the clouds soaks up violet.
-        float m = cloudsAt(normalize(pcb), max(log2(tc * 0.0013 / (uAtmR * 0.00153)), 0.0)).r;
+        float m = cloudsAt(normalize(pcb), max(log2(tc * pxRad() / (uAtmR * 0.00153)), 0.0)).r;
         cl *= mix(vec3(0.66, 0.53, 0.34), vec3(1.1, 1.08, 1.05), smoothstep(0.15, 0.85, m));
     }
     // Lightning shows the cloud's own structure, lit from inside.
@@ -132,9 +111,11 @@ vec4 flatCloud(vec3 pc, vec3 rd, float tc) {
 }
 
 // Haze between the camera and a distance t along this pixel's ray, from the grid.
+vec2 gHazeSpan = vec2(0.0, 1.0);
 void hazeTo(float t, out vec3 l, out vec3 T) {
     float n = float(textureSize(uHazeL, 0).z);
-    float s = pow(clamp(t / uHazeFar, 0.0, 1.0), 1.0 / 3.0) * n; // slices crossed
+    float s = (uHazeOuter == 1 ? 1.0 - sqrt(1.0 - clamp((t - gHazeSpan.x) / max(gHazeSpan.y - gHazeSpan.x, 1.0), 0.0, 1.0))
+                               : pow(clamp(t / uHazeFar, 0.0, 1.0), 1.0 / 3.0)) * n; // slices crossed
     vec3 q = vec3(vUV, (max(s, 1.0) - 0.5) / n);
     float near = min(s, 1.0);
     l = textureLod(uHazeL, q, 0.0).rgb * near;
@@ -229,7 +210,15 @@ void main() {
     }
     int ev = 0;
 
-    if (uHazeOn == 1) {
+    // From space the grid serves the disc, but for its rim, where a cell of it is too coarse.
+    bool grid = uHazeOn == 1;
+    if (grid && uHazeOuter == 1) {
+        float tc = -dot(ro, rd);
+        vec3 pc = ro + rd * tc;
+        gHazeSpan = hazeSpan(ro, rd);
+        grid = tg.x > 0.0 && tg.x < 1e29 && uAtmR - length(pc) > 4.0 * tc * uHazeSoft;
+    }
+    if (grid) {
         // Far flat clouds join the list.
         for (int c = 0; c < 2; c++) {
             float tc = c == 0 ? tc0 : tc1;
@@ -268,16 +257,18 @@ void main() {
     float seg = tEnd - t0;
     // Short rays (nearby ground) need few steps.
     int N = clamp(int(float(uSteps) * (0.3 + 0.7 * smoothstep(3000.0, 80000.0, seg))), 8, uSteps);
-    // Concentrate samples near the camera when it is inside the atmosphere.
-    bool inside = length(ro) < uAtmTop;
+    // Concentrate samples near the camera when it is inside the atmosphere, and near the ground,
+    // where the air is thick, when it looks down from outside: that takes fewer of them.
+    bool inside = length(ro) < uAtmTop, down = !inside && min(tScene, tGround) < t1;
+    if (down) N = min(N, int(mix(12.0, 28.0, smoothstep(2.0, 10.0, seg / (uAtmTop - uAtmR)))));
     float tPrev = t0;
     int cloudsDone = 0;
     float open = 1.0, lit = 1.0;
     for (int i = 0; i < N; i++) {
         float s1 = (float(i) + 1.0) / float(N);
         float sm = (float(i) + jitter) / float(N);
-        float tn = inside ? t0 + seg * s1 * s1 : t0 + seg * s1;
-        float t = inside ? t0 + seg * sm * sm : t0 + seg * sm;
+        float tn = t0 + seg * (inside ? s1 * s1 : down ? s1 * (2.0 - s1) : s1);
+        float t = t0 + seg * (inside ? sm * sm : down ? sm * (2.0 - sm) : sm);
         float dt = tn - tPrev;
         tPrev = tn;
         vec3 ext, scat;

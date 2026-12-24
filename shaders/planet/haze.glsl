@@ -5,6 +5,8 @@
 #ifndef HAZE_GLSL
 #define HAZE_GLSL
 
+#include "planet/cloud_type.glsl"
+
 uniform vec3 uSunDir;         // world
 uniform float uHazeSoft;      // angular size of what one lookup stands for (rad)
 uniform mat3 uBodyRot;
@@ -26,6 +28,25 @@ uniform vec3 uDustCol;
 uniform float uDustH;            // its scale height (m)
 uniform float uHazeHumid;        // haze droplets swell in damp air: times the usual haze near the ground
 uniform vec3 uHighDrift;     // drift with the wind (body frame, m, wrapped at 688 km)
+
+vec2 sphereHit(vec3 ro, vec3 rd, float R) {
+    // Numerically stable: closest approach first.
+    float tc = -dot(ro, rd);
+    vec3 pc = ro + rd * tc;
+    float d2 = dot(pc, pc);
+    float R2 = R * R;
+    if (d2 > R2) return vec2(1e30, -1e30);
+    float s = sqrt(R2 - d2);
+    return vec2(tc - s, tc + s);
+}
+
+// Where the grid of haze begins and ends along a ray for a camera out in space: at the top of the
+// air, and at the ground. (Rays that pass the ground by have no use for it.)
+uniform int uHazeOuter;
+vec2 hazeSpan(vec3 ro, vec3 rd) {
+    vec2 air = sphereHit(ro, rd, uAtmTop), ground = sphereHit(ro, rd, uAtmR * 0.9995);
+    return vec2(max(air.x, 0.0), ground.x < 1e29 ? ground.x : air.y);
+}
 
 // ro, rd: camera from the planet's centre and view ray (world); t: distance;
 // sunBs, rdB: sun and ray in the body frame; pR, pM: phase functions; fresh:
@@ -49,8 +70,8 @@ void hazeStep(vec3 ro, vec3 rd, float t, vec3 sunBs, vec3 rdB, float cosT, float
         lit = 0.06 + 0.94 * cs.x;
         if (cs.y < 1.0) { // beyond the maps: from the weather map
             vec3 pcs = p + uSunDir * ((uCloudR - r) / max(mu, 0.15));
-            float cov = cloudsAt(transpose(uBodyRot) * pcs, max(log2(t * 0.0013 / (uAtmR * 0.00153)), 0.0)).r;
-            lit = mix(1.0 - 0.92 * smoothstep(0.2, 0.85, cov), lit, cs.y);
+            float hides = cloudHides(cloudsAt(transpose(uBodyRot) * pcs, max(log2(t * pxRad() / (uAtmR * 0.00153)), 0.0)));
+            lit = mix(1.0 - 0.92 * hides, lit, cs.y);
         }
     }
     // Mountains cast their shadows through the haze, moons on all the air.
@@ -68,7 +89,7 @@ void hazeStep(vec3 ro, vec3 rd, float t, vec3 sunBs, vec3 rdB, float cosT, float
     // since the cloud above shades them.
     if (uHasClouds == 1 && uOpaqueDeck == 0 && uVolClouds == 0 && r < uCloudR && uDusty == 0.0) {
         vec3 pb = transpose(uBodyRot) * p;
-        vec4 Wr = cloudsAt(pb / r, max(log2(t * 0.0013 / (uAtmR * 0.00153)), 0.0));
+        vec4 Wr = cloudsAt(pb / r, max(log2(t * pxRad() / (uAtmR * 0.00153)), 0.0));
         // Heavy rain: ~3e-4 /m, about 10 km visibility.
         float rainExt = Wr.b * Wr.b * 3.5e-4 * smoothstep(uAtmR - 200.0, uCloudR, r + 300.0);
         if (rainExt > 0.0) {
@@ -81,8 +102,8 @@ void hazeStep(vec3 ro, vec3 rd, float t, vec3 sunBs, vec3 rdB, float cosT, float
     }
     if (uDusty > 0.0 && uHasClouds == 1 && h < uDustH * 6.0) {
         // Dust storms: a tan pall that swallows the ground.
-        float du = cloudsAt(pbs / r, max(log2(t * 0.0013 / (uAtmR * 0.00153)), 0.0)).b;
-        float churn = 0.65 + 0.7 * textureLod(uNoise3D, (pbs + uHighDrift) / 21500.0, max(log2(t * 0.0013 * 128.0 / 21500.0), 0.0)).r;
+        float du = cloudsAt(pbs / r, max(log2(t * pxRad() / (uAtmR * 0.00153)), 0.0)).b;
+        float churn = 0.65 + 0.7 * textureLod(uNoise3D, (pbs + uHighDrift) / 21500.0, max(log2(t * pxRad() * 128.0 / 21500.0), 0.0)).r;
         float dext = uDusty * du * du * churn * exp(-h / uDustH);
         ext += vec3(dext);
         scat += dext * uDustCol * (Ts * open * (0.55 * phaseMie(cosT, 0.6) + 0.45 / (4.0 * PI)) * 1.6 + vec3(dot(J, vec3(0.3, 0.5, 0.2))) * 0.8) * max(ecl, vec3(0.003));

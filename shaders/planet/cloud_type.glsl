@@ -1,0 +1,23 @@
+// What the numbers of the weather map mean for the clouds, for all that draw them.
+#ifndef CLOUD_TYPE_GLSL
+#define CLOUD_TYPE_GLSL
+
+// How high clouds of a type reach, as a fraction of the layer: stratus a few
+// hundred metres, stratocumulus a kilometre, cumulus two or three, towering
+// cumulus five or six, cumulonimbus all the way to the anvil.
+float cloudTop(float type) {
+    return 0.055 + 0.06 * smoothstep(0.0, 0.25, type) + 0.16 * smoothstep(0.28, 0.55, type) + 0.3 * smoothstep(0.55, 0.78, type) +
+           0.425 * smoothstep(0.78, 0.97, type);
+}
+
+// Where the map says overcast the gaps close (heaps alone would leave a third of the sky free).
+float cloudClosed(float cov) { return cov + 0.3 * smoothstep(0.7, 1.0, cov); }
+
+// The part of the sky that clouds of some cover and type hide, on average (measured from
+// cloud_shape.glsl).
+float cloudHides(vec4 W) {
+    float t = min(W.g, 0.72), sc = 1.0 - abs(t - 0.2) / 0.17;
+    return min((0.62 + 0.2 * max(sc, 0.0)) * pow(cloudClosed(clamp(W.r, 0.0, 1.0)), mix(1.7, 1.1, smoothstep(0.2, 0.6, t))), 0.97);
+}
+
+#endif

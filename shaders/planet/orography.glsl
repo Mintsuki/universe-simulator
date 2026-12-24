@@ -8,6 +8,7 @@ uniform int uOroOn;
 uniform sampler2D uOro;   // r: more (+) or less (-) cloud, g: standing waves -1..1, b: top of the fog (m above datum), a: its density 0..1
 uniform vec3 uOroN, uOroE1, uOroE2; // centre and axes (body frame)
 uniform float uOroHalf;   // half its width over the planet's radius
+uniform float uOroFade;   // 0..1: it comes into force little by little
 uniform float uOroHeat;   // 1 on a warm afternoon, when what rises there wells up in heaps
 
 // Fades to nothing at the edges of the map.
@@ -19,7 +20,7 @@ vec4 oroAt(vec3 dirB) {
     float m = max(abs(q.x), abs(q.y));
     if (m >= 1.0) return vec4(0.0);
     vec4 o = textureLod(uOro, q * 0.5 + 0.5, 0.0);
-    float w = 1.0 - smoothstep(0.75, 0.98, m);
+    float w = uOroFade * (1.0 - smoothstep(0.75, 0.98, m));
     return vec4(o.rg * w, o.b, o.a * w);
 }
 

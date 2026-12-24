@@ -276,6 +276,10 @@ window at the top left names what is overhead.
   anvil under the ceiling of the weather, with a dome where the updraught shoots
   through, rain and lightning below, and at last only the anvil, drifting off.
   The interface tells which stage the storms around are in.
+- *From orbit* one sees the same clouds in the same places as from below: a thin sheet
+  made of the same patterns takes over from the volumes some 80 to 300 km away. What
+  gets too small to be told apart stays as the haze it is on average, instead of
+  vanishing or turning into specks.
 - *What falls depends on the cloud.* Small cumulus stays dry, stratus gives a
   drizzle at most, a deep closed sheet (nimbostratus) steady rain, and showers
   take towering cumulus or a thunderstorm; in the cold, less will do.

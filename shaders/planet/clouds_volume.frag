@@ -51,6 +51,9 @@ float hg(float c, float g) {
     return (1.0 - g2) / (4.0 * PI * pow(max(1.0 + g2 - 2.0 * g * c, 1e-4), 1.5));
 }
 
+// How high the clouds can reach in the weather last looked at (m; without bounds near a thunderstorm).
+float tallest() { return gW.r > 0.02 && (gNoStorm || uStormOn == 0) ? uCloudThick * (cloudTop(gW.g) * 1.3 + 0.02 + 0.22 * smoothstep(0.2, 0.7, gW.b)) : 1e9; }
+
 // Rain or snow below the cloud base. The precipitation at a point left the
 // base below/fall seconds earlier, upwind: look the weather up there, which
 // slants the shafts with the wind, and take the curtain texture from there too,
@@ -205,7 +208,9 @@ void main() {
         // (Starting anywhere within exactly two strides, or one of the double strides
         // through clear weather: any more or less, and some depths are looked at more
         // often than others, which shows as rings on a cloud deck seen from above.)
-        float t = t0 + jitter * 2.0 * clamp(t0 * 0.036, 45.0, 4000.0);
+        // (From high above, not so far in that it might be past the tops of tall clouds.)
+        float t = t0 + jitter * min(2.0 * clamp(t0 * 0.036, 45.0, 4000.0), r0 > Rt ? 0.08 * uCloudThick / max(abs(dot(ro + rd * t0, rd)) / Rt, 0.02) : 1e9);
+        float unseen = 0.0; // how much of the last stride may have led through cloud
         int walk = 0; // fine steps left before striding again
         int lightAge = 0;
         float tLit = -1e9, unlit = 0.0; // where the light was last worked out, and how much cloud has shown since
@@ -219,7 +224,15 @@ void main() {
             vec3 p = ro + rd * t;
             float r = length(p);
             vec3 pb = toBody * p;
+            // Seen steeply from afar, a stride could step right over clouds that are only a
+            // kilometre thick: they would vanish on the way down to them, as the sheet that stands
+            // for them farther off (cloud_far.glsl) gives way. So it depends on how tall they are
+            // here (by the last look at the weather): first down to their tops, then a few to their
+            // depth.
+            float steep = dot(p, rd) / r, sink = max(abs(steep), 0.02);
+            if (walk > 0 && tLook > 0.0) dt = min(dt, max(0.13 * tallest(), 40.0) / sink);
             float detail = 1.0 - smoothstep(15000.0, 60000.0, t);
+            gWorn = 1.0 - detail;
             // (As sharp as the pixels, however long the steps: the jitter takes care of those.)
             gFoot = max(t * uPxAngle * 1.3, walk > 0 ? dt * 0.12 : dt * 0.3);
             // Beyond ~80 km the atmosphere pass takes over with the flat cloud layer
@@ -245,13 +258,25 @@ void main() {
                 thin = 1.0;
                 // Longer strides still where the weather has no cloud to run into.
                 // (And between the billows of one.)
-                t += dt * (walk == 0 ? (gClear > 0.5 ? 2.0 : 1.0) : 1.5);
+                float stride = dt * (walk == 0 ? (gClear > 0.5 ? 2.0 : 1.0) : 1.5);
+                unseen = stride;
+                float tall = walk == 0 && tLook > 0.0 ? tallest() : 1e9; // (tLook: just now, at the first step into the layer)
+                if (tall < 1e8) {
+                    float above = r - gBase - tall, part = 0.3 * tall / sink;
+                    if (above > 0.0 && steep < 0.0) {
+                        unseen = part * fract(jitter * 3.17 + float(i) * 0.618034);
+                        stride = above / sink + unseen;
+                        // (Not beyond where the weather may be another.)
+                        if (stride > 9000.0) stride = unseen = 9000.0;
+                    } else if (above <= 0.0) stride = unseen = min(stride, part);
+                }
+                t += stride;
                 walk = max(walk - 1, 0);
                 continue;
             }
             if (walk == 0) {
                 walk = 7;
-                t = max(t - dt * (0.5 + 0.5 * fract(jitter * 5.71 + 0.31)), t0);
+                t = max(t - unseen * (0.5 + 0.5 * fract(jitter * 5.71 + 0.31)), t0);
                 continue;
             }
             walk = 4;
@@ -273,7 +298,12 @@ void main() {
                 bool brief = t > (gStorm > 0.5 ? 70000.0 : 40000.0) || T < 0.25; // far away or deep inside: fewer, longer steps
                 float ls = mix(4000.0, uCloudThick, max(smoothstep(0.6, 0.95, gW.g), gStorm)) * (brief ? 0.1 : 0.06), grow = brief ? 3.0 : 2.7;
                 int NL = brief ? 2 : 3;
-                vec3 q = pb;
+                // (Far off, in steps of another length for every look: evened out over the frames,
+                // where the same ones would draw contour lines on the tops.)
+                ls *= mix(1.0, 0.12 + 0.75 * fract(jitter * 9.31 + 0.17), gWorn);
+                // (With the long steps far off, the first look inside is on average half a step under
+                // the surface, where it is dark; but the surface is what one sees.)
+                vec3 q = pb - toBody * rd * (smoothstep(80.0, 260.0, dt) * T * max(0.85 * dt - 0.7 / sigma, 0.0));
                 float inStorm = gStorm;
                 vec4 Ws = gW;
                 float Bs = gBase;
@@ -303,7 +333,7 @@ void main() {
                 float direct = ph0 * exp(-od) + 0.55 * ph1 * exp(-od * 0.42) + 0.3 * mix(ph1, ph2, 0.6) * exp(-od * 0.17) + 0.17 * ph2 * exp(-od * 0.06);
                 // Thin parts facing the sun have scattered little of it yet: they stay
                 // darker than the bright heart, except against the light, where they glow.
-                float powder = mix(1.0 - exp(-sigma * 160.0 - od * 1.5), 1.0, 0.35 + 0.5 * max(cosT, 0.0));
+                float powder = mix(1.0 - exp(-sigma * 160.0 - od * 1.5), 1.0, max(0.35 + 0.5 * max(cosT, 0.0), 0.7 * gWorn)); // (not where the billows, and so the edges, are but averages)
                 // Sky light on the tops; inside and underneath, light that has scattered
                 // many times is grey.
                 vec3 amb = (mix(overcastAmbient(r, mu), skyAmbient(r, mu), 0.3 + 0.5 * hf) * mix(mix(0.5, 0.26, inStorm), 1.05, hf) * open + vec3(0.002) * smoothstep(-0.1, 0.1, mu)) *

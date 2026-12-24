@@ -57,12 +57,41 @@ void SmallRenderer::renderComets(Renderer& r, const FrameView& v, World& w, Syst
     StarSystem& sys = *w.system;
     struct Live { int index; double act, size, flux, dist; dvec3 rel; };
     std::vector<Live> live;
+    // Is any of it on the screen, and not behind a planet? Looked at in places along the tail (it
+    // is some 1e11 m long, away from the star, bent behind the way it goes), each taken for a ball.
+    const dvec3 ahead = -dvec3(v.camRot[2]);
+    const double halfDiag = std::atan(std::tan(v.fovY * 0.5) * std::hypot(1.0, (double)v.width / v.height));
+    std::vector<std::pair<dvec3, double>> discs; // direction and angular radius of what may hide it
+    for (int i : sys.heavy())
+        if (const Body& b = sys.bodies[i]; b.type != BodyType::Star) {
+            dvec3 d = sys.bodyPos(i) - v.camPos;
+            if (double D = glm::length(d); b.radius / D > 0.02) discs.push_back({d / D, std::asin(std::min(b.radius / D, 1.0))});
+        }
+    auto inView = [&](const Body& b, const dvec3& rel) {
+        dvec3 sun(1, 0, 0);
+        sys.irradiance(b.pos, &sun);
+        dvec3 way = b.vel - sys.bodies[0].vel;
+        way = glm::length(way) > 0 ? glm::normalize(way) : dvec3(0.0);
+        for (int k = 0; k < 14; k++) {
+            const double along = k ? 1.0e9 * std::pow(1.5, k) : 0.0, wide = 4.0e9 + 0.35 * along; // to 2e11 m
+            const dvec3 at = rel - glm::normalize(sun + way * (0.25 * std::min(along / 1e11, 1.0))) * along;
+            const double D = glm::length(at);
+            if (D < wide * 1.05) return true; // (in the midst of it)
+            const double ang = std::asin(wide / D);
+            if (std::acos(std::clamp(glm::dot(at, ahead) / D, -1.0, 1.0)) > halfDiag + ang) continue;
+            bool hidden = false;
+            for (auto& [d, R] : discs) hidden |= std::acos(std::clamp(glm::dot(at, d) / D, -1.0, 1.0)) + ang < R;
+            if (!hidden) return true;
+        }
+        return false;
+    };
     for (size_t i = 0; i < sys.bodies.size(); i++) {
         const Body& b = sys.bodies[i];
         if (!b.alive || b.type != BodyType::Comet) continue;
         double E = sys.irradiance(b.pos), act = cometActivity(E) * b.active;
         if (act < 3e-4) continue;
         dvec3 rel = sys.bodyPos((int)i) - v.camPos;
+        if (!inView(b, rel)) continue;
         // How much dust: the "A f rho" of the astronomers (m), the light it scatters times how
         // far out one measures it, which hardly depends on how far that is.
         // (Seen from afar more is made of it than there would be.)

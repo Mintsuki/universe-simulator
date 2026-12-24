@@ -22,6 +22,7 @@ uniform sampler3D uNoise3D;
 uniform samplerCube uClouds;
 uniform samplerCube uCloudsNext; // the map after it, and how far now lies between them
 uniform float uWeatherMix;
+#include "planet/cloud_type.glsl"
 vec4 cloudsAt(vec3 d, float lod) {
     vec4 W = textureLod(uClouds, d, lod);
     return uWeatherMix > 0.0 ? mix(W, textureLod(uCloudsNext, d, lod), uWeatherMix) : W;
@@ -143,7 +144,8 @@ vec2 rainRings(vec2 uv, float rate) {
 // tS: temperature of the season; season: seasonAt() there.
 vec3 landAlbedo(float temp, float tS, vec4 season, float moist, float extra, float crater, float wet, float sand, float slope, float h,
                 float rough, vec3 np, float dist, vec3 up, vec3 pa, float steep, float volc, float cls, vec4 zn) {
-    float n1 = dnoise(np, 64.0), n2 = dnoise(np, 16.0), n3 = dnoise(np, 4.0);
+    float n1 = 0.5, n2 = 0.5, n3 = 0.5;
+    if (dist < 40000.0 || uType == 7 || uType == 8) n1 = dnoise(np, 64.0), n2 = dnoise(np, 16.0), n3 = dnoise(np, 4.0); // (farther off they are left out below)
     float fine = mix(0.5, n3, 1.0 - smoothstep(300.0, 1500.0, dist));
     float mid = mix(0.5, n2, 1.0 - smoothstep(1500.0, 8000.0, dist));
     float coarse = mix(0.5, n1, 1.0 - smoothstep(6000.0, 40000.0, dist));
@@ -355,19 +357,19 @@ void main() {
         vec3 cp = posAbs + L * max(tc, 0.0);
         // Explicit level: derivatives are unreliable in this branch. Pixel
         // footprint over the weather map's texel (pi/2 R / 1024).
-        float cd = cloudsAt(normalize(cp), max(log2(dist * 0.0013 / (uAtmR * 0.00153)), 0.0)).r;
-        shadow = 1.0 - 0.75 * smoothstep(0.1, 0.8, cd);
+        shadow = 1.0 - 0.8 * cloudHides(cloudsAt(normalize(cp), max(log2(dist * pxRad() / (uAtmR * 0.00153)), 0.0)));
         // Near the camera, the shadows of the very clouds in the sky.
         vec2 cs = cloudShadow(posAbs, L, cloudR, uCloudThick);
         shadow = mix(shadow, 0.08 + 0.92 * cs.x, cs.y);
         // Ground wet from the rain falling on it now.
-        vec4 wx = cloudsAt(up, max(log2(dist * 0.0013 / (uAtmR * 0.00153)), 0.0));
+        vec4 wx = cloudsAt(up, max(log2(dist * pxRad() / (uAtmR * 0.00153)), 0.0));
         rainWet = uType == 5 ? 0.0 : smoothstep(0.05, 0.4, wx.b); // (deserts: that is dust)
         overcast = smoothstep(0.45, 0.95, wx.r);
     }
     // Mountains between here and the sun, and moons.
     if (muSun > -0.05 && uShadowCount > 0) {
         float ndg = isWater ? muSun : dot(Ng, L);
+        gShadowFoot = gFoot;
         shadow *= ndg > 0.0 ? terrainShadow(vBodyRel, isWater ? up : Ng, ndg) : 0.0;
     }
     vec3 ecl = eclipse(posAbs, L);

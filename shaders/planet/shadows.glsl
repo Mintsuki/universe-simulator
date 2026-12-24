@@ -14,6 +14,8 @@ uniform float uSunAngR;            // angular radius of the sun (rad): softens f
 
 const float SHADOW_SIZE = 2048.0;
 
+float gShadowFoot = 0.0; // how wide a pixel is there (m), where known
+
 // Lit fraction in one cascade at p (relative to the camera).
 float shadowInCascade(int c, vec3 p, vec3 N, float ndl) {
     float R = uShadowScale[c].x, Z = uShadowScale[c].y;
@@ -23,6 +25,12 @@ float shadowInCascade(int c, vec3 p, vec3 N, float ndl) {
     float tanT = min(sqrt(max(1.0 - ndl * ndl, 0.0)) / max(ndl, 0.08), 8.0);
     float zr = 0.5 - 0.5 * q.z / Z - texel * (0.6 + 0.7 * tanT) * 0.5 / Z;
     float layer = float(c);
+    if (gShadowFoot > texel) {
+        // Seen from so far that a pixel holds several texels: their average will do.
+        float w = min(gShadowFoot, 6.0 * texel) * 0.25 / (2.0 * R), lit = 0.0;
+        for (int i = 0; i < 4; i++) lit += dot(vec4(greaterThanEqual(textureGather(uShadowMap, vec3(uv + (vec2(float(i & 1), float(i >> 1)) * 2.0 - 1.0) * w, layer)), vec4(zr))), vec4(1.0 / 16.0));
+        return lit;
+    }
     // How far away is what blocks the sun: that sets how soft the edge is.
     float sum = 0.0, n = 0.0;
     float sr = max(3.0 / SHADOW_SIZE, uSunAngR * 0.15);

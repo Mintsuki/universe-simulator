@@ -70,6 +70,23 @@ double PlanetRenderer::diurnalSwing(const Body& b) {
 static constexpr double PATCH_HALF = 128000.0;
 static constexpr int PATCH_N = 256;
 
+// Before updateOrography(). b: the world whose air the camera is close to, or none.
+void PlanetRenderer::fadeOrography(const Body* b, const dvec3& camBody, double now) {
+    const double dt = std::clamp(now - oroClock_, 0.0, 0.1);
+    oroClock_ = now;
+    if (!b) {
+        oroNear_ = 0;
+        if (oroBody_ && (oroFade_ -= dt / 3.0) <= 0.0) oroBody_ = 0;
+        return;
+    }
+    // (Whoever comes down here was seen higher up before.)
+    const double alt = glm::length(camBody) - b->radius, from = b->atm.cloudHeight + b->atm.cloudThickness + 10000.0;
+    if (oroNear_ != b->id ? alt < 0.8 * from : glm::length(camBody - oroCam_) > 20000.0) oroJump_ = now;
+    oroNear_ = b->id;
+    oroCam_ = camBody;
+    if (oroBody_ == b->id) oroFade_ = std::min(oroFade_ + dt / 6.0, 1.0);
+}
+
 void PlanetRenderer::updateOrography(const StarSystem& sys, int index, const dvec3& camBody, double simTime) {
     const Body& b = sys.bodies[index];
     PlanetGpu& pg = get(b);
@@ -128,8 +145,10 @@ void PlanetRenderer::updateOrography(const StarSystem& sys, int index, const dve
         oroBody_ = 0;
         return;
     }
-    // (Fog shows up with the map: no fading in from pictures without it.)
-    if (oroBody_ != b.id) cloudPrev_ = CloudHistory(), events |= 512;
+    if (oroBody_ != b.id) {
+        oroFade_ = oroClock_ - oroJump_ < 10.0 ? 1.0 : 0.0;
+        if (oroFade_ > 0.0) cloudPrev_ = CloudHistory(), events |= 512; // (it is all there at once, with its fog)
+    }
     oroBody_ = b.id;
     if (oroFrame_ && frame_ - oroFrame_ < 8 && std::abs(simTime - oroTime_) < 120.0) return;
     oroFrame_ = frame_;
@@ -196,6 +215,7 @@ void PlanetRenderer::setOroUniforms(Shader& s, uint64_t body, int unit) {
     s.set("uOroE2", vec3(relief_->e2));
     s.set("uOroHalf", (float)relief_->half);
     s.set("uOroHeat", oroHeat_);
+    s.set("uOroFade", (float)smoothstepd(0.0, 1.0, oroFade_));
 }
 
 // The wind near the ground: faster over crests, slack in valleys and turned along

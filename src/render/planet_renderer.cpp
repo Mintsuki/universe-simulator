@@ -2006,8 +2006,11 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
     scheduleMacros();
     updateLocalWeather(v, sys, simTime);
     if (int at = localWx_.body ? sys.findById(localWx_.body) : -1; at >= 0)
-        updateOrography(sys, at, glm::inverse(sys.bodies[at].orientation(simTime)) * (v.camPos - sys.bodyPos(at)), simTime);
-    else oroBody_ = 0;
+    {
+        dvec3 camBody = glm::inverse(sys.bodies[at].orientation(simTime)) * (v.camPos - sys.bodyPos(at));
+        fadeOrography(&sys.bodies[at], camBody, v.time);
+        updateOrography(sys, at, camBody, simTime);
+    } else fadeOrography(nullptr, dvec3(0.0), v.time);
     if (int at = localWx_.body ? sys.findById(localWx_.body) : -1; at >= 0)
         updateStorms(sys, at, glm::inverse(sys.bodies[at].orientation(simTime)) * (v.camPos - sys.bodyPos(at)), simTime, v.time);
     else stormMapBody_ = 0;
@@ -2256,7 +2259,10 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
                 atmo_.set("uHighNext", 2);
                 if (high) setNextMap(atmo_, "uHighNext", pg, true, 2, simTime);
                 atmo_.set("uCloudNoise", 4);
-                if (high) cloudNoise_.bind(4);
+                if (high || clouds) cloudNoise_.bind(4);
+                vec3 evo[4];
+                for (int k = 0; k < 4; k++) evo[k] = vec3(pg.evo[k]);
+                atmo_.setArr("uEvo", evo, 4);
                 double base = b.radius + b.atm.cloudHeight, thick = b.atm.cloudThickness;
                 atmo_.set("uHighR", vec2((float)(base + std::min(thick * 0.42, 6000.0)), (float)(base + thick * 1.04)));
                 dvec3 dirB = glm::normalize(glm::inverse(b.orientation(simTime)) * (v.camPos - sys.bodyPos(it.idx)));
@@ -2319,7 +2325,9 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
         if (clouds) ensureCloudNoise(); // (binds a program and a texture: before the passes below)
         // Inside the air: haze once on a coarse grid instead of for every pixel.
         const ivec3 G(200, 112, 40);
-        bool grid = camR < b.radius + b.atm.height && !getenv("NO_HAZE_GRID");
+        // (From space as well, while the planet is large on the screen.)
+        const bool outer = camR >= b.radius + b.atm.height;
+        bool grid = (!outer || std::asin(b.radius / camR) / pxAngle > 300.0) && !getenv("NO_HAZE_GRID");
         float hazeFar = (float)(std::sqrt(2.0 * b.radius * b.atm.height + b.atm.height * b.atm.height) * 2.0);
         if (grid) {
             if (!hazeL_.id) {
@@ -2333,6 +2341,7 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
             haze_.use();
             setAll(haze_);
             haze_.set("uHazeFar", hazeFar);
+            haze_.set("uHazeOuter", outer ? 1 : 0);
             haze_.set("uHazeSoft", (float)(2.0 * std::tan(v.fovY * 0.5) / G.y * 1.6));
             haze_.set("uGrid", G);
             glBindImageTexture(0, hazeL_.id, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_RGBA16F);
@@ -2343,7 +2352,9 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
         }
         atmo_.use();
         setAll(atmo_);
-        atmo_.set("uHazeSoft", 0.004f);
+        // (The size of a cell of the grid, where it is used from space.)
+        atmo_.set("uHazeSoft", grid && outer ? (float)(2.0 * std::tan(v.fovY * 0.5) / G.y) : 0.004f);
+        atmo_.set("uHazeOuter", outer ? 1 : 0);
         atmo_.set("uHazeOn", grid ? 1 : 0);
         atmo_.set("uHazeL", 14);
         atmo_.set("uHazeT", 15);
