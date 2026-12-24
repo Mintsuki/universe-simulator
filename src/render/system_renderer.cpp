@@ -305,7 +305,8 @@ void SystemRenderer::render(Renderer& r, const FrameView& v, World& w, int selec
             giant_.set("uHasRings", b.rings ? 1 : 0);
             giant_.set("uIceGiant", b.type == BodyType::IceGiant ? 1 : 0);
             giant_.set("uRingRadii", vec2((float)b.ringInner, (float)b.ringOuter));
-            r.noise3D().bind(5);
+            giant_.set("uPxAngle", (float)(2.0 * std::tan(v.fovY * 0.5) / v.height));
+            r.noise3DMip().bind(5);
         } else {
             if (planets_ && planets_->wantsBody(b, px) && planets_->renderBody(r, v, sys, (int)i, simT, toF(lightDir), (float)(E * W_TO_SCENE), lightColor)) continue;
             rocky_.use();
