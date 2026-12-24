@@ -483,6 +483,15 @@ void PlanetRenderer::updateClouds(Renderer& r, PlanetGpu& pg, const Body& b, dou
         double ea, eb, wa, fa, fb;
         weather::epochs(t, ea, eb, wa, fa, fb);
         setAirUniforms(cloudGen_, pg, b, t);
+        if (b.atm.opaqueDeck) {
+            // A closed deck: how far its winds have carried it round, and clocks for what changes in it
+            // over days (the great wave) and hours (the cells the sun stirs up).
+            cloudGen_.set("uDeckTurn", (float)std::fmod(t * 1.5e-5 * b.atm.windSpeed, 2.0 * PI));
+            cloudGen_.set("uDeckSlow", (float)std::fmod(t / (12.0 * 86400.0), 4096.0));
+            cloudGen_.set("uDeckFast", (float)std::fmod(t / 14400.0, 4096.0));
+            cloudGen_.set("uDeckVortex", (float)std::fmod(t / (2.5 * 86400.0), 1.0) * (float)(2.0 * PI));
+            cloudGen_.set("uDeckSun", vec3(pg.sunB));
+        }
         cloudGen_.set("uEpochA", (float)std::fmod(ea, 64.0));
         cloudGen_.set("uEpochB", (float)std::fmod(eb, 64.0));
         cloudGen_.set("uBandShift", (float)std::clamp(0.4 * pg.season.airDecl, -0.2, 0.2));
@@ -2111,6 +2120,7 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
             dvec3 dirB = glm::normalize(glm::inverse(b.orientation(simTime)) * (v.camPos - sys.bodyPos(it.idx)));
             windStrong = (float)smoothstepd(5.0, 13.0, glm::length(weather::wind(b, dirB, simTime, 1.0)));
         }
+        if (clouds) driftClouds(pg, b, glm::inverse(b.orientation(simTime)) * (v.camPos - sys.bodyPos(it.idx)), simTime);
         bool vol = clouds && !b.atm.opaqueDeck && isRocky(b.type) && camR < b.radius + FIELD_REACH + 20000.0 && !getenv("FLAT_CLOUDS");
         bool flash = false;   // lightning lights up the clouds just now (see uCloudGlow in atmosphere.frag),
         ivec2 glowSub(0);     // seen in this pixel of every block
@@ -2199,31 +2209,13 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
             // The turns of one pixel (every 4th, 9th or 16th frame) must each come well apart from
             // the last ones, or the pixels of a block settle at different values: a mesh.
             cloudVol_.set("uJitter", (float)glm::fract((double)(frame_ % 4096) * (block == 4 ? (5.0 + 0.61803399) / 16.0 : 0.61803399)));
-            // Cloud detail drifts with the wind at the camera (accumulated, so a
-            // changing wind changes the speed, never the position).
             {
-                dquat bq = b.orientation(simTime);
-                dvec3 dirB = glm::normalize(glm::inverse(bq) * (v.camPos - sys.bodyPos(it.idx)));
-                double dts = pg.offsetTime < 0.0 ? 0.0 : std::clamp(simTime - pg.offsetTime, -21600.0, 21600.0);
-                pg.offsetTime = simTime;
-                dvec3 before = pg.cloudOffset;
-                pg.cloudOffset += weather::wind(b, dirB, simTime, 1.0) * dts;
-                const double WRAP = 688000.0; // a multiple of every cloud noise tile
-                pg.cloudOffset = glm::mod(pg.cloudOffset, dvec3(WRAP));
-                {
-                    // The patterns slide past each other at a walking pace, and billows rise.
-                    dvec3 east = glm::normalize(glm::cross(std::abs(dirB.z) < 0.99 ? dvec3(0, 0, 1) : dvec3(1, 0, 0), dirB)), north = glm::cross(dirB, east);
-                    const dvec3 vel[4] = {east * 1.5 + north * 0.7 - dirB * 0.6, east * -1.1 + north * 1.4 - dirB * 0.3, east * 1.9 - north * 2.6, dirB * -1.7 + east * 0.4};
-                    for (int k = 0; k < 4; k++) pg.evo[k] = glm::mod(pg.evo[k] + vel[k] * dts, dvec3(WRAP));
-                    vec3 evo[4];
-                    for (int k = 0; k < 4; k++) evo[k] = vec3(pg.evo[k]);
-                    cloudVol_.setArr("uEvo", evo, 4);
-                }
-                dvec3 delta = pg.cloudOffset - before;
-                for (int k = 0; k < 3; k++)
-                    if (std::abs(delta[k]) > WRAP * 0.5) delta[k] -= std::copysign(WRAP, delta[k]);
+                vec3 evo[4];
+                for (int k = 0; k < 4; k++) evo[k] = vec3(pg.evo[k]);
+                cloudVol_.setArr("uEvo", evo, 4);
                 cloudVol_.set("uCloudOffset", vec3(pg.cloudOffset));
-                drift = vec3(delta);
+                setHighDrift(cloudVol_, pg);
+                drift = vec3(pg.lastDrift);
             }
             bool shafts = localWx_.body == b.id && b.type != BodyType::Desert && !getenv("NO_PRECIP");
             {
@@ -2325,6 +2317,7 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
                 atmo_.set("uHighR", highR);
                 atmo_.set("uHighNear", highNear);
                 atmo_.set("uHighDrift", vec3(pg.cloudOffset));
+                setHighDrift(atmo_, pg);
                 atmo_.set("uWindStrong", windStrong);
                 setOroUniforms(atmo_, b.id, 1);
                 // Damp air is hazy, dry air clear.

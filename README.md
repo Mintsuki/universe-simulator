@@ -278,6 +278,11 @@ window at the top left names what is overhead.
   anvil under the ceiling of the weather, with a dome where the updraught shoots
   through, rain and lightning below, and at last only the anvil, drifting off.
   The interface tells which stage the storms around are in.
+- *So do the others,* each at its own pace. The heaps of altocumulus form and dissolve
+  within some twenty minutes, ripples of ice in less, and the banks they lie in over
+  hours, all carried by the stronger winds of their heights. A lens over a mountain
+  swells when damp air passes through it. Sheets of low cloud thicken through the night
+  and burn off by the afternoon; heaps over land sink back after sunset.
 - *Their light is traced.* The bodies of all clouds around the camera are kept in a
   grid that drifts with the wind. From every cell of it, rays look for the sun and the
   sky through all the cloud on the way, so tops shine, bases are dark, and a storm
@@ -327,10 +332,23 @@ window at the top left names what is overhead.
   as on the ground, so that hazy air shows shafts of light. Moons and planets
   eclipse each other's sun.
 
-Other worlds have weather of their own: dust storms on deserts, now and then
-around the whole planet; methane rain on hydrocarbon worlds, in fat, slow
-drops; a racing cloud deck with dark markings on greenhouse worlds; and on
-giants, storms, lightning, aurorae, and polar hexagons or rings of cyclones.
+Other worlds have weather of their own, and it changes with time as well:
+
+- *Deserts:* a dust storm starts somewhere, grows for days and settles again; now and
+  then one runs away and hides the whole planet for weeks.
+- *Hydrocarbon worlds:* methane rain in fat, slow drops.
+- *Greenhouse worlds:* a closed deck that races round the planet in days. Its dark
+  markings trail into a sideways Y that comes and goes over weeks, cells boil up where
+  the sun beats down, and a double eye turns over each pole.
+- *Gas giants:* bands sheared by their jets that curl round great ovals, which rock,
+  shrink and grow, and pale and redden over the years. Lesser ovals form and fade
+  within months. Thunderstorms burst out for days, and every few years a great one,
+  whose wake fills its belt all round the planet. Whole belts fade and return. Round
+  the poles cyclones jostle each other, or a six-sided jet runs; there are aurorae,
+  and lightning where it boils up.
+- *Ice giants:* streaks of methane ice that last a day or two, dark spots that drift
+  towards the equator and fall apart within some years, and a bright hood over the
+  pole that has summer.
 
 **Rendering.** All positions use 64-bit integer cells plus double offsets, so
 precision holds from intergalactic distances to standing on a planet. Rendering
@@ -399,6 +417,8 @@ state                     (what is open, selected and going on, into the log)
 passes FRAMES LABEL       (how long each drawing pass takes, on average)
 shaders DIR               (go on with the shaders of another directory, to compare the same
                            picture; best after `pause`)
+giantview I oval|outbreak K RADII                   (over the K-th of the storms of a giant by day)
+dustview I RADII          (over a dust storm of a desert world, when there is one)
 listen FILE [SECONDS]     (take further lines from a file as soon as it is there, again and
                            again, until none has come for so long: to steer a running game)
 env NAME [VALUE]          (set or clear one of the environment variables below on the way)

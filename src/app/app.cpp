@@ -1,3 +1,5 @@
+#include "planet/weather.h"
+#include "system/giant_weather.h"
 #include "app/app.h"
 #include "system/small_bodies.h"
 #include "system/compact.h"
@@ -3116,6 +3118,76 @@ void App::runScript() {
             setShaderDir(dir);
             renderer_.reloadShaders();
             systemRenderer_->reload();
+        } else if (cmd == "giantview") {
+            // giantview <body> <oval|outbreak> <k> <distance in radii> [tries]: over the k-th of what lives in the
+            // clouds of a giant, when it has come round to the day side
+            int i = -1, k = 0, tries = 48;
+            std::string kind;
+            double dist = 1.5;
+            ss >> i >> kind >> k >> dist >> tries;
+            StarSystem* sys = world_->system.get();
+            if (!sys || i < 0 || i >= (int)sys->bodies.size() || (sys->bodies[i].type != BodyType::GasGiant && sys->bodies[i].type != BodyType::IceGiant)) {
+                LOGW("giantview: body %d is no giant", i);
+                continue;
+            }
+            const Body& b = sys->bodies[i];
+            const giants::Weather w = giants::weather(b, world_->simTime);
+            std::vector<vec4> all; // latitude, longitude, size, strength
+            if (kind == "oval") {
+                for (auto& v : w.vortex)
+                    if (v.strength > 0.0f) all.push_back(vec4((float)v.lat, (float)std::remainder(v.lon, 2.0 * PI), v.radius, v.strength));
+            } else
+                for (auto& p : w.plume)
+                    if (p.strength > 0.0f) all.push_back(vec4((float)p.lat, (float)std::remainder(p.lon, 2.0 * PI), p.width, p.strength));
+            if (k < 0 || k >= (int)all.size()) {
+                LOGW("giantview: only %zu of them now", all.size());
+                continue;
+            }
+            dvec3 dir(std::cos(all[k].x) * std::cos(all[k].y), std::cos(all[k].x) * std::sin(all[k].y), std::sin(all[k].x)), sun;
+            sys->irradiance(b.pos, &sun);
+            dquat q = b.orientation(world_->simTime);
+            if (glm::dot(q * dir, sun) < 0.6 * std::cos(all[k].x) && tries > 0) {
+                world_->simTime += std::abs(b.rotPeriod) / 48.0;
+                std::ostringstream o;
+                o << "giantview " << i << ' ' << kind << ' ' << k << ' ' << dist << ' ' << tries - 1;
+                script_.push_front(o.str());
+                scriptWait_ = 1;
+                break;
+            }
+            LOGI("giantview: %s at lat %.1f lon %.1f, %.0f km across, strength %.2f", kind.c_str(), all[k].x * 180.0 / PI, all[k].y * 180.0 / PI, 2.0 * all[k].z * b.radius / 1000.0, all[k].w);
+            dvec3 out = q * dir;
+            cam_.pos = sys->bodyPos(i) + out * (b.radius * dist);
+            lookAt(-out);
+            attachToBody(i);
+        } else if (cmd == "dustview") {
+            // dustview <body> <distance in radii> [tries]: over the greatest dust storm of a desert world by day, when
+            // there is one
+            int i = -1, tries = 300;
+            double dist = 2.0;
+            ss >> i >> dist >> tries;
+            StarSystem* sys = world_->system.get();
+            if (!sys || i < 0 || i >= (int)sys->bodies.size() || sys->bodies[i].type != BodyType::Desert || !sys->bodies[i].atm.clouds) {
+                LOGW("dustview: body %d is no desert with weather", i);
+                continue;
+            }
+            const Body& b = sys->bodies[i];
+            weather::DustStorm storms[weather::DUST_STORMS], best;
+            weather::dustStorms(b, world_->simTime, storms);
+            for (auto& d : storms)
+                if (d.amount * std::min(d.radius, 0.5f) > best.amount * std::min(best.radius, 0.5f)) best = d;
+            dvec3 sun, out = b.orientation(world_->simTime) * dvec3(best.center);
+            sys->irradiance(b.pos, &sun);
+            const bool up = best.amount > 0.5f && best.radius > 0.12f;
+            if ((!up || glm::dot(out, sun) < 0.45) && tries > 0) {
+                world_->simTime += up ? std::abs(b.rotPeriod) / 24.0 : 86400.0;
+                script_.push_front("dustview " + std::to_string(i) + " " + std::to_string(dist) + " " + std::to_string(tries - 1));
+                scriptWait_ = 1;
+                break;
+            }
+            LOGI("dustview: a storm %.0f km across, amount %.2f", 2.0 * best.radius * b.radius / 1000.0, best.amount);
+            cam_.pos = sys->bodyPos(i) + out * (b.radius * dist);
+            lookAt(-out);
+            attachToBody(i);
         } else if (cmd == "listen") {
             // listen <file> [seconds]: take further lines from a file as soon as it is there (it is removed), again
             // and again, until none has come for so long

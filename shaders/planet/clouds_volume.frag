@@ -289,6 +289,7 @@ void main() {
     // A different jitter every frame; the blend over the frames averages them.
     float jitter = fract(interleavedGradientNoise(gl_FragCoord.xy) + uJitter);
 
+    gFieldEdge = 0.3 * fract(jitter * 7.13 + 0.37);
     vec3 L = vec3(0.0), G = vec3(0.0); // (G: of lightning)
     bool storm = uFlashCount + uBoltCount > 0;
     float T = 1.0;

@@ -8,6 +8,11 @@ uniform samplerCube uHighNext; // the map after it (see cloudsAt in haze.glsl)
 uniform int uHasHigh;
 uniform vec2 uHighR;         // radii of the middle and high layers (m)
 uniform float uWindStrong;   // 0..1: enough wind over the mountains for standing waves
+uniform vec3 uHighWind[2];   // how far the wind up there has carried each layer (body frame, m, wrapped at 688 km)
+// They live by moving up through their patterns: what is a slice of a cell grows, shrinks and is
+// gone, while others come up beside it. 0: the single heaps of the middle layer, some twenty minutes;
+// 1: the banks they lie in, hours; 2: ripples and fibres of ice, ten minutes to an hour or two.
+uniform vec3 uHighEvo[3];
 #ifndef CLOUD_SHAPE_GLSL
 uniform sampler3D uCloudNoise; // b: round cells, 8 to a tile, 1 in their middles (cloud_noise.comp)
 #endif
@@ -102,7 +107,7 @@ HighLayer highLayer(int k, vec3 pb, float t, float foot, int taps) {
         vec4 S = stormAt(up, w);
         W.rb *= (1.0 - smoothstep(-1.5, -0.6, S.r)) * (1.0 - smoothstep(0.0, 0.15, S.b));
     }
-    vec3 p = pb + uHighDrift;
+    vec3 p = pb + uHighWind[k], pBank = p + uHighEvo[1];
     if (k == 0) {
         float amt = W.b, lens = 0.0;
         H.kind = W.a;
@@ -122,7 +127,7 @@ HighLayer highLayer(int k, vec3 pb, float t, float foot, int taps) {
                 }
                 // (Only where the air up there is damp enough; not every crest bears one, and
                 // none goes on for more than some kilometres.)
-                float part = smoothstep(0.47, 0.72, hcNoise(pb * vec3(1.0, 1.0, 0.75), 129000.0, foot));
+                float part = smoothstep(0.47, 0.72, hcNoise(p * vec3(1.0, 1.0, 0.75), 129000.0, foot)); // (damp layers pass through: a lens swells where one does, and dries up behind it)
                 H.lens = smoothstep(0.3, 1.0, crest / sum) * part * uWindStrong * smoothstep(0.0, 0.4, amt + 0.1);
                 lens = 1.0 - exp(-5.0 * H.lens);
             }
@@ -131,12 +136,12 @@ HighLayer highLayer(int k, vec3 pb, float t, float foot, int taps) {
         float sheet = 0.0, film = 0.0;
         if (H.kind < 0.98 && amt > 0.02) {
             // Altostratus: thicker and thinner in banks, torn where there is little of it.
-            float lost, banks = hcBanks(p + 9000.0, vec4(0.75, 0.7, 0.5, 0.4), 0.3, foot, lost), much = amt * smoothstep(0.1, 0.6, amt);
+            float lost, banks = hcBanks(pBank + 9000.0, vec4(0.75, 0.7, 0.5, 0.4), 0.3, foot, lost), much = amt * smoothstep(0.1, 0.6, amt);
             sheet = 0.88 * hcStep(0.3, 1.1, much * 0.95 + 0.14 + banks, lost);
         }
         if (H.kind > 0.02 && amt > 0.02) {
-            H.fill = altoFill(p, amt, foot);
-            H.tufts = heaps(p, ALTO_PITCH, H.fill, ALTO_SOFT, foot);
+            H.fill = altoFill(pBank, amt, foot);
+            H.tufts = heaps(p + uHighEvo[0], ALTO_PITCH, H.fill, ALTO_SOFT, foot);
             // (A film of the same cloud hangs between the heaps where they are dense.)
             film = H.fill * H.fill * 0.22;
         }
@@ -148,18 +153,18 @@ HighLayer highLayer(int k, vec3 pb, float t, float foot, int taps) {
         // Streaks of falling ice, combed out by the wind shear in a direction that
         // wanders slowly from place to place: noise averaged along it.
         vec3 e = normalize(cross(vec3(0.0, 0.0, 1.0), up) + vec3(1e-4, 0.0, 0.0)), n = cross(up, e);
-        float turn = (hcNoise(p, 344000.0, foot) - 0.5) * 5.0;
+        float turn = (hcNoise(pBank, 344000.0, foot) - 0.5) * 5.0;
         vec3 s = e * cos(turn) + n * sin(turn);
         H.along = s;
-        float lostW, wide = 0.5 + hcBanks(p, vec4(0.35, 0.4, 0.35, 0.25), 0.2, foot, lostW), fine = 0.0, hair = 0.0;
+        float lostW, wide = 0.5 + hcBanks(pBank, vec4(0.35, 0.4, 0.35, 0.25), 0.2, foot, lostW), fine = 0.0, hair = 0.0;
         float wS = 1.0 - smoothstep(0.25, 0.55, H.kind), wR = smoothstep(0.62, 0.85, H.kind), wV = 1.0 - max(wS, wR);
         for (int i = -taps; i <= taps && wS > 0.0; i++) {
             float x = float(i) * 3.0 / float(taps);
             // (Hooked ends: the fall line curves.)
             vec3 bend = cross(up, s) * x * x;
             // (Only as far as they can be told apart.)
-            fine += foot < 1300.0 ? hcNoise(p + s * x * 2600.0 + bend * 170.0, 10750.0, foot) : 0.5;
-            hair += foot < 330.0 ? hcNoise(p + s * x * 1100.0 + bend * 60.0, 2687.5, foot) : 0.5;
+            fine += foot < 1300.0 ? hcNoise(p + uHighEvo[2] + s * x * 2600.0 + bend * 170.0, 10750.0, foot) : 0.5;
+            hair += foot < 330.0 ? hcNoise(p + uHighEvo[2] + s * x * 1100.0 + bend * 60.0, 2687.5, foot) : 0.5;
         }
         fine /= float(2 * taps + 1);
         hair /= float(2 * taps + 1);
@@ -172,10 +177,10 @@ HighLayer highLayer(int k, vec3 pb, float t, float foot, int taps) {
         // Ripples: tiny heaps in rows, in patches with much clear sky between them.
         float ripples = 0.0;
         if (H.kind > 0.55) {
-            float lostB, banks = hcBanks(p + 5000.0, vec4(1.4, 1.4, 1.1, 0.9), 0.6, foot, lostB);
+            float lostB, banks = hcBanks(pBank + 5000.0, vec4(1.4, 1.4, 1.1, 0.9), 0.6, foot, lostB);
             H.fill = hcStep(0.25, 1.15, amt * 0.55 + banks + 0.12, lostB) * wR;
             float film = H.fill * 0.3;
-            H.tufts = heaps(p, CIRRO_PITCH, H.fill, CIRRO_SOFT, foot);
+            H.tufts = heaps(p + uHighEvo[2], CIRRO_PITCH, H.fill, CIRRO_SOFT, foot);
             ripples = film + (1.0 - film) * H.tufts;
         }
         H.veil = amt * (0.75 + 0.5 * (wide - 0.5));
@@ -208,7 +213,7 @@ vec4 highCloud(int k, vec3 pw, float t, vec3 rd) {
     vec3 extra = vec3(0.0);
     if (k == 0) {
         // Tufts and lenses are lit on the side of the sun.
-        vec3 p = pb + uHighDrift, side = sb - up * mu;
+        vec3 p = pb + uHighWind[0] + uHighEvo[0], side = sb - up * mu;
         vec3 o = side / max(length(side), 1e-3) * ALTO_PITCH * 0.4;
         float toSun = heapsLost(ALTO_PITCH, foot) < 0.95 ? heaps(p + o, ALTO_PITCH, H.fill, ALTO_SOFT, foot) : H.tufts;
         // Bright where the light comes in, grey in the thick of a heap and behind it.

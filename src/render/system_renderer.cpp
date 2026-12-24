@@ -1,3 +1,4 @@
+#include "system/giant_weather.h"
 #include "render/system_renderer.h"
 #include "core/rng.h"
 #include "render/planet_renderer.h"
@@ -251,7 +252,6 @@ void SystemRenderer::render(Renderer& r, const FrameView& v, World& w, int selec
             giant_.set("uBandCount", b.surf.bandCount);
             giant_.set("uTurb", b.surf.turbulence);
             giant_.set("uSeed", (float)(b.surf.seed % 1000) * 0.0137f);
-            giant_.set("uTime", (float)std::fmod(simT, 3.0e7));
             {
                 // Band weather: a two-phase flow map (bounded shear, re-forming each
                 // epoch), with the phases computed here in double precision.
@@ -262,24 +262,42 @@ void SystemRenderer::render(Renderer& r, const FrameView& v, World& w, int selec
                 giant_.set("uEpoch0", (float)std::fmod(std::floor(x), 97.0));
                 giant_.set("uEpoch1", (float)std::fmod(std::floor(x + 0.5) + 0.5, 97.0));
                 giant_.set("uPhaseW", (float)(1.0 - std::abs((x - std::floor(x)) * 2.0 - 1.0)));
-                // Storms drift with their jet and spin (computed in double, wrapped).
-                vec4 storms[4];
-                float spin[4];
-                int ns = std::min(b.surf.storms, 4);
-                for (int k = 0; k < ns; k++) {
-                    Rng sr(hashCombine(b.surf.seed, 0x570ull, (uint64_t)k));
-                    double sl = sr.range(-0.6, 0.6), lon0 = sr.range(0.0, 2.0 * PI);
-                    double jet = std::sin(sl * b.surf.bandCount * 0.5) * 0.6 + 0.4 * std::sin(sl * 3.1);
-                    double lon = lon0 + std::fmod(simT * 4e-6 * jet, 2.0 * PI);
-                    storms[k] = vec4((float)(std::cos(sl) * std::cos(lon)), (float)(std::cos(sl) * std::sin(lon)), (float)std::sin(sl),
-                                     (float)(0.06 + 0.035 * k + 0.03 * sr.uniform()));
-                    spin[k] = (float)std::fmod(simT * 1.2e-5 * (sl > 0 ? -1.0 : 1.0), 2.0 * PI); // anticyclones
+                // Clouds of ice last a day or two.
+                const double ICE = 1.1e5;
+                x = simT / ICE;
+                giant_.set("uIce0", (float)((x - std::floor(x)) * ICE));
+                giant_.set("uIce1", (float)((x + 0.5 - std::floor(x + 0.5)) * ICE));
+                giant_.set("uIceEpoch0", (float)std::fmod(std::floor(x), 97.0) * 1.7f);
+                giant_.set("uIceEpoch1", (float)std::fmod(std::floor(x + 0.5) + 0.5, 97.0) * 1.7f);
+                giant_.set("uIceW", (float)(1.0 - std::abs((x - std::floor(x)) * 2.0 - 1.0)));
+                // What lives in them.
+                const giants::Weather w = giants::weather(b, simT);
+                vec4 A[giants::VORTICES], B[giants::VORTICES], plumes[giants::PLUMES], C[2 * giants::CYCLONES];
+                vec2 Q[giants::PLUMES];
+                int n = 0;
+                for (const giants::Vortex& o : w.vortex) {
+                    if (o.strength <= 0.0f || o.radius <= 0.0f) continue;
+                    A[n] = vec4((float)(std::cos(o.lat) * std::cos(o.lon)), (float)(std::cos(o.lat) * std::sin(o.lon)), (float)std::sin(o.lat), o.radius);
+                    B[n++] = vec4(o.strength, o.red, o.squash, o.spin);
                 }
-                giant_.set("uStorms", ns);
-                if (ns) {
-                    glUniform4fv(giant_.loc("uStormPos"), ns, &storms[0].x);
-                    glUniform1fv(giant_.loc("uStormSpin"), ns, spin);
+                giant_.set("uVortices", n);
+                if (n) giant_.setArr("uVortexA", A, n), giant_.setArr("uVortexB", B, n);
+                for (int k = 0; k < giants::PLUMES; k++) {
+                    plumes[k] = vec4((float)w.plume[k].lat, (float)std::remainder(w.plume[k].lon, 2.0 * PI), w.plume[k].wake, w.plume[k].width);
+                    Q[k] = vec2(w.plume[k].strength, w.plume[k].fresh);
                 }
+                giant_.setArr("uPlumeA", plumes, giants::PLUMES);
+                glUniform2fv(giant_.loc("uPlumeB"), giants::PLUMES, &Q[0].x);
+                for (int k = 0; k < 2 * giants::CYCLONES; k++) C[k] = w.cyclone[k / giants::CYCLONES][k % giants::CYCLONES];
+                giant_.setArr("uCyclone", C, 2 * giants::CYCLONES);
+                const int count[2] = {w.cyclones[0], w.cyclones[1]}, hexagon[2] = {w.hexagon[0], w.hexagon[1]};
+                glUniform1iv(giant_.loc("uCyclones"), 2, count);
+                glUniform1iv(giant_.loc("uHexagon"), 2, hexagon);
+                glUniform1fv(giant_.loc("uHexTurn"), 2, w.hexTurn);
+                giant_.set("uMurkTurn", w.murkTurn);
+                giant_.set("uYears", w.belts);
+                giant_.set("uDays", (float)std::fmod(simT / 86400.0, 4096.0));
+                giant_.set("uSunZ", (float)(glm::inverse(b.orientation(simT)) * dvec3(lightDir)).z);
                 giant_.set("uWallTime", (float)std::fmod(v.time, 3600.0));
             }
             planets_->setEclipses(giant_, sys, (int)i, simT);

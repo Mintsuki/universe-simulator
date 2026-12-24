@@ -48,6 +48,10 @@ struct PlanetGpu {
     Texture high[3];          // the clouds above (cirrus and the like)
     dvec3 cloudOffset{0.0};   // accumulated wind drift of the cloud detail (body frame, wrapped)
     dvec3 evo[4]{};           // drift of the patterns of a cloud against each other (cloud_shape.glsl)
+    dvec3 highWind[2]{};      // the same for the middle and high clouds, in the winds of their heights ...
+    dvec3 highEvo[3]{};       // ... and how they form and dissolve (high_clouds.glsl)
+    dvec3 churn{0.0};         // and dust
+    dvec3 lastDrift{0.0};     // of the clouds since the frame before (m)
     double offsetTime = -1.0;
     dvec3 sunB{1, 0, 0};      // direction of the sun (body frame)
     uint32_t liveFrame = 0;   // the last frame its season and weather went on
@@ -269,10 +273,16 @@ private:
     Shader highGrid_;
     uint64_t highBody_ = 0;
     double highTime_ = 0, highKept_ = 0;
+    bool highJumped_ = false;
     vec2 highWas_{0.0f};
     struct HighNow { vec2 R{0.0f}, near{0.0f}; float windStrong = 0.0f; };
     void updateHighMap(PlanetGpu& pg, const Body& b, const dvec3& camBody, const dvec3& sunB, double simTime, const HighNow& now, const Texture& noise);
     void setHighMap(Shader& s, int unit);
+    dvec3 highRef_[2]{};
+    dvec2 highShift_[2]{};
+    // Lets the clouds of a planet drift and live on.
+    void driftClouds(PlanetGpu& pg, const Body& b, const dvec3& camBody, double simTime);
+    void setHighDrift(Shader& s, const PlanetGpu& pg);
     uint64_t fieldBody_ = 0;
     double fieldTime_ = 0, fieldMap_ = 0;
     uint32_t fieldTurn_ = 0;

@@ -41,6 +41,15 @@ void PlanetRenderer::setAirUniforms(Shader& s, const PlanetGpu& pg, const Body& 
     s.set("uFa", (float)fa);
     s.set("uFb", (float)fb);
     s.set("uWa", (float)wa);
+    {
+        weather::DustStorm ds[weather::DUST_STORMS];
+        vec4 at[weather::DUST_STORMS];
+        float amount[weather::DUST_STORMS] = {};
+        if (b.type == BodyType::Desert) weather::dustStorms(b, t, ds);
+        for (int k = 0; k < weather::DUST_STORMS; k++) at[k] = vec4(ds[k].center, ds[k].radius), amount[k] = ds[k].amount;
+        glUniform4fv(s.loc("uDustAt"), weather::DUST_STORMS, &at[0].x);
+        glUniform1fv(s.loc("uDustPower"), weather::DUST_STORMS, amount);
+    }
     // The land and water under it.
     bool land = pg.uploaded && pg.reliefCube.id && !getenv("NO_OROGRAPHY");
     s.set("uHasRelief", land ? 1 : 0);

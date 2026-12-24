@@ -223,6 +223,32 @@ double chance01(uint32_t seed, int64_t x, int64_t y, int64_t slot, int salt) {
 
 static double ramp(double a, double b, double x) { return smoothstepd(a, b, x); }
 
+void dustStorms(const Body& b, double t, DustStorm out[DUST_STORMS]) {
+    const double DAY = 86400.0;
+    // One that may swallow the planet, and two lesser ones out of step with each other.
+    const double slot[DUST_STORMS] = {70.0 * DAY, 16.0 * DAY, 16.0 * DAY}, odds[DUST_STORMS] = {0.4, 0.85, 0.7};
+    for (int k = 0; k < DUST_STORMS; k++) {
+        DustStorm& d = out[k];
+        d = DustStorm();
+        const double x = t / slot[k] + 0.5 * k;
+        const int64_t n = (int64_t)std::floor(x);
+        auto h = [&](int q) { return chance01(b.surf.seed ^ 0xD057u, k, 0, n, q); };
+        if (h(0) > odds[k]) continue;
+        const double age = ((x - (double)n) * slot[k] - h(1) * 0.15 * slot[k]) / DAY; // days since it began
+        if (age <= 0.0) continue;
+        const double lat = (h(2) < 0.5 ? -1.0 : 1.0) * (0.15 + 0.6 * h(3)), lon = 2.0 * units::PI * h(4) + zonalOmega(b, lat) * age * DAY * 0.5;
+        d.center = vec3((float)(std::cos(lat) * std::cos(lon)), (float)(std::cos(lat) * std::sin(lon)), (float)std::sin(lat));
+        if (k == 0) {
+            d.radius = (float)(0.08 + 3.3 * ramp(0.5, 11.0, age));
+            d.amount = (float)((0.75 + 0.25 * h(5)) * ramp(0.0, 1.5, age) * (age < 18.0 ? 1.0 : std::exp(-(age - 18.0) / 9.0)) * ramp(59.0, 50.0, age));
+        } else {
+            const double most = 0.18 + 0.4 * h(6), last = 5.0 + 6.0 * h(7);
+            d.radius = (float)(0.04 + most * ramp(0.0, 0.6 * last, age));
+            d.amount = (float)((0.55 + 0.45 * h(5)) * ramp(0.0, 0.8, age) * ramp(last * 1.25, 0.7 * last, age));
+        }
+    }
+}
+
 VortexOdds vortexOdds(const Body& b, const Site& s) {
     VortexOdds o;
     if (!b.atm.present || !b.atm.clouds || b.atm.opaqueDeck) return o;

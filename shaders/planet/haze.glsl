@@ -28,6 +28,7 @@ uniform vec3 uDustCol;
 uniform float uDustH;            // its scale height (m)
 uniform float uHazeHumid;        // haze droplets swell in damp air: times the usual haze near the ground
 uniform vec3 uHighDrift;     // drift with the wind (body frame, m, wrapped at 688 km)
+uniform vec3 uChurn;         // how dust wells up through its pattern
 #include "planet/lightning.glsl"
 
 vec2 sphereHit(vec3 ro, vec3 rd, float R) {
@@ -110,7 +111,7 @@ void hazeStep(vec3 ro, vec3 rd, float t, float dt, vec3 sunBs, vec3 rdB, float c
     if (uDusty > 0.0 && uHasClouds == 1 && h < uDustH * 6.0) {
         // Dust storms: a tan pall that swallows the ground.
         float du = cloudsAt(pbs / r, max(log2(t * pxRad() / (uAtmR * 0.00153)), 0.0)).b;
-        float churn = 0.65 + 0.7 * textureLod(uNoise3D, (pbs + uHighDrift) / 21500.0, max(log2(t * pxRad() * 128.0 / 21500.0), 0.0)).r;
+        float churn = 0.65 + 0.7 * textureLod(uNoise3D, (pbs + uHighDrift + uChurn) / 21500.0, max(log2(t * pxRad() * 128.0 / 21500.0), 0.0)).r;
         float dext = uDusty * du * du * churn * exp(-h / uDustH);
         ext += vec3(dext);
         scat += dext * uDustCol * (Ts * open * (0.55 * phaseMie(cosT, 0.6) + 0.45 / (4.0 * PI)) * 1.6 + vec3(dot(J, vec3(0.3, 0.5, 0.2))) * 0.8) * max(ecl, vec3(0.003));

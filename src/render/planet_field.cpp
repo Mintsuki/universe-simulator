@@ -148,17 +148,22 @@ void PlanetRenderer::updateHighMap(PlanetGpu& pg, const Body& b, const dvec3& ca
         highMap_.filter(GL_LINEAR, GL_LINEAR);
         highMap_.wrap(GL_CLAMP_TO_EDGE);
     }
-    const double R = now.R.x;
     const dvec3 n = glm::normalize(camBody);
     const double kept = pg.cloudFront + 100.0 * pg.cloudTime;
     FieldBox& B = highBox_;
-    dvec3 drift = pg.cloudOffset - B.ref;
-    for (int i = 0; i < 3; i++) drift[i] -= WRAP * std::round(drift[i] / WRAP);
-    B.shift = dvec2(glm::dot(drift, B.e1), glm::dot(drift, B.e2));
-    const double off = B.valid ? glm::length(dvec2(glm::dot(n, B.e1), glm::dot(n, B.e2)) * R + B.shift) : 1e30;
+    // (Each layer goes with a wind of its own.)
+    double off = B.valid ? 0.0 : 1e30;
+    for (int k = 0; k < 2; k++) {
+        dvec3 drift = pg.highWind[k] - highRef_[k];
+        for (int i = 0; i < 3; i++) drift[i] -= WRAP * std::round(drift[i] / WRAP);
+        highShift_[k] = dvec2(glm::dot(drift, B.e1), glm::dot(drift, B.e2));
+        if (now.near[k] > 0.0f) off = std::max(off, glm::length(dvec2(glm::dot(n, B.e1), glm::dot(n, B.e2)) * (double)now.R[k] + highShift_[k]));
+    }
     // (A layer that comes near was left out so far.)
     const bool came = (now.near.x > 0.0f && highWas_.x <= 0.0f) || (now.near.y > 0.0f && highWas_.y <= 0.0f);
-    const bool whole = highBody_ != b.id || std::abs(simTime - highTime_) > 900.0 || highKept_ != kept || came || !B.valid || off > HIGH_HALF - 24500.0 || glm::dot(n, B.n) < 0.5;
+    const double passed = std::abs(simTime - highTime_);
+    const bool jump = passed > 60.0, whole = highBody_ != b.id || passed > 900.0 || (jump && !highJumped_) || highKept_ != kept || came || !B.valid || off > HIGH_HALF - 24500.0 || glm::dot(n, B.n) < 0.5;
+    highJumped_ = jump;
     highBody_ = b.id;
     highTime_ = simTime;
     highKept_ = kept;
@@ -168,12 +173,13 @@ void PlanetRenderer::updateHighMap(PlanetGpu& pg, const Body& b, const dvec3& ca
         B.n = n;
         B.e1 = glm::normalize(glm::cross(std::abs(n.z) < 0.95 ? dvec3(0, 0, 1) : dvec3(1, 0, 0), n));
         B.e2 = glm::cross(n, B.e1);
-        B.ref = pg.cloudOffset;
-        B.shift = dvec2(0.0);
+        for (int k = 0; k < 2; k++) highRef_[k] = pg.highWind[k], highShift_[k] = dvec2(0.0);
         B.step = 0;
     }
-    const int PIECES = 16, from = whole ? 0 : B.step * HIGH_N / PIECES, to = whole ? HIGH_N : (B.step + 1) * HIGH_N / PIECES;
-    if (!whole) B.step = (B.step + 1) % PIECES;
+    const int PIECES = 16, some = std::clamp((int)std::ceil(passed / 4.0), 1, 4); // (more when time runs fast)
+    B.step -= B.step % some;
+    const int from = whole ? 0 : B.step * HIGH_N / PIECES, to = whole ? HIGH_N : std::min(B.step + some, PIECES) * HIGH_N / PIECES;
+    if (!whole) B.step = (B.step + some) % PIECES;
     Shader& s = highGrid_;
     s.use();
     setAtmoUniforms(s, b);
@@ -190,7 +196,7 @@ void PlanetRenderer::updateHighMap(PlanetGpu& pg, const Body& b, const dvec3& ca
     s.set("uHighR", now.R);
     s.set("uHighNear", now.near);
     s.set("uWindStrong", now.windStrong);
-    s.set("uHighDrift", vec3(pg.cloudOffset));
+    setHighDrift(s, pg);
     s.set("uSunB", vec3(sunB));
     s.set("uSize", HIGH_N);
     s.set("uRows", ivec2(from, to));
@@ -205,8 +211,41 @@ void PlanetRenderer::setHighMap(Shader& s, int unit) {
     s.set("uHighE1", vec3(highBox_.e1));
     s.set("uHighE2", vec3(highBox_.e2));
     s.set("uHighHalf", (float)HIGH_HALF);
-    s.set("uHighShift", vec2(highBox_.shift));
+    vec2 shift[2] = {vec2(highShift_[0]), vec2(highShift_[1])};
+    glUniform2fv(s.loc("uHighShift"), 2, &shift[0].x);
     if (unit < 0) return;
     s.set("uHighMap", unit);
     if (highMap_.id) highMap_.bind(unit);
+}
+
+void PlanetRenderer::driftClouds(PlanetGpu& pg, const Body& b, const dvec3& camBody, double simTime) {
+    // Drifts are added up, so that a changing wind changes the speed, never the position.
+    const double dt = pg.offsetTime < 0.0 ? 0.0 : std::clamp(simTime - pg.offsetTime, -21600.0, 21600.0);
+    pg.offsetTime = simTime;
+    pg.lastDrift = dvec3(0.0);
+    if (dt == 0.0 || b.atm.opaqueDeck) return;
+    const dvec3 up = glm::normalize(camBody), east = glm::normalize(glm::cross(std::abs(up.z) < 0.99 ? dvec3(0, 0, 1) : dvec3(1, 0, 0), up)), north = glm::cross(up, east);
+    const dvec3 w = weather::wind(b, up, simTime, 1.0);
+    auto go = [&](dvec3& p, const dvec3& v) { p = glm::mod(p + v * dt, dvec3(WRAP)); };
+    pg.lastDrift = w * dt;
+    go(pg.cloudOffset, w);
+    // The patterns of the main clouds slide past each other at a walking pace, and billows rise.
+    const dvec3 vel[4] = {east * 1.5 + north * 0.7 - up * 0.6, east * -1.1 + north * 1.4 - up * 0.3, east * 1.9 - north * 2.6, up * -1.7 + east * 0.4};
+    for (int k = 0; k < 4; k++) go(pg.evo[k], vel[k]);
+    // Higher up the wind is stronger and more from the west, the more so the greater the contrast
+    // between a warm equator and cold poles below: most in the middle latitudes (thermal wind).
+    const double jet = 22.0 * b.atm.windSpeed * std::pow(std::sin(2.0 * std::asin(std::min(std::abs(up.z), 1.0))), 2.0) * (b.rotPeriod >= 0 ? 1.0 : -1.0);
+    go(pg.highWind[0], w * 1.2 + east * (0.35 * jet));
+    go(pg.highWind[1], w * 1.5 + east * jet);
+    go(pg.highEvo[0], up * 0.6);
+    go(pg.highEvo[1], up * 2.2 + east * -1.3 + north * 1.7);
+    go(pg.highEvo[2], up * 0.8 + north * -0.5);
+    go(pg.churn, up * -3.5 + east * 1.2);
+}
+
+void PlanetRenderer::setHighDrift(Shader& s, const PlanetGpu& pg) {
+    vec3 wind[2] = {vec3(pg.highWind[0]), vec3(pg.highWind[1])}, evo[3] = {vec3(pg.highEvo[0]), vec3(pg.highEvo[1]), vec3(pg.highEvo[2])};
+    s.setArr("uHighWind", wind, 2);
+    s.setArr("uHighEvo", evo, 3);
+    s.set("uChurn", vec3(pg.churn));
 }

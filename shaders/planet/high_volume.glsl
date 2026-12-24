@@ -2,7 +2,6 @@
 // from afar (high_clouds.glsl), column by column as opaque as those. Altostratus lies in soft
 // swells some hundred metres deep, altocumulus in lumps with domed tops, lenses thin out to
 // their rims, and ice hangs in fibres. Included by clouds_volume.frag.
-#define uHighDrift uCloudOffset
 uniform sampler3D uNoise3D;
 #include "planet/high_clouds.glsl"
 
@@ -10,7 +9,7 @@ const vec2 HIGH_DEEP = vec2(1000.0, 650.0); // how far they reach up and down at
 uniform sampler2DArray uHighMap;            // see high_grid.comp
 uniform vec3 uHighN, uHighE1, uHighE2;
 uniform float uHighHalf;
-uniform vec2 uHighShift;
+uniform vec2 uHighShift[2];
 
 // Light and transmittance of layer k along the ray from one distance to another, and how far it is.
 vec4 marchHigh(int k, vec3 ro, vec3 rd, float tFrom, float tStop, mat3 toBody, float jitter, float ph0, float ph1, float ph2, out float dist) {
@@ -35,7 +34,7 @@ vec4 marchHigh(int k, vec3 ro, vec3 rd, float tFrom, float tStop, mat3 toBody, f
         t += dt;
         // Falling ice trails behind: the lower, the farther along its streak.
         if (k == 1) place += along * h * 2.2 * wS;
-        vec2 q = (vec2(dot(place, uHighE1), dot(place, uHighE2)) * (R / max(dot(place, uHighN), 1.0)) + uHighShift) / uHighHalf;
+        vec2 q = (vec2(dot(place, uHighE1), dot(place, uHighE2)) * (R / max(dot(place, uHighN), 1.0)) + uHighShift[k]) / uHighHalf;
         clear = 2.0;
         if (max(abs(q.x), abs(q.y)) > 0.995) continue;
         vec4 A = textureLod(uHighMap, vec3(q * 0.5 + 0.5, float(k * 2)), 0.0);
@@ -64,7 +63,7 @@ vec4 marchHigh(int k, vec3 ro, vec3 rd, float tFrom, float tStop, mat3 toBody, f
         clear = 1.0;
         if (abs(h - mid * (1.0 - heaped)) > max(1.45 * half_, heaped * 620.0)) continue;
         // Lumps and rags, the closer the finer.
-        vec3 pq = pb + uHighDrift + uEvo[3];
+        vec3 pq = pb + uHighWind[k] + uEvo[3];
         float lod = max(log2(foot / 13.4), 0.0), sigma = 0.0, over = 0.5, od;
         vec4 n = textureLod(uCloudNoise, pq / 1720.0, lod);
         if (k == 1) n = (n + textureLod(uCloudNoise, (pq + along * 380.0) / 1720.0, lod) + textureLod(uCloudNoise, (pq - along * 380.0) / 1720.0, lod)) / 3.0; // (combed out)

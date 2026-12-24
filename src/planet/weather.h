@@ -56,6 +56,17 @@ double zonalOmega(const Body& b, double lat);
 // The two epochs blended at time t and the weight of the first.
 void epochs(double t, double& ea, double& eb, double& wa, double& fa, double& fb);
 
+// Dust storms of a desert world at time t. Several times a year one starts somewhere, grows for days and
+// settles again; now and then the dust it lifts heats the air so much that it runs away and hides the
+// whole planet for weeks.
+struct DustStorm {
+    vec3 center{1, 0, 0}; // body frame
+    float radius = 0;     // how far it has spread (rad)
+    float amount = 0;     // 0..1: how thick it is
+};
+constexpr int DUST_STORMS = 3;
+void dustStorms(const Body& b, double t, DustStorm out[DUST_STORMS]);
+
 // Horizontal wind (m/s, body frame) at a direction; heightFrac 0 is the ground
 // (slowed by friction), 1 the cloud level.
 dvec3 wind(const Body& b, const dvec3& dirB, double t, double heightFrac);

@@ -24,6 +24,10 @@ uniform int uOpaque;
 uniform sampler3D uNoise3D;
 uniform float uEpochA, uEpochB; // epoch ids (wrapped) for the pattern noise
 uniform float uBandShift;       // the weather belts follow the sun with the seasons (rad)
+uniform vec4 uDustAt[3];        // dust storms (weather::dustStorms): middle, how far they have spread (rad)
+uniform float uDustPower[3];
+uniform float uDeckTurn, uDeckSlow, uDeckFast, uDeckVortex; // of a closed deck: see PlanetRenderer::updateClouds
+uniform vec3 uDeckSun;
 
 const float PI = 3.14159265358979;
 #include "planet/airmass.glsl"
@@ -53,6 +57,7 @@ vec3 rotAxis(vec3 p, vec3 k, float a) {
 }
 
 vec4 gHigh = vec4(0.0); // the second map, for the last weather() call
+vec3 gHere = vec3(1.0, 0.0, 0.0); // the place it is for, as it is now
 
 vec4 weather(vec3 d, float epoch, int set) {
     float lat = asin(clamp(d.z, -1.0, 1.0));
@@ -107,8 +112,14 @@ vec4 weather(vec3 d, float epoch, int set) {
         // Deserts: next to no water, so thin ice cloud at most (none where it is
         // hot), and dust. Regional storms, now and then one that swallows the planet.
         float gust = fbm(q * 0.8 + w * 1.6 + vec3(3.0, 11.0, 31.0));
-        float world = step(0.86, fract(sin(epoch * 12.9898 + uSeed * 3.7) * 43758.547));
-        precip = clamp(smoothstep(0.55, 0.72, gust) * smoothstep(1.35, 1.0, al) + world * (0.55 + 0.4 * gust), 0.0, 1.0);
+        // (They are placed by weather::dustStorms, and grow and settle; besides those, gusts lift some
+        // here and there.)
+        precip = 0.45 * smoothstep(0.6, 0.75, gust) * smoothstep(1.35, 1.0, al);
+        for (int i = 0; i < 3; i++) {
+            if (uDustPower[i] <= 0.0) continue;
+            float away = acos(clamp(dot(gHere, uDustAt[i].xyz), -1.0, 1.0)) + (gust - 0.5) * (0.25 + 0.7 * uDustAt[i].w);
+            precip = max(precip, uDustPower[i] * smoothstep(uDustAt[i].w, uDustAt[i].w * 0.55, away) * clamp(0.55 + 0.9 * (gust - 0.2), 0.0, 1.0));
+        }
         cov *= uWorld == 1 ? 0.35 : 0.0;
         type = 0.05;
         lightning = 0.0;
@@ -151,7 +162,8 @@ void applyAir(vec3 d, inout vec4 v, inout vec4 hi) {
     float lee = smoothstep(150.0, 1100.0, a.sink) * a.force * (1.0 - 0.7 * rise);
     if (uWorld == 1 || uWorld == 2) {
         // Dry worlds: ice clouds trail off the great volcanoes, and that is all.
-        hi.r = max(hi.r, uWorld == 1 ? 0.75 * smoothstep(1500.0, 5000.0, a.lift) * a.force : 0.0);
+        // (Most in the afternoon, when the sunny slopes draw the air up.)
+        hi.r = max(hi.r, uWorld == 1 ? 0.75 * smoothstep(1500.0, 5000.0, a.lift) * a.force * mix(0.3, 1.0, smoothstep(-0.1, 0.7, dot(d, uSunLagB))) : 0.0);
         return;
     }
     // Dry air has clear skies, damp air cloudy ones.
@@ -189,6 +201,16 @@ void applyAir(vec3 d, inout vec4 v, inout vec4 hi) {
     v.g = mix(v.g, 0.05, 0.85 * sheet);
     v.b *= 1.0 - 0.8 * sheet;
     v.a *= 1.0 - sheet;
+    if (uWorld == 0) {
+        // The daily round of low cloud. The top of a sheet loses heat to space: it thickens all night,
+        // and burns off when the sun gets at it, most by the afternoon. Heaps live on the warmth of the
+        // ground: after sunset those over land sink back into flat remains.
+        float sun = dot(d, uSunLagB), day = smoothstep(0.05, 0.85, sun), night = smoothstep(0.05, -0.45, sun);
+        float flat_ = (1.0 - smoothstep(0.2, 0.42, v.g)) * (1.0 - smoothstep(0.15, 0.4, v.b));
+        v.r *= 1.0 - 0.42 * day * flat_;
+        v.r = 1.0 - (1.0 - v.r) * (1.0 - 0.3 * night * flat_ * damp);
+        v.g *= 1.0 - 0.5 * night * (1.0 - a.water) * (1.0 - smoothstep(0.0, 0.3, v.a));
+    }
     // On warm afternoons the land heats the air above it, mountains first: cumulus
     // grows over them, and into thunderstorms where it is damp enough.
     float relief = smoothstep(300.0, 1500.0, a.ground.r * 0.5 + a.ground.a);
@@ -202,24 +224,38 @@ void applyAir(vec3 d, inout vec4 v, inout vec4 hi) {
     v.b = rainLaw(v, a.T);
 }
 
+// The markings of a closed deck, f into an epoch (0..1). The whole of it races round the planet in days,
+// and lags the more the farther from the equator: dark markings trail into a sideways Y.
+float deck(vec3 d, float f, float epoch) {
+    float z = abs(d.z);
+    vec3 dr = rotZ(d, uDeckTurn + 2.4 * z + (f - 0.5) * PERIOD * 2.2e-6 * (1.0 - 1.6 * z));
+    // Streaks are drawn out by the shear, and fade into fresh ones within days.
+    float streaks = fbm(vec3(dr.xy * 1.5, dr.z * 9.0) + vec3(uSeed, epoch * 5.3, 0.0));
+    // The wave behind the Y comes and goes over weeks.
+    float wave = fbm(vec3(dr.xy * 0.8, z * 1.2 + uDeckSlow) + vec3(uSeed + 9.0, 4.0, 0.0)), swing = 2.1 + 0.9 * sin(uDeckSlow * 2.3 + uSeed);
+    // Convection where the sun beats down: cells that well up and are gone in hours, trailing downwind.
+    float noon = smoothstep(0.35, 0.95, dot(d, normalize(uDeckSun + vec3(uDeckSun.y, -uDeckSun.x, 0.0) * 0.25)));
+    float cells = fbm(dr * 14.0 + vec3(uSeed, 0.0, uDeckFast));
+    float mark = 0.6 + swing * (wave - 0.5) + 1.3 * (streaks - 0.5) + (0.12 + 0.9 * noon) * (cells - 0.5);
+    // The poles wear bright hoods, with a dark double eye that turns in less than three days and is
+    // never quite the same.
+    float hood = smoothstep(0.78, 0.93, z), colat = acos(clamp(z, 0.0, 1.0));
+    mark = mix(mark, 0.95, hood * 0.8);
+    float a = atan(d.y, d.x) * sign(d.z) - uDeckVortex + colat * 9.0, r = colat / (0.13 + 0.03 * sin(uDeckSlow * 9.0 + sign(d.z)));
+    float eye = exp(-r * r) * smoothstep(0.1, 0.5, r) * pow(0.5 + 0.5 * cos(2.0 * a), 1.5) * (0.75 + 0.25 * sin(uDeckSlow * 14.0));
+    return mark - 0.9 * eye + 0.3 * exp(-pow((r - 1.9) / 0.35, 2.0)) * (cells - 0.4);
+}
+
 void main() {
     ivec2 id = ivec2(gl_GlobalInvocationID.xy);
     if (id.x >= uSize || id.y >= uSize) return;
     vec2 uv = (vec2(id) + 0.5) / float(uSize) * 2.0 - 1.0;
     vec3 d = normalize(cubeDir(uFace, uv));
+    gHere = d;
     vec4 v, high = vec4(0.0);
     if (uOpaque == 1) {
-        // Banded overcast: noise stretched along latitude circles. Sampled on
-        // the direction itself (no longitude angle, which would seam at +-pi).
-        // The whole deck races round the planet in days, and lags the more the
-        // farther from the equator: dark markings trail into a sideways Y.
-        vec3 dr = rotZ(d, uTime * uWind * 2e-6 + 2.4 * abs(d.z));
-        float streaks = fbm(vec3(dr.xy * 1.5, dr.z * 9.0) + vec3(uSeed, 0.0, 0.0));
-        float wave = fbm(vec3(dr.xy * 0.8, abs(dr.z) * 1.2) + vec3(uSeed + 9.0, 4.0, 0.0));
-        float cells = fbm(dr * 14.0 + uSeed) * (1.0 - smoothstep(0.2, 0.6, abs(d.z))); // convection under the sun
-        float mark = 0.6 + 2.6 * (wave - 0.5) + 1.3 * (streaks - 0.5) + 0.35 * (cells - 0.5);
-        // The poles wear bright hoods.
-        mark = mix(mark, 0.95, smoothstep(0.78, 0.93, abs(dr.z)) * 0.8);
+        // Banded overcast. (Sampled on the direction itself: a longitude angle would seam at +-pi.)
+        float mark = deck(d, uFa, uEpochA) * uWa + deck(d, uFb, uEpochB) * (1.0 - uWa);
         v = vec4(clamp(mark, 0.0, 1.0), 0.0, 0.0, 0.0);
     } else {
         float lat = asin(clamp(d.z, -1.0, 1.0));

@@ -22,11 +22,15 @@ uniform vec3 uFieldN[3], uFieldE1[3], uFieldE2[3]; // middle and axes of each bo
 uniform vec3 uFieldHalf;                           // half their widths (m)
 uniform vec2 uFieldShift[3];                       // how far the wind has carried what is in them (m)
 
+// How much sooner than at its rim a box ends: another for every ray, so that one box melts into the
+// next. (The coarser one misses small clouds: they would be cut off along a line.)
+float gFieldEdge = 0.0;
+
 // Where a direction is in box k: -1..1 across; false: outside.
 bool fieldPlace(int k, vec3 dirB, float baseR, out vec2 q) {
     float c = dot(dirB, uFieldN[k]);
     q = (vec2(dot(dirB, uFieldE1[k]), dot(dirB, uFieldE2[k])) * (baseR / max(c, 0.2)) + uFieldShift[k]) / uFieldHalf[k];
-    return c > 0.5 && max(abs(q.x), abs(q.y)) < 0.985;
+    return c > 0.5 && max(abs(q.x), abs(q.y)) < 0.985 - gFieldEdge;
 }
 // Texture coordinates, all boxes in one stack. hf: height over that of the layer.
 vec3 fieldUV(int k, vec2 q, float hf) {
