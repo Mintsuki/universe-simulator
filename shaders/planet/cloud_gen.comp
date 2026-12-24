@@ -59,40 +59,123 @@ vec3 rotAxis(vec3 p, vec3 k, float a) {
 vec4 gHigh = vec4(0.0); // the second map, for the last weather() call
 vec3 gHere = vec3(1.0, 0.0, 0.0); // the place it is for, as it is now
 
-vec4 weather(vec3 d, float epoch, int set) {
-    float lat = asin(clamp(d.z, -1.0, 1.0));
+// The clouds that a low organises. x: its closed bands, y: air that sinks and clears behind them, z: open
+// showery cloud farther back, w: how tall the bands are. rag: noise about 0 that tears the edges; f: how far
+// the epoch has gone, as the bands wind up round the centre.
+vec4 systems(vec3 d, int set, float rag, float f) {
+    vec4 S = vec4(0.0);
+    for (int i = 0; i < 7; i++) {
+        vec4 cy = uCyc[set * 7 + i];
+        bool tropical = i >= 5;
+        float r = acos(clamp(dot(d, cy.xyz), -1.0, 1.0)) / cy.w, power = clamp(abs(uCycTwist[set * 7 + i]) / (tropical ? 5.0 : 2.5), 0.0, 1.0) * clamp(uCycV[set * 7 + i].y, 0.0, 1.0);
+        if (r > 4.0 || power < 0.05) continue;
+        vec3 east = normalize(cross(vec3(0.0, 0.0, 1.0), cy.xyz)), north = cross(cy.xyz, east);
+        // (Counted from the east towards the pole: the same picture on either half of the globe.)
+        float th = atan(dot(d, north) * sign(cy.z), dot(d, east)), lr = log(max(r, 0.03));
+        if (tropical) {
+            // A dense shield with a clear eye once it is strong, and arms that wind into it.
+            float bands = 0.5 + 0.5 * cos(3.0 * (th + 2.2 * lr) + 3.0 * rag), shield = smoothstep(1.75, 0.75, r + 1.6 * rag + 0.45 * (1.0 - bands) * smoothstep(0.3, 1.0, r)), eye = smoothstep(0.05, 0.13, r) + 1.0 - smoothstep(0.5, 0.8, power);
+            float arms = smoothstep(0.55, 0.85, 0.5 + 0.5 * cos(2.0 * (th + 2.0 * lr)) + 0.7 * rag) * smoothstep(3.6, 2.0, r) * smoothstep(0.5, 1.0, r);
+            float on = max(shield * min(eye, 1.0), 0.9 * arms) * smoothstep(0.05, 0.4, power);
+            if (on > S.x) S.x = on, S.w = 0.9;
+            S.y = max(S.y, 0.7 * power * smoothstep(1.4, 2.0, r) * smoothstep(3.6, 2.4, r) * (1.0 - arms));
+            continue;
+        }
+        // The cold front trails from the centre towards the equator and back to the west; its cloud wraps
+        // round the low into the head of a comma. The warm front reaches out ahead to the east.
+        float at = -0.87 - 1.9 * lr + 1.1 * (f - 0.5), off = r * (mod(th - at + PI, 2.0 * PI) - PI) * 0.47 + 0.55 * rag;
+        float cold = exp(-pow(off / (0.13 + 0.07 * r), 2.0)) * smoothstep(3.6, 2.2, r) * smoothstep(0.04, 0.2, r);
+        float warmAt = 0.45 - 0.35 * r, offW = r * (mod(th - warmAt + PI, 2.0 * PI) - PI) + 0.6 * rag;
+        float warm = exp(-pow(offW / 0.3, 2.0)) * smoothstep(2.3, 1.2, r) * smoothstep(0.15, 0.45, r) * 0.9;
+        float on = max(cold, warm) * smoothstep(0.05, 0.5, power);
+        if (on > S.x) S.x = on, S.w = cold > warm ? 0.45 : 0.15;
+        S.y = max(S.y, 0.9 * power * exp(-pow((off + 0.42 + 0.1 * r) / 0.24, 2.0)) * smoothstep(3.2, 1.8, r) * smoothstep(0.1, 0.4, r));
+        S.z = max(S.z, power * smoothstep(-0.5, -0.9, off) * smoothstep(-2.6, -1.6, off) * smoothstep(3.2, 2.2, r) * step(-2.8, off));
+    }
+    return S;
+}
+
+// The patterns the weather of an epoch is made from, all about 0.5, and what its lows do.
+struct Pattern {
+    float n, conv, lift, hi, hi2, mid, midKind, gust;
+    float storminess;
+    vec4 sys;
+};
+
+Pattern pattern(vec3 d, float epoch, int set) {
+    Pattern P;
     vec3 p = d;
-    float storminess = 0.0;
+    P.storminess = 0.0;
     // Cyclones: rotate the domain around storm centres.
     for (int i = 0; i < 7; i++) {
         vec4 cy = uCyc[set * 7 + i];
         float twist = uCycTwist[set * 7 + i];
         float dist = acos(clamp(dot(p, cy.xyz), -1.0, 1.0));
         float ang = twist * exp(-dist / cy.w);
-        storminess += abs(ang) * (i >= 5 ? 0.6 : 0.35) * uCycV[set * 7 + i].y;
+        P.storminess += abs(ang) * (i >= 5 ? 0.6 : 0.35) * uCycV[set * 7 + i].y;
         p = rotAxis(p, cy.xyz, ang);
     }
-    vec3 q = p * 3.0 + vec3(uSeed, epoch * 7.31, 0.0);
+    // (Drawn out along the winds: weather is longer from west to east than from north to south.)
+    vec3 q = p * vec3(3.0, 3.0, 4.6) + vec3(uSeed, epoch * 7.31, 0.0);
     vec3 w = vec3(fbm(q + 11.0), fbm(q + 23.0), fbm(q + 37.0));
-    float n = fbm(q * 1.4 + w * 1.8);
+    P.n = fbm(q * 1.4 + w * 1.8);
+    P.conv = fbm(q * 0.7 + vec3(5.1, 2.3, 9.7));
+    P.lift = fbm(q * 0.75 + vec3(41.0, 6.0, 19.0));
+    P.hi = fbm(q * 0.9 + w * 1.1 + vec3(17.0, 3.0, 8.0));
+    P.hi2 = fbm(q * 0.55 + vec3(2.0, 29.0, 13.0));
+    P.mid = fbm(q * 1.2 + w * 1.4 + vec3(7.0, 41.0, 19.0));
+    P.midKind = fbm(q * 0.8 + vec3(33.0, 5.0, 2.0));
+    P.gust = uWorld == 1 || uWorld == 2 ? fbm(q * 0.8 + w * 1.6 + vec3(3.0, 11.0, 31.0)) : 0.5;
+    P.sys = systems(d, set, (P.n - 0.5) * 2.3, set == 0 ? uFa : uFb);
+    return P;
+}
+
+// Two epochs, w of the first. (The patterns are blended, not the clouds that come of them, and so that
+// they keep their ups and downs: halfway between two skies there would else be half a cloud everywhere.)
+Pattern blended(Pattern A, Pattern B, float w) {
+    float k = 1.0 / sqrt(w * w + (1.0 - w) * (1.0 - w)), a = w * k, b = (1.0 - w) * k;
+    Pattern P;
+    P.n = 0.5 + (A.n - 0.5) * a + (B.n - 0.5) * b;
+    P.conv = 0.5 + (A.conv - 0.5) * a + (B.conv - 0.5) * b;
+    P.lift = 0.5 + (A.lift - 0.5) * a + (B.lift - 0.5) * b;
+    P.hi = 0.5 + (A.hi - 0.5) * a + (B.hi - 0.5) * b;
+    P.hi2 = 0.5 + (A.hi2 - 0.5) * a + (B.hi2 - 0.5) * b;
+    P.mid = 0.5 + (A.mid - 0.5) * a + (B.mid - 0.5) * b;
+    P.midKind = 0.5 + (A.midKind - 0.5) * a + (B.midKind - 0.5) * b;
+    P.gust = 0.5 + (A.gust - 0.5) * a + (B.gust - 0.5) * b;
+    // (Lows grow at the beginning of their epoch and fill up at its end.)
+    float wa = smoothstep(0.05, 0.45, w), wb = smoothstep(0.05, 0.45, 1.0 - w);
+    P.storminess = A.storminess * wa + B.storminess * wb;
+    P.sys.w = A.sys.x * wa > B.sys.x * wb ? A.sys.w : B.sys.w;
+    P.sys.xyz = max(A.sys.xyz * wa, B.sys.xyz * wb);
+    return P;
+}
+
+vec4 weather(vec3 d, Pattern P) {
+    float lat = asin(clamp(d.z, -1.0, 1.0));
     // Climate bands: wet ITCZ, dry subtropics, stormy mid latitudes.
     // (They move with the sun over the year: rainy and dry seasons.)
     float latS = lat - uBandShift * (1.0 - smoothstep(0.9, 1.3, abs(lat)));
     float al = abs(latS);
     float band = 0.55 + 0.45 * cos(latS * 6.0);
     band = mix(band, 0.7, smoothstep(1.2, 1.5, al));
-    float cover = clamp(uCover * (0.55 + 0.75 * band), 0.0, 0.98);
-    float cov = smoothstep(1.0 - cover - 0.12, 1.0 - cover + 0.2, n * 1.15);
+    float cover = clamp(uCover * (0.5 + 0.7 * band), 0.0, 0.8);
+    // (Sky is mostly either clouded over or clear: the ups and downs count for more than the belts.)
+    float n = (P.n - 0.5) * 2.3 + 0.5;
+    float cov = smoothstep(1.0 - cover - 0.1, 1.0 - cover + 0.2, n);
+    vec4 sys = P.sys;
+    cov = mix(cov, 0.5 * smoothstep(0.3, 0.7, n), 0.8 * sys.z * (1.0 - sys.x)) * (1.0 - 0.9 * sys.y * (1.0 - sys.x));
+    cov = 1.0 - (1.0 - cov) * (1.0 - 0.97 * smoothstep(0.15, 0.7, sys.x));
     // Convection: strongest in the tropics and in storms, with regional patches;
     // only dense cover grows into tall clouds.
     float tropics = 1.0 - smoothstep(0.25, 0.6, al);
-    float conv = fbm(q * 0.7 + vec3(5.1, 2.3, 9.7)) - 0.5;
-    float type = clamp(0.3 + conv * 1.6 + tropics * 0.25 + storminess * 0.8, 0.0, 1.0);
+    float type = clamp(0.22 + (P.conv - 0.5) * 1.9 + tropics * 0.2 + P.storminess * 0.7, 0.0, 1.0);
     type *= smoothstep(0.35, 0.8, cov);
+    type = mix(mix(type, 0.42, 0.7 * sys.z), sys.w, 0.85 * smoothstep(0.2, 0.7, sys.x));
     // Widespread rain where a front or a depression lifts a closed overcast (most
     // grey skies stay dry); showers from tall clouds even in broken cloud (the
     // cloud shader puts them under the towers). See rainLaw().
-    float lifted = clamp(smoothstep(0.5, 0.64, fbm(q * 0.75 + vec3(41.0, 6.0, 19.0))) + smoothstep(0.25, 0.8, storminess), 0.0, 1.0);
+    float lifted = clamp(smoothstep(0.5, 0.64, P.lift) + smoothstep(0.25, 0.8, P.storminess) + smoothstep(0.4, 0.8, sys.x), 0.0, 1.0);
     float stratiform = smoothstep(0.7, 0.95, cov) * mix(0.45, 1.0, type) * lifted;
     float showers = smoothstep(0.3, 0.7, cov) * smoothstep(0.4, 0.85, type);
     float precip = max(stratiform, showers);
@@ -100,18 +183,16 @@ vec4 weather(vec3 d, float epoch, int set) {
 
     // High clouds spread from the tops of storms and run ahead of fronts, well
     // beyond the thick cloud; middle clouds fill in between.
-    float hi = fbm(q * 0.9 + w * 1.1 + vec3(17.0, 3.0, 8.0)), hi2 = fbm(q * 0.55 + vec3(2.0, 29.0, 13.0));
-    float front = smoothstep(1.0 - cover - 0.38, 1.0 - cover + 0.02, n * 1.15); // a wide halo round the cover
-    gHigh.r = clamp(smoothstep(0.5, 0.72, hi) * 0.9 + front * 0.35 * smoothstep(0.4, 0.55, hi2) + 0.8 * lightning, 0.0, 1.0);
-    gHigh.g = smoothstep(0.36, 0.64, hi2);
-    float mid = fbm(q * 1.2 + w * 1.4 + vec3(7.0, 41.0, 19.0));
-    gHigh.b = clamp(smoothstep(0.55, 0.73, mid) * 0.9 + front * (1.0 - smoothstep(0.55, 0.9, cov)) * 0.35, 0.0, 1.0);
-    gHigh.a = smoothstep(0.42, 0.56, fbm(q * 0.8 + vec3(33.0, 5.0, 2.0)));
+    float front = smoothstep(1.0 - cover - 0.35, 1.0 - cover + 0.02, n); // a wide halo round the cover
+    gHigh.r = clamp(smoothstep(0.5, 0.72, P.hi) * 0.9 + front * 0.35 * smoothstep(0.4, 0.55, P.hi2) + 0.8 * lightning + 0.55 * smoothstep(0.05, 0.6, sys.x), 0.0, 1.0);
+    gHigh.g = smoothstep(0.36, 0.64, P.hi2);
+    gHigh.b = clamp(smoothstep(0.55, 0.73, P.mid) * 0.9 + front * (1.0 - smoothstep(0.55, 0.9, cov)) * 0.35, 0.0, 1.0);
+    gHigh.a = smoothstep(0.42, 0.56, P.midKind);
 
     if (uWorld == 1 || uWorld == 2) {
         // Deserts: next to no water, so thin ice cloud at most (none where it is
         // hot), and dust. Regional storms, now and then one that swallows the planet.
-        float gust = fbm(q * 0.8 + w * 1.6 + vec3(3.0, 11.0, 31.0));
+        float gust = P.gust;
         // (They are placed by weather::dustStorms, and grow and settle; besides those, gusts lift some
         // here and there.)
         precip = 0.45 * smoothstep(0.6, 0.75, gust) * smoothstep(1.35, 1.0, al);
@@ -260,11 +341,9 @@ void main() {
     } else {
         float lat = asin(clamp(d.z, -1.0, 1.0));
         float sp = zonalSpeed(lat);
-        vec4 va = weather(normalize(rotZ(d, -sp * uFa * PERIOD)), uEpochA, 0);
-        high = gHigh * uWa;
-        vec4 vb = weather(normalize(rotZ(d, -sp * uFb * PERIOD)), uEpochB, 1);
-        v = va * uWa + vb * (1.0 - uWa);
-        high += gHigh * (1.0 - uWa);
+        Pattern A = pattern(normalize(rotZ(d, -sp * uFa * PERIOD)), uEpochA, 0), B = pattern(normalize(rotZ(d, -sp * uFb * PERIOD)), uEpochB, 1);
+        v = weather(d, blended(A, B, uWa));
+        high = gHigh;
         if (uHasRelief == 1) applyAir(d, v, high);
         else if (uWorld == 0) v.b = rainLaw(v, 15.0);
     }

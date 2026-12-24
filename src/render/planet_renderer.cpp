@@ -650,7 +650,7 @@ void PlanetRenderer::updateShadows(Renderer& r, const FrameView& v, PlanetGpu& p
         double rad = all ? whole : std::pow(2.0, std::ceil(std::log2(radius) * 2.0) / 2.0);
         dvec3 center = all ? dvec3(0.0) : n * (R + ground) + ahead * (rad * 0.5 * std::clamp(al, 0.0, 1.0));
         bool redraw = !cs.valid || cs.radius != rad || glm::length(center - cs.center) > rad * 0.15 ||
-                      glm::length(cs.sun - sunB) > (c == 0 ? 2e-4 : 6e-4) || frame_ - cs.frame > 240u ||
+                      glm::length(cs.sun - sunB) > (c == 0 ? 1.5e-4 : 2.5e-4) || frame_ - cs.frame > 240u ||
                       ((chunksGenerated > 0 || lastGenerated > 0) && frame_ - cs.frame > (1u << c));
         if (redraw) {
             bool keep = cs.valid && cs.radius == rad;
@@ -799,7 +799,7 @@ void PlanetRenderer::updateCloudShadow(PlanetGpu& pg, const Body& b, const dvec3
     for (int k = 0; k < 2; k++) {
         const CloudShadowMap& m = csMap_[k];
         double moved = glm::length(m.n - n) * b.radius + std::abs(simTime - m.time) * 15.0;
-        redraw[k] = !m.valid || frame_ - m.frame > (k == 0 ? 8u : 40u) || moved > (k == 0 ? 120.0 : 1500.0);
+        redraw[k] = !m.valid || frame_ - m.frame > (k == 0 ? 4u : 30u) || moved > (k == 0 ? 120.0 : 1500.0);
     }
     if (redraw[0] && redraw[1] && csMap_[0].valid && csMap_[1].valid) redraw[frame_ & 1] = false; // one a frame
     if (!redraw[0] && !redraw[1]) return;

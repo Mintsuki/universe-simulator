@@ -137,7 +137,10 @@ HighLayer highLayer(int k, vec3 pb, float t, float foot, int taps) {
         if (H.kind < 0.98 && amt > 0.02) {
             // Altostratus: thicker and thinner in banks, torn where there is little of it.
             float lost, banks = hcBanks(pBank + 9000.0, vec4(0.75, 0.7, 0.5, 0.4), 0.3, foot, lost), much = amt * smoothstep(0.1, 0.6, amt);
-            sheet = 0.88 * hcStep(0.3, 1.1, much * 0.95 + 0.14 + banks, lost);
+            sheet = 0.9 * hcStep(0.3, 1.3, much * 0.95 + 0.14 + banks, lost);
+            // (Never quite even: long folds, thicker and thinner, with the sun showing through.)
+            float folds = hcNoise(pBank * vec3(1.0, 1.0, 0.5), 43000.0, foot) * 0.5 + hcNoiseG(pBank * vec3(1.0, 1.0, 2.0), 86000.0, foot) * 0.6 + hcNoiseG(pBank, 10750.0, foot) * 0.3 - 0.7;
+            sheet *= clamp(0.72 + 1.5 * folds, 0.2, 1.0);
         }
         if (H.kind > 0.02 && amt > 0.02) {
             H.fill = altoFill(pBank, amt, foot);

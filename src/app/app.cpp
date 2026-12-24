@@ -3188,6 +3188,38 @@ void App::runScript() {
             cam_.pos = sys->bodyPos(i) + out * (b.radius * dist);
             lookAt(-out);
             attachToBody(i);
+        } else if (cmd == "lowview") {
+            // lowview <body> <k> <distance in radii> [tries]: over the k-th strongest low (from 5 on: tropical storms) by day
+            int i = -1, k = 0, tries = 48;
+            double dist = 1.5;
+            ss >> i >> k >> dist >> tries;
+            StarSystem* sys = world_->system.get();
+            if (!sys || i < 0 || i >= (int)sys->bodies.size() || !sys->bodies[i].atm.clouds || !isRocky(sys->bodies[i].type)) {
+                LOGW("lowview: body %d has no weather", i);
+                continue;
+            }
+            const Body& b = sys->bodies[i];
+            double ea, eb, wa, fa, fb;
+            weather::epochs(world_->simTime, ea, eb, wa, fa, fb);
+            weather::Cyclone all[weather::CYCLONES];
+            weather::cyclones(b, wa > 0.5 ? ea : eb, world_->simTime, all);
+            const int from = k >= 5 ? 5 : 0, to = k >= 5 ? weather::CYCLONES : 5;
+            std::sort(all + from, all + to, [](const weather::Cyclone& p, const weather::Cyclone& q) { return p.vmax > q.vmax; });
+            const weather::Cyclone& c = all[std::clamp(k, 0, weather::CYCLONES - 1)];
+            const double turn = weather::zonalOmega(b, std::asin(c.center.z)) * (wa > 0.5 ? fa : fb) * weather::PERIOD;
+            dvec3 dir(c.center.x * std::cos(turn) - c.center.y * std::sin(turn), c.center.x * std::sin(turn) + c.center.y * std::cos(turn), c.center.z), sun;
+            sys->irradiance(b.pos, &sun);
+            dvec3 out = b.orientation(world_->simTime) * dir;
+            if (glm::dot(out, sun) < 0.55 && tries > 0) {
+                world_->simTime += std::abs(b.rotPeriod) / 48.0;
+                script_.push_front("lowview " + std::to_string(i) + " " + std::to_string(k) + " " + std::to_string(dist) + " " + std::to_string(tries - 1));
+                scriptWait_ = 1;
+                break;
+            }
+            LOGI("lowview: lat %.1f lon %.1f, winds of %.0f m/s, strength %.2f", std::asin(dir.z) * 180.0 / PI, std::atan2(dir.y, dir.x) * 180.0 / PI, c.vmax, c.strength);
+            cam_.pos = sys->bodyPos(i) + out * (b.radius * dist);
+            lookAt(-out);
+            attachToBody(i);
         } else if (cmd == "listen") {
             // listen <file> [seconds]: take further lines from a file as soon as it is there (it is removed), again
             // and again, until none has come for so long

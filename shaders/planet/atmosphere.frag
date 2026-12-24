@@ -40,9 +40,9 @@ float cloudField(vec3 pb, float viewDist) {
     vec3 up = normalize(pb);
     vec4 W = cloudsAt(up, max(log2(viewDist * pxRad() / (uAtmR * 0.00153)), 0.0));
     float foot = viewDist * pxRad();
-    cloudBanks(up * uCloudR + uHighDrift, foot, W);
+    cloudBanks(up * uCloudR, uHighDrift, foot, W);
     vec2 k = farKind(W);
-    return k.x + k.y * 0.6 + (farShape(pb + uHighDrift + gWarp + up * cloudTop(k.y) * uCloudThick * 0.4, k.y, foot).x - 0.5) * 1.1;
+    return k.x + k.y * 0.6 + (farShape(pb + uHighDrift + gWarp + up * cloudTop(k.y) * uCloudThick * 0.4, k.y, foot).x - 0.5) * 0.5;
 }
 
 // How the cloud tops face the sun: below 1 in the shade of higher cloud towards
@@ -60,7 +60,9 @@ float cloudRelief(vec3 pw, float viewDist) {
     float rise = cloudField(pb + side / len * step1, viewDist) - h0;
     float rise2 = cloudField(pb + side / len * step1 * 3.0, viewDist * 2.0) - h0;
     float lowSun = 1.0 + 1.5 * (1.0 - clamp(mu, 0.0, 1.0));
-    return clamp(1.0 - (rise * 0.9 + max(rise2, 0.0) * 0.4) * lowSun, 0.3, 1.35);
+    // (Less and less with distance, or decks would look like embossed leather.)
+    float strong = mix(0.4, 1.0, cloudKept(viewDist * pxRad(), 0.0));
+    return clamp(1.0 - (rise * 0.9 + max(rise2, 0.0) * 0.4) * lowSun * strong, 0.3, 1.35);
 }
 
 vec3 cloudLight(vec3 pw, vec3 rd, float dens, float relief) {
@@ -100,6 +102,12 @@ vec4 flatCloud(vec3 pc, vec3 rd, float tc) {
     if (alpha <= 0.002) return vec4(0.0);
     vec3 cl = cloudLight(pc, rd, dens, uOpaqueDeck == 1 ? 1.0 : cloudRelief(pc, tc));
     vec3 pcb = transpose(uBodyRot) * pc;
+    if (uOpaqueDeck == 0 && dens > 0.4) {
+        // A deck is not of one thickness: folds and thinner places, brighter and greyer.
+        vec3 q = (pcb + uHighDrift + gWarp) * vec3(1.0, 1.0, 1.5);
+        float foot = tc * pxRad(), folds = hcNoise(q, 688000.0, foot) * 0.4 + hcNoiseG(q, 344000.0, foot) * 0.45 + hcNoise(q.yzx, 86000.0, foot) * 0.35 + hcNoiseG(q, 43000.0, foot) * 0.2 - 0.7;
+        cl *= mix(1.0, clamp(0.97 + 0.95 * folds, 0.72, 1.12), smoothstep(0.4, 0.9, dens));
+    }
     if (uOpaqueDeck == 1) {
         // Darker, yellower bands where something in the clouds soaks up violet.
         float m = cloudsAt(normalize(pcb), max(log2(tc * pxRad() / (uAtmR * 0.00153)), 0.0)).r;

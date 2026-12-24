@@ -45,7 +45,7 @@ vec4 weatherAt(vec3 dirB) {
     float lod = max(log2(gFoot / uWeatherTexelM), 0.0);
     vec4 W = textureLod(uWeather, dirB, lod);
     if (uWeatherMix > 0.0) W = mix(W, textureLod(uWeatherNext, dirB, lod), uWeatherMix);
-    cloudBanks(dirB * uCloudR + gWind, gFoot, W);
+    cloudBanks(dirB * uCloudR, gWind, gFoot, W);
     if (uOroOn == 1) W = oroWeather(W, oroAt(dirB));
     if (uStormOn == 1) {
         float w;
@@ -133,7 +133,7 @@ vec4 plainBody(vec3 pb, float r, vec4 W, float baseR) {
     else {
         if (hf > top * 1.25 + 0.02) return vec4(0.0);
         if (!gKeepVig) {
-            vec4 nv = textureLod(uCloudNoise, (pb / r * uCloudR + gWind + gWarp + uEvo[2]) / 43000.0 + 0.43, max(log2(gFoot / 336.0), 0.0));
+            vec4 nv = patterned(pb / r * uCloudR + gWind + gWarp + uEvo[2], 43000.0, vec3(0.43), max(log2(gFoot / 336.0), 0.0));
             gVig = mix(1.0, smoothstep(0.25, 0.72, nv.b * 0.55 + nv.a * 0.45), heapy);
         }
         top *= mix(1.0, 0.6 + 0.6 * gVig, heapy);
@@ -146,7 +146,7 @@ vec4 plainBody(vec3 pb, float r, vec4 W, float baseR) {
     float sheet = 1.0 - smoothstep(0.2, 0.36, type);
     if (hf > top * (1.0 + 0.45 * sheet) + 0.02 && tower <= 0.0) return vec4(0.0);
     vec3 pn = pb + gWind + gWarp + pb / r * alt * 1.3;
-    vec4 n = textureLod(uCloudNoise, (pn + uEvo[0]) / 16000.0, max(log2(gFoot / 125.0), 0.0));
+    vec4 n = sized(pn + uEvo[0], 16000.0, vec3(0.0), 125.0, gFoot, smallHeaps(type));
     if (sheet > 0.0) top *= 1.0 + sheet * clamp((n.g * 0.5 + n.b * 0.3 + n.a * 0.2 - 0.5) * 1.8, -0.5, 0.45);
     float prof = smoothstep(0.0, 0.018 + 0.012 * type, hf) * (1.0 - smoothstep(top * mix(0.5, 0.8, type), top, hf));
     // Perlin-Worley: value fbm carved by Worley fbm; roughly uniform over 0..1,
@@ -154,7 +154,7 @@ vec4 plainBody(vec3 pb, float r, vec4 W, float baseR) {
     // Two incommensurate tilings (16 and 43 km) so the repetition never lines up.
     // Compressed vertically: billows stack up the sides of a cloud instead of
     // being drawn out into walls.
-    vec4 n2 = textureLod(uCloudNoise, (pn + uEvo[1]) / 43000.0 + vec3(0.37, 0.71, 0.13), max(log2(gFoot / 336.0), 0.0));
+    vec4 n2 = sized(pn + uEvo[1], 43000.0, vec3(0.37, 0.71, 0.13), 336.0, gFoot, smallHeaps(type));
     float wfbm = n.g * mix(0.625, 0.5, heapy) + n.b * mix(0.25, 0.29, heapy) + n.a * mix(0.125, 0.21, heapy);
     float shape = clamp(n.r * wfbm * 2.0, 0.0, 1.0);
     float shape2 = clamp(n2.r * (n2.g * 0.625 + n2.b * 0.25 + n2.a * 0.125) * 2.0, 0.0, 1.0);
@@ -165,7 +165,7 @@ vec4 plainBody(vec3 pb, float r, vec4 W, float baseR) {
     // Stratocumulus: the sheet breaks up into rounded cells a couple of km across.
     float sc = smoothstep(0.06, 0.14, type) * (1.0 - smoothstep(0.3, 0.42, type));
     if (sc > 0.0) {
-        float cells = textureLod(uCloudNoise, (pn + uEvo[1]) / 8000.0 + 0.19, max(log2(gFoot / 62.0), 0.0)).g;
+        float cells = patterned(pn + uEvo[1], 8000.0, vec3(0.19), max(log2(gFoot / 62.0), 0.0)).g;
         shape = mix(shape, clamp(shape * 0.45 + cells * 0.75 - 0.1, 0.0, 1.0), sc);
     }
     float base = shape * prof;

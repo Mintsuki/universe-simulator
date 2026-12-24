@@ -21,12 +21,12 @@ vec2 farKind(vec4 W) { return vec2(cloudClosed(min(W.r + 0.12 * smoothstep(0.75,
 
 // The patterns repeat every 43 km: by the time that is a few dozen pixels they have to be gone, or
 // they show as a mesh. Others as coarse, which repeat much farther apart, take over.
-float cloudKept(float foot) { return 1.0 - smoothstep(700.0, 2600.0, foot); }
+float cloudKept(float foot, float type) { return 1.0 - smoothstep(350.0, 1700.0, foot * (1.0 + smallHeaps(type))); }
 
 // The body of the clouds, as in plainCloud(); pn: place in the pattern. In y: how much of its ups
 // and downs (their standard deviation) a pixel of foot metres blurs away.
 vec2 farShape(vec3 pn, float type, float foot) {
-    float kept = cloudKept(foot);
+    float kept = cloudKept(foot, type), size = 1.0 + smallHeaps(type);
     vec2 coarse = vec2(0.52, 0.2);
     if (kept < 1.0) {
         const vec3 w = vec3(0.8, 0.9, 0.6);
@@ -35,22 +35,22 @@ vec2 farShape(vec3 pn, float type, float foot) {
         if (kept <= 0.0) return coarse;
     }
     float heapy = smoothstep(0.2, 0.36, type), sheet = 1.0 - heapy;
-    vec4 n = textureLod(uCloudNoise, (pn + uEvo[0]) / 16000.0, max(log2(foot / 125.0), 0.0));
-    vec4 n2 = textureLod(uCloudNoise, (pn + uEvo[1]) / 43000.0 + vec3(0.37, 0.71, 0.13), max(log2(foot / 336.0), 0.0));
+    vec4 n = sized(pn + uEvo[0], 16000.0, vec3(0.0), 125.0, foot, smallHeaps(type));
+    vec4 n2 = sized(pn + uEvo[1], 43000.0, vec3(0.37, 0.71, 0.13), 336.0, foot, smallHeaps(type));
     float w = n.g * mix(0.625, 0.5, heapy) + n.b * mix(0.25, 0.29, heapy) + n.a * mix(0.125, 0.21, heapy);
     float s = clamp(clamp(n.r * w * 2.0, 0.0, 1.0) * 0.6 + clamp(n2.r * (n2.g * 0.625 + n2.b * 0.25 + n2.a * 0.125) * 2.0, 0.0, 1.0) * 0.55 - 0.08, 0.0, mix(1.0, 1.4, sheet));
     float sc = smoothstep(0.06, 0.14, type) * (1.0 - smoothstep(0.3, 0.42, type));
     if (sc > 0.0) {
-        float cells = textureLod(uCloudNoise, (pn + uEvo[1]) / 8000.0 + 0.19, max(log2(foot / 62.0), 0.0)).g;
+        float cells = patterned(pn + uEvo[1], 8000.0, vec3(0.19), max(log2(foot / 62.0), 0.0)).g;
         s = mix(s, clamp(s * 0.45 + cells * 0.75 - 0.1, 0.0, 1.0), sc);
     }
-    return mix(coarse, vec2(s, mix(0.228 * (1.0 - exp(-foot / 2300.0)), 0.199 * (1.0 - exp(-foot / 650.0)), sc)), kept);
+    return mix(coarse, vec2(s, mix(0.228 * (1.0 - exp(-foot * size / 2300.0)), 0.199 * (1.0 - exp(-foot / 650.0)), sc)), kept);
 }
 
 // How much the clouds hide where a ray (rdB) crosses their layer at pb; base: radius of their
 // undersides there. Body frame.
 float farClouds(vec3 pb, vec3 rdB, float base, vec4 W, float foot) {
-    cloudBanks(normalize(pb) * uCloudR + uHighDrift, foot, W);
+    cloudBanks(normalize(pb) * uCloudR, uHighDrift, foot, W);
     vec2 k = farKind(W);
     float cov = k.x, type = k.y;
     if (cov < 0.03) return 0.0;
@@ -59,7 +59,7 @@ float farClouds(vec3 pb, vec3 rdB, float base, vec4 W, float foot) {
     vec3 up = pb / r;
     float vig = 1.0;
     if (heapy > 0.0) {
-        vec4 nv = textureLod(uCloudNoise, (up * uCloudR + uHighDrift + gWarp + uEvo[2]) / 43000.0 + 0.43, max(log2(foot / 336.0), 0.0));
+        vec4 nv = patterned(up * uCloudR + uHighDrift + gWarp + uEvo[2], 43000.0, vec3(0.43), max(log2(foot / 336.0), 0.0));
         vig = mix(1.0, smoothstep(0.25, 0.72, nv.b * 0.55 + nv.a * 0.45), heapy);
     }
     float mu = dot(rdB, up);
@@ -77,5 +77,7 @@ float farClouds(vec3 pb, vec3 rdB, float base, vec4 W, float foot) {
     // (The higher of two places is higher than either, on average, once they are told apart no more.)
     s += 0.5 * blur * clamp(top * 5.4e-4 * (1.0 + sc), 0.0, 1.0);
     float soft = sqrt(0.0104 * span * span + blur * blur + 0.0144 * cov * cov * heapy * lost * lost);
+    // (From far out an edge is no line: the small stuff around it blurs it.)
+    soft *= 1.0 + 0.8 * (1.0 - cloudKept(foot, type));
     return smoothstep(-1.0, 1.0, (s - (1.0 - c + (edge + 0.05) * span)) / (soft * 1.9));
 }

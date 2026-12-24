@@ -66,18 +66,25 @@ void hazeStep(vec3 ro, vec3 rd, float t, float dt, vec3 sunBs, vec3 rdB, float c
     // Cloud overhead (towards the sun) shades the air under it and replaces the
     // sunlight there with grey: overcast is not blue, and gaps let beams through.
     // (Every other step: it changes slowly along the ray.)
-    if (r >= uCloudR) lit = 1.0;
+    // (A step may reach through their bases: as much of it is shaded as lies below. All or nothing
+    // would draw rings on the sea far below, one for every slice of the grid.)
+    float deep = max(dt * abs(dot(p / r, rd)), 1.0), below = clamp((uCloudR - r) / deep + 0.5, 0.0, 1.0);
+    if (below <= 0.0) lit = 1.0;
     else if (fresh && uHasClouds == 1 && uOpaqueDeck == 0) {
-        vec2 cs = cloudShadowTap(pbs, sunBs, uCloudR, uCloudThick, false);
+        vec2 cs = cloudShadowTap(pbs * min(1.0, (uCloudR - 200.0) / r), sunBs, uCloudR, uCloudThick, false);
         lit = 0.06 + 0.94 * cs.x;
         if (cs.y < 1.0) { // beyond the maps: from the weather map
-            vec3 pcs = p + uSunDir * ((uCloudR - r) / max(mu, 0.15));
+            vec3 pcs = p + uSunDir * (max(uCloudR - r, 0.0) / max(mu, 0.15));
             float hides = cloudHides(cloudsAt(transpose(uBodyRot) * pcs, max(log2(t * pxRad() / (uAtmR * 0.00153)), 0.0)));
             lit = mix(1.0 - 0.92 * hides, lit, cs.y);
         }
     }
+    float sunny = mix(1.0, lit, below);
     // Mountains cast their shadows through the haze, moons on all the air.
-    if (fresh) open = terrainShadowAir(rdB * t, t * uHazeSoft);
+    // (A place under the sea stands for the air right above it. Shaded by the ground itself, it would
+    // darken what is looked up between it and the slice before: rings on the water.)
+    float tl = r < uAtmR + 60.0 ? t - (uAtmR + 60.0 - r) / max(-dot(p / r, rd), 0.05) : t;
+    if (fresh) open = tl > 0.0 ? terrainShadowAir(rdB * tl, t * uHazeSoft) : 1.0;
     vec3 ecl = vec3(1.0);
     if (uOccCount > 0) ecl = eclipse(pbs, sunBs);
     // Direct light scattered once, plus light arriving from the whole sky (it
@@ -85,8 +92,8 @@ void hazeStep(vec3 ro, vec3 rd, float t, float dt, vec3 sunBs, vec3 rdB, float c
     vec3 Tj = Ts;
     if (mu <= 0.02) Tj = transmittanceToTop(r, 0.02);
     vec3 J = skyAmbientT(Tj, mu);
-    J = mix(vec3(dot(J, vec3(0.3, 0.5, 0.2))) * 0.8, J * 0.35, lit);
-    scat = ((uBetaR * dR * pR + uBetaM * dM * pM) * Ts * lit * open + (uBetaR * dR + uBetaM * dM) * J) * max(ecl, vec3(0.003));
+    J = mix(vec3(dot(J, vec3(0.3, 0.5, 0.2))) * 0.8, J * 0.35, sunny);
+    scat = ((uBetaR * dR * pR + uBetaM * dM * pM) * Ts * sunny * open + (uBetaR * dR + uBetaM * dM) * J) * max(ecl, vec3(0.003));
     if (uFlashCount + uBoltCount > 0) {
         // Lightning. (The clouds keep that of a bolt below them from most of the sky above.)
         float under = r < uCloudR + 1500.0 ? 1.0 : 1.0 - 0.85 * smoothstep(0.1, 0.7, cloudsAt(pbs / r, 2.0).r);

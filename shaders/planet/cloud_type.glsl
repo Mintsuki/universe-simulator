@@ -11,7 +11,7 @@ float cloudTop(float type) {
 }
 
 // Where the map says overcast the gaps close (heaps alone would leave a third of the sky free).
-float cloudClosed(float cov) { return cov + 0.3 * smoothstep(0.7, 1.0, cov); }
+float cloudClosed(float cov) { return cov + 0.3 * smoothstep(0.7, 1.0, cov) + 0.25 * smoothstep(0.92, 1.0, cov); }
 
 // The part of the sky that clouds of some cover and type hide, on average (measured from
 // cloud_shape.glsl).
@@ -19,6 +19,10 @@ float cloudHides(vec4 W) {
     float t = min(W.g, 0.72), sc = 1.0 - abs(t - 0.2) / 0.17;
     return min((0.62 + 0.2 * max(sc, 0.0)) * pow(cloudClosed(clamp(W.r, 0.0, 1.0)), mix(1.7, 1.1, smoothstep(0.2, 0.6, t))), 0.97);
 }
+
+// Ordinary cumuli are one or two km across, drawn from the patterns at half the size; sheets and
+// the wide towers from the full ones. How much of the small ones for a type:
+float smallHeaps(float type) { return smoothstep(0.22, 0.34, type) * (1.0 - smoothstep(0.55, 0.72, type)); }
 
 // How far the clouds are volumes, 1 to 0, along a ray that goes down (0: level, 1: straight down)
 // from the camera: from there on they are a sheet (cloud_far.glsl). From above one sees little of

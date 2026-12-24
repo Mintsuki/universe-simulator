@@ -452,7 +452,14 @@ void main() {
         } else if (uLiquid == 1 && cls < -0.3) {
             base = mix(base, vec3(0.05, 0.05, 0.025), smoothstep(0.3, 0.8, -cls) * 0.7); // tea-coloured marsh pools
         }
-        float ice = (uLiquid == 1 || uLiquid == 2) ? smoothstep(-1.0, -4.0, tS) : 0.0;
+        // Sea ice: bays and tongues along its edge, then broken floes. (The temperature alone would draw
+        // it with compasses.)
+        float tIce = tS;
+        if ((uLiquid == 1 || uLiquid == 2) && abs(tS + 2.5) < 7.0) {
+            float drift = (tn(posAbs, 9.0e5) - 0.5) * 7.0 + (tn(posAbs + 3.0e4, 2.3e5) - 0.5) * 5.0 + (tn(posAbs, 5.0e4) - 0.5) * 2.0 + (tn(posAbs, 9.0e3) - 0.5) * 0.8;
+            tIce += drift * smoothstep(7.0, 3.5, abs(tS + 2.5));
+        }
+        float ice = (uLiquid == 1 || uLiquid == 2) ? smoothstep(-1.4, -3.6, tIce) : 0.0;
         if (uLiquid == 3) {
             // Molten rock: rafts of dark crust, glowing in the gaps between them and
             // where the convection below keeps the surface open.
