@@ -17,10 +17,16 @@ ceiling of the weather, opens into an anvil, rains, and falls apart.*
 | ![The same hills through the seasons](docs/seasons.gif) The same hills through a year | ![Fog in the valleys at dawn](docs/fog.jpg) Fog in the valleys at dawn |
 | ![Lightning at night](docs/lightning.jpg) Lightning lights its storm, the sea and the air | ![Cumulus over the sea](docs/clouds.jpg) Cumulus over the sea, tufts of altocumulus above |
 | ![The home planet from space](docs/planet.jpg) The home planet | ![Mountains in autumn](docs/autumn.jpg) Autumn in the lee of a mountain range |
-| ![A black hole and its accretion disk](docs/blackhole.jpg) A black hole bends the light of its own disk | ![A gas giant with rings](docs/giant.jpg) A ringed giant with cyclones round its pole |
+| ![A black hole and its accretion disk](docs/blackhole.jpg) A black hole bends the light of its own disk | ![A gas giant with rings](docs/giant.jpg) A ringed giant, its bands torn up by their jets |
 | ![A spiral galaxy](docs/galaxy.jpg) A spiral galaxy | ![A river delta](docs/delta.jpg) A river ends in a bird's-foot delta |
 | ![A comet with its dust and ion tails](docs/comet.jpg) A comet near its star: dust, ions, and a green coma | ![A cratered asteroid](docs/asteroid.jpg) An asteroid 330 km across |
+| ![Cyclones round the pole of a gas giant](docs/poles.jpg) Cyclones crowd round the pole of the same giant | ![Between the cloud decks of a gas giant](docs/giantdeep.jpg) In its sky, between the upper clouds and the lower ones |
 | ![Methane rain](docs/methane.jpg) Methane rain on a hydrocarbon world | ![A cold desert world](docs/desert.jpg) A cold desert world with seasonal frost |
+
+![A thunderstorm in the sky of a gas giant](docs/giantstorm.gif)
+
+*Six hours in the sky of a ringed giant: thunderstorms a hundred kilometres high well up
+from the depths, spread out under the calm air above, and fall apart.*
 
 ![A great storm on a ringed giant](docs/outbreak.jpg)
 

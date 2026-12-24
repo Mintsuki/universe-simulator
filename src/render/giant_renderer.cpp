@@ -354,7 +354,8 @@ void GiantRenderer::render(Renderer& r, const FrameView& v, const StarSystem& sy
     q.set("uBlock", block);
     const dmat3 toPrev = prev_.bodyRot * glm::transpose(bodyRot);
     const dvec3 shift = prev_.centerRel - toPrev * centerRel + prev_.bodyRot * (drift * 1000.0);
-    const bool jumped = glm::length(shift) > 0.4 * std::max(alt + 2.0 * unit, unit); // (somewhere else altogether)
+    const bool jumped = glm::length(shift) > 0.4 * std::max(alt + 2.0 * unit, unit) || (std::abs(passed) > 300.0 && std::abs(passed_) < 300.0); // (somewhere else altogether, or some time)
+    passed_ = passed;
     q.set("uHistory", !jumped && prev_.body == b.id && prev_.frame + 1 == frame_ && !leap && !getenv("NO_CLOUD_TAA") ? 1 : 0);
     q.set("uPrevViewProj", prev_.viewProj);
     q.set("uToPrev", mat3(toPrev));

@@ -31,7 +31,7 @@ private:
     uint64_t body_ = 0;
     int w_ = 0, h_ = 0, cur_ = 0, turn_ = 0, leaps_ = 0;
     uint32_t frame_ = 0;
-    double time_ = 0, wall_ = 0;
+    double time_ = 0, wall_ = 0, passed_ = 0;
     dvec3 pattern_{0.0}, evo_[3]{};
     std::vector<giants::Cell> cells_;
     std::vector<Flash> flashes_;
