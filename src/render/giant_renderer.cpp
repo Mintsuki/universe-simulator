@@ -306,6 +306,7 @@ void GiantRenderer::render(Renderer& r, const FrameView& v, const StarSystem& sy
     s.set("uSub", sub);
     s.set("uBlock", block);
     s.set("uJitter", (float)glm::fract((double)(frame_ % 4096) * 0.61803399));
+    s.set("uFast", std::abs(passed) > 3.0 ? 1 : 0);
     s.set("uPxAngle", (float)pxAngle);
     s.set("uH0", (float)(alt * 0.001));
     s.set("uUp", vec3(up));

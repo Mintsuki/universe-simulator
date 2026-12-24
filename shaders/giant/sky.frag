@@ -12,6 +12,7 @@ layout(location = 2) out vec4 outGlow;  // light of lightning, opacity
 uniform ivec2 uSub;
 uniform int uBlock;
 uniform float uJitter, uPxAngle;
+uniform bool uFast;          // the clouds change so quickly that the pictures before are soon out of date
 uniform float uH0;           // height of the camera (km)
 uniform vec3 uUp, uSunDir;   // world
 uniform mat3 uToBody;
@@ -76,7 +77,7 @@ void main() {
     if (air.y <= 0.0 || air.y < air.x) return;
     float tIn = max(air.x, 0.0), tEnd = air.y;
     bool under = uH0 < (DEEP - 0.35) * uU;
-    if (deep.x > 0.0 && deep.x < 1e8) tEnd = min(tEnd, deep.x);
+    if (!under && deep.x > 0.0 && deep.x < 1e8) tEnd = min(tEnd, deep.x);
     // Far off the clouds are a sheet with the maps for its face: the volumes would be smaller than the steps.
     float far = 95.0 * uU * (0.75 + 0.35 * fract(jitter * 5.31));
     bool sheet = uH0 > 0.0 && top.x > far && top.x < 1e8;
@@ -84,7 +85,6 @@ void main() {
     if (uH0 > ROOF * uU && (roof.x <= 0.0 || roof.x > 1e8)) tCloud = 1e9;
     if (sheet) tCloud = top.x, tOut = top.x;
     if (tCloud > tEnd) tCloud = tEnd;
-    if (under) tCloud = tOut = 0.0;
     // Down to where the clouds begin.
     for (int i = 0; i < 8; i++) {
         float a = float(i) / 8.0, b = float(i + 1) / 8.0;
@@ -93,7 +93,7 @@ void main() {
     float t = max(tCloud, tIn), clear = 1.0;
     bool empty = true;
     int walk = 0;
-    if (!sheet && !under)
+    if (!sheet)
         for (int i = 0; i < 120 && t < tOut; i++) {
             vec3 pB = uCamB + rdB * t;
             float h = heightAt(uH0, mu, t), hh = h / uU, r = uR + h, sink = (uH0 + uR) * mu + t; // (r times how steeply it climbs)
@@ -102,22 +102,32 @@ void main() {
             float foot = max(t * uPxAngle * 1.3, 0.001), late = 1.0 + 0.08 * max(float(i) - 75.0, 0.0);
             float roofHere = P.tower > 0.02 ? 1.85 : P.anvil > 0.02 ? 1.7 : max(P.lift, 0.0) * 0.75 + 0.75;
             gVert = pB / r;
-            float dt = clamp(t * 0.011, 0.12 * uCell, 7.0 * uCell) * late;
+            float dt = clamp(t * 0.011, 0.12 * uCell, max(7.0 * uCell, t * 0.008)) * late;
             float shade = mix(1.0, 0.14, smoothstep(0.35, 0.95, P.cover) * smoothstep(-0.1, -0.9, hh));
-            // The lower deck: rolling brown cloud.
-            if (hh < DEEP + 0.45) {
-                vec4 n = cn(pB + uPat - uCamB + uEvo[1] + 190.0, 344.0, foot), n2 = cn(pB + uPat - uCamB + uEvo[0], 64.0, foot);
-                float roll = DEEP + 0.42 * (n.g * 0.6 + n.b * 0.4) - 0.18 + 0.1 * (n2.g - 0.5);
-                if (hh < roll) {
-                    vec4 m = cn(pB + uSunB * 9.0 * uCell + uPat - uCamB + uEvo[1] + 190.0, 344.0, foot);
-                    float muS = dot(pB / r, uSunB), face = clamp(1.0 + 2.6 * ((n.g * 0.6 + n.b * 0.4) - (m.g * 0.6 + m.b * 0.4)) + 0.7 * (n2.g - 0.5), 0.45, 1.5);
-                    vec3 S = deepTint(P) * (sunDown(h, muS) * shade * max(muS * 0.8 + 0.2, 0.0) * 0.27 * face + skyLight(-uGasH, muS) * 0.45 + uRingShine * shade * 0.2);
-                    L += T * S;
-                    float o = dot(T, vec3(0.3333));
+            // The lower deck: rolling brown cloud, thicker and darker the deeper one sinks into it.
+            float over = 9.0; // how far above it (uU)
+            if (hh < DEEP + 0.6) {
+                vec3 p = pB + uPat - uCamB;
+                vec4 n = cn(p + uEvo[1] + 190.0, 344.0, foot), n2 = cn(p + uEvo[0], 64.0, foot), n3 = cn(p + uEvo[2], 24.0, foot);
+                float roll = DEEP + 0.42 * (n.g * 0.6 + n.b * 0.4) - 0.18 + 0.2 * (n2.g * 0.6 + n2.b * 0.4 - 0.5), knobs = n3.g * 0.55 + n3.b * 0.3 + n3.a * 0.15;
+                if (foot < 0.4 * uCell) { vec4 n4 = cn(p + uEvo[2], 6.0, foot); knobs = mix(knobs, n4.g * 0.6 + n4.b * 0.4, 0.3 * smoothstep(0.4 * uCell, 0.1 * uCell, foot)); }
+                over = hh - roll - 0.13 * (knobs - 0.5);
+                if (over < 0.0) {
+                    vec4 m = cn(p + uSunB * 9.0 * uCell + uEvo[1] + 190.0, 344.0, foot);
+                    float muS = dot(pB / r, uSunB), face = clamp(1.0 + 2.6 * ((n.g * 0.6 + n.b * 0.4) - (m.g * 0.6 + m.b * 0.4)) + 0.7 * (n2.g - 0.5) + 1.1 * (knobs - 0.5), 0.35, 1.6);
+                    vec3 S = deepTint(P) * (sunDown(h, muS) * shade * max(muS * 0.8 + 0.2, 0.0) * 0.27 * face * exp(over * 2.6) + (skyLight(-uGasH, muS) * 0.45 + uRingShine * shade * 0.2) * (0.6 + 0.4 * face) * exp(over * 1.5));
+                    float st = exp(-0.75 / uCell * smoothstep(0.0, -0.07, over) * dt), o = dot(T, vec3(0.3333)) * (1.0 - st);
+                    L += T * S * (1.0 - st);
                     wsum += o;
                     tsum += o * t;
-                    T = vec3(0.0);
-                    break;
+                    T *= st;
+                    if (max(T.r, max(T.g, T.b)) < 0.02) {
+                        L /= 1.0 - dot(T, vec3(0.3333));
+                        T = vec3(0.0);
+                        break;
+                    }
+                    t += dt * (0.8 + 0.4 * fract(jitter + float(i) * 0.618034));
+                    continue;
                 }
             }
             gBody = 0.0;
@@ -127,7 +137,8 @@ void main() {
                 if (gBody > 0.02) walk = 4; // (in a gap between billows)
                 float free = max(dt * 2.6, min(4.0 * uCell, 0.15 * t + 0.5 * uCell)), stride = walk > 0 ? dt : free; // (clouds are at least so big)
                 if (hh > roofHere) stride = sink < 0.0 ? max((hh - roofHere) * uU / max(-sink, 0.02) * 0.8, dt) : dt * 6.0;
-                else if (hh < BASE) stride = sink > 0.0 ? max((BASE - hh) * uU / max(sink, 0.02) * 0.9, dt) : max(min((hh - DEEP) * uU / max(-sink, 0.02) * 0.3, dt * 6.0), dt);
+                else if (over < 5.0) stride = max(min(free, over * uU / max(-sink, 0.15) * 0.7), dt);
+                else if (hh < BASE) stride = sink > 0.0 ? max((BASE - hh) * uU / max(sink, 0.02) * 0.9, dt) : max(min((hh - DEEP - 0.5) * uU / max(-sink, 0.02), dt * 6.0), dt);
                 stride = min(stride, max(P.away, walk > 0 ? dt : free)); // (not past a storm)
                 walk = max(walk - 1, 0);
                 float s1 = min(stride * (0.75 + 0.5 * fract(jitter + float(i) * 0.618034)), tOut - t + 0.01);
@@ -213,25 +224,25 @@ void main() {
         wsum += 1.0;
         tsum += top.x;
         T = vec3(0.0);
-    } else if (under) {
-        // Inside the lower deck: nothing but its murk.
-        Place P = placeAt(uCamB);
-        float muS = dot(normalize(uCamB), uSunB);
-        L = deepTint(P) * skyLight(-uGasH, muS) * 0.3 * exp((uH0 / uU - DEEP) * 1.6) * (1.0 + 0.4 * mu);
-        T = vec3(0.0);
     } else if (max(T.r, T.b) > 0.0 && t < tEnd) {
-        // Out through the top (or down the last bit).
+        vec2 floor_ = crossing(uH0, mu, DEEP * uU);
+        if (!under && floor_.x > t && floor_.x < 1e8) {
+            // (Its steps ran out above the lower deck.)
+            vec3 pB = uCamB + rdB * floor_.x;
+            Place P = placeAt(pB);
+            float muS = dot(normalize(pB), uSunB), h = DEEP * uU, shade = mix(1.0, 0.14, smoothstep(0.35, 0.95, P.cover));
+            gas(t, floor_.x, mu, rdB, shade);
+            L += T * deepTint(P) * (sunDown(h, muS) * shade * max(muS * 0.8 + 0.2, 0.0) * 0.27 + skyLight(-uGasH, muS) * 0.45 + uRingShine * shade * 0.2);
+            T = vec3(0.0);
+            t = tEnd;
+        }
+        // Out through the top.
         for (int i = 0; i < 4; i++) {
             float a = float(i) / 4.0, b = float(i + 1) / 4.0;
             gas(mix(t, tEnd, a * a), mix(t, tEnd, b * b), mu, rdB, 1.0);
         }
-        if (tEnd < air.y - 1.0) { // (its steps ran out above the lower deck)
-            Place P = placeAt(uCamB + rdB * tEnd);
-            L += T * deepTint(P) * 0.02 * smoothstep(-0.1, 0.2, dot(normalize(uCamB), uSunB));
-            T = vec3(0.0);
-        }
     }
     outCloud = vec4(max(L, vec3(0.0)), dot(T, vec3(0.3333)));
-    if (wsum > 1e-3) outDist = tsum / wsum * 1000.0;
+    if (wsum > 1e-3) outDist = tsum / wsum * (uFast ? -1000.0 : 1000.0); // (see planet/cloud_resolve.frag)
     outGlow = vec4(min(G, vec3(1e3)), 1.0 - outCloud.a);
 }
