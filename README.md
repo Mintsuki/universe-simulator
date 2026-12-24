@@ -397,7 +397,8 @@ riverend I KIND RANK ALT PITCH [BACK]
           (KIND: estuary, delta, birdsfoot, cuspate, tidal, lakedelta, saltlake,
            saltpan, inland, dry, sinkhole; largest first, in daylight if any)
 fly X Y Z FRAMES          (hold movement keys: x right, y up, z back)
-advance SECONDS           (jump ahead in time)
+advance SECONDS           (jump ahead in time)          time SECONDS   (go to that moment)
+speed FACTOR              (how fast one flies, like turning the wheel; 1 at first)
 ready I                   (wait until the maps of a nearby planet are made)
 lowsun I ELEV ALT PITCH HEADING                     shadows 0..3
 cloudview I KIND DIST ALT PITCH
@@ -451,6 +452,10 @@ validate I                (is the terrain on screen the same as the CPU computes
 groundmap I LAT LON KM FILE.png                     (the ground there from above; explains its
                            sharpest jumps in the log)
 ```
+
+`clouddrift I` logs how far the patterns of a planet's clouds have drifted by now, and
+with those 33 numbers after it sets them: with `time` and `bodyframe` one gets the very
+same clouds again.
 
 `shot` writes PNG, or uncompressed PPM when the name ends in `.ppm` (handy for
 diffing consecutive frames). `bodyframe` places the camera at an exact position

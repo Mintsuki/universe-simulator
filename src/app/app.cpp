@@ -1774,6 +1774,13 @@ void App::runScript() {
             double t;
             ss >> t;
             world_->simTime += t;
+        } else if (cmd == "time") {
+            // time <seconds since the start>: go to that moment
+            ss >> world_->simTime;
+        } else if (cmd == "speed") {
+            // speed <factor>: like turning the wheel, 1 at first
+            ss >> speedMul_;
+            speedMul_ = std::clamp(speedMul_, 1e-4, 1e8);
         } else if (cmd == "fov") {
             double f;
             ss >> f;
@@ -1838,6 +1845,22 @@ void App::runScript() {
                 cam_.vel = dvec3(0);
                 attachToBody(i);
             }
+        } else if (cmd == "clouddrift") {
+            // clouddrift <body> [33 numbers]: how far the patterns of its clouds have drifted: log it, or set it, to have
+            // the very same clouds again (with `bodyframe` and `advance`)
+            int i = -1;
+            ss >> i;
+            if (!world_->system || i < 0 || i >= (int)world_->system->bodies.size()) continue;
+            const std::vector<dvec3*> all = systemRenderer_->planets()->cloudDrift(world_->system->bodies[i]);
+            std::string now;
+            for (dvec3* v : all) {
+                dvec3 to;
+                if (ss >> to.x >> to.y >> to.z) *v = to;
+                char buf[96];
+                snprintf(buf, sizeof buf, " %.3f %.3f %.3f", v->x, v->y, v->z);
+                now += buf;
+            }
+            LOGI("clouddrift %d%s", i, now.c_str());
         } else if (cmd == "surface") {
             // surface <index> <altitude m> <lat> <lon> <pitch deg>: stand above terrain looking at the horizon
             int i;
@@ -2441,6 +2464,15 @@ void App::runScript() {
             LOGI("state: system view %s, map %s, help %s, labels %d, %s, going there %d, warp %g%s, keyboard %s", systemMap_.visible ? "open" : "closed", map_.visible ? "open" : "closed", showHelp_ ? "open" : "closed", showLabels_,
                  body ? ("selected " + world_->system->bodies[world_->system->findById(sel_.id)].name).c_str() : sel_.kind == Selection::None ? "nothing selected" : "something else selected", travel_.active, world_->timeWarp,
                  world_->paused ? " paused" : "", ImGui::GetIO().WantCaptureKeyboard ? "wanted by the panels" : "free");
+            if (world_->system && camFrameId_) {
+                const int bi = world_->system->findById(camFrameId_);
+                dvec3 sun;
+                if (bi >= 0 && world_->system->irradiance(world_->system->bodies[bi].pos, &sun) > 0.0) {
+                    const dvec3 up = glm::normalize(cam_.pos - world_->system->bodyPos(bi)), v = glm::inverse(cam_.orient) * sun, f = cam_.orient * dvec3(0, 0, -1);
+                    LOGI("state: looking %.1f deg up, sun %.1f deg high, %.1f deg to the right and %.1f up in the view", std::asin(glm::dot(f, up)) * 180.0 / PI, std::asin(glm::dot(sun, up)) * 180.0 / PI,
+                         std::atan2(v.x, -v.z) * 180.0 / PI, std::asin(v.y) * 180.0 / PI);
+                }
+            }
         } else if (cmd == "noon") {
             // noon <body> <lat> <lon>: move time on to when the sun stands highest there
             int i;

@@ -55,38 +55,92 @@ float hg(float c, float g) {
 uniform sampler3D uField;             // see cloud_grid.comp
 uniform sampler2DArray uFieldColumn;
 uniform sampler3D uFieldLight;        // see cloud_light.comp
+uniform sampler2DArray uFieldReach;   // see cloud_reach.comp
 
 vec4 gColumn = vec4(0.0); // of the last place looked at: base above uCloudR, type, rain, how high the clouds reach
 float gAlt = 0.0;         // its height above the base
+float gT = 0.0;           // how far from the camera we are: this decides which box to use
+float gNear = 1.0;        // rain takes one box or the other, by chance
 
-vec4 columnAt(vec3 dirB, out int box, out vec2 q) {
-    for (box = 0; box < FIELD_BOXES; box++)
-        if (fieldPlace(box, dirB, uCloudR, q)) return textureLod(uFieldColumn, vec3(q * 0.5 + 0.5, float(box)), 0.0);
-    return vec4(0.0);
+// Weather of a column (for rain); false: outside of all boxes.
+bool columnAt(vec3 dirB, out int box, out vec2 q, out vec4 C) {
+    float next;
+    box = fieldBox(gT, next);
+    if (next > gNear) box++;
+    C = vec4(0.0);
+    if (!fieldPlace(box, dirB, uCloudR, q)) return false;
+    C = textureLod(uFieldColumn, vec3(q * 0.5 + 0.5, float(box)), 0.0);
+    return true;
+}
+
+// The clouds in one box: weather of the column, height above its base, body.
+bool bodyIn(int box, vec3 dirB, float r, out vec4 C, out float alt, out vec4 B) {
+    vec2 q;
+    B = C = vec4(0.0);
+    alt = 0.0;
+    if (!fieldPlace(box, dirB, uCloudR, q)) return false;
+    C = textureLod(uFieldColumn, vec3(q * 0.5 + 0.5, float(box)), 0.0);
+    alt = r - uCloudR - C.r;
+    if (alt > 0.0 && alt <= C.a) B = textureLod(uField, fieldUV(box, q, alt / uCloudThick), 0.0);
+    return true;
 }
 
 // The body of the clouds at a place (see cloudBody()).
+bool gInside = false;     // it is in a box
 vec4 bodyHere(vec3 pb, float r) {
-    int box;
+    float next;
+    int box = fieldBox(gT, next);
+    vec4 B;
+    gInside = bodyIn(box, pb / r, r, gColumn, gAlt, B);
+    if (next > 0.0) {
+        float alt;
+        vec4 C, D;
+        if (bodyIn(box + 1, pb / r, r, C, alt, D)) {
+            B = mix(B, D, next);
+            gColumn = mix(gColumn, C, next);
+            gAlt = mix(gAlt, alt, next);
+        }
+    }
+    return B;
+}
+
+// How far a ray that climbs by so much a metre can go on from there without meeting any cloud (m).
+float wayIn(int box, vec3 dirB, float r, float climb) {
     vec2 q;
-    gColumn = columnAt(pb / r, box, q);
-    gAlt = r - uCloudR - gColumn.r;
-    if (box >= FIELD_BOXES || gAlt <= 0.0 || gAlt > gColumn.a) return vec4(0.0);
-    return textureLod(uField, fieldUV(box, q, gAlt / uCloudThick), 0.0);
+    if (!fieldPlace(box, dirB, uCloudR, q)) return 0.0;
+    vec4 top = texelFetch(uFieldReach, ivec3(ivec2((q * 0.5 + 0.5) * FIELD_N * 0.5), box), 0);
+    vec4 over = r - uCloudR - top, way = FIELD_REACH * (uFieldHalf[box] / max(sqrt(max(1.0 - climb * climb, 0.0)), 0.02));
+    // (A ray that sinks may also come down on the clouds before that.)
+    if (climb < 0.0) way = min(way, over / max(-climb, 1e-4));
+    way *= step(0.0, over);
+    return max(max(way.x, way.y), max(way.z, way.w));
+}
+float freeWay(vec3 dirB, float r, float climb) {
+    float next;
+    int box = fieldBox(gT, next);
+    float way = wayIn(box, dirB, r, climb), melt = FIELD_MELT.x * uFieldHalf[box] - gT;
+    // (Where the next box shows, there must be none in that either.)
+    if (box < FIELD_BOXES - 1 && way > melt) way = max(min(way, wayIn(box + 1, dirB, r, climb)), melt);
+    return way;
 }
 
 // Optical depth to the sun, and to the sky above.
-vec2 lightHere(vec3 pb) {
-    int box;
+vec2 lightIn(int box, vec3 pb, float r) {
     vec2 q;
-    float r = length(pb);
-    vec4 C = columnAt(pb / r, box, q);
-    if (box >= FIELD_BOXES) return vec2(0.0);
-    vec3 uv = fieldUV(box, q, (r - uCloudR - C.r) / uCloudThick);
+    if (!fieldPlace(box, pb / r, uCloudR, q)) return vec2(1.0);
+    float base = textureLod(uFieldColumn, vec3(q * 0.5 + 0.5, float(box)), 0.0).r;
+    vec3 uv = fieldUV(box, q, (r - uCloudR - base) / uCloudThick);
     // (Coarser than the bodies: keep half a cell away from the next box in the stack.)
     float z = uv.z * 3.0 - float(box);
     uv.z = (clamp(z, 0.5 / 32.0, 1.0 - 0.5 / 32.0) + float(box)) / 3.0;
-    return -FIELD_DIM * log(max(textureLod(uFieldLight, uv, 0.0).rg, vec2(0.05)));
+    return textureLod(uFieldLight, uv, 0.0).rg;
+}
+vec2 lightHere(vec3 pb) {
+    float r = length(pb), next;
+    int box = fieldBox(gT, next);
+    vec2 l = lightIn(box, pb, r);
+    if (next > 0.0) l = mix(l, lightIn(box + 1, pb, r), next);
+    return -FIELD_DIM * log(max(l, vec2(0.05)));
 }
 
 // Light scattered towards the eye by cloud with od of cloud before the sun and sky of it overhead.
@@ -146,15 +200,16 @@ float gPrecipCover = 0.0;
 float precipDensity(vec3 pb, float r) {
     int box;
     vec2 q;
-    vec4 C = columnAt(pb / r, box, q);
+    vec4 C;
+    if (!columnAt(pb / r, box, q, C)) return 0.0;
     float base = uCloudR + C.r, below = base - r;
-    if (below <= 0.0 || box >= FIELD_BOXES) return 0.0;
+    if (below <= 0.0) return 0.0;
     vec3 up = pb / r;
     vec3 src = pb + up * below - uRainWindB * (below / uRainFall);
-    C = columnAt(normalize(src), box, q);
+    bool known = columnAt(normalize(src), box, q, C);
     float p = C.b;
     gPrecipCover = smoothstep(0.1, 0.6, p); // (heavy rain has its cloud overhead)
-    if (p < 0.03 || box >= FIELD_BOXES) return 0.0;
+    if (p < 0.03 || !known) return 0.0;
     // It rains from the cloud masses themselves: shafts hang under dense cloud.
     float cd = max(textureLod(uField, fieldUV(box, q, 0.35 * C.a / uCloudThick), 0.0).r - 0.25, 0.0) * 1.3;
     if (cd < 0.03) return 0.0;
@@ -289,7 +344,7 @@ void main() {
     // A different jitter every frame; the blend over the frames averages them.
     float jitter = fract(interleavedGradientNoise(gl_FragCoord.xy) + uJitter);
 
-    gFieldEdge = 0.3 * fract(jitter * 7.13 + 0.37);
+    gNear = 0.05 + 0.9 * fract(jitter * 7.13 + 0.37);
     vec3 L = vec3(0.0), G = vec3(0.0); // (G: of lightning)
     bool storm = uFlashCount + uBoltCount > 0;
     float T = 1.0;
@@ -311,25 +366,29 @@ void main() {
             gFoot = t * uPxAngle * 1.3;
             float detail = 1.0 - smoothstep(45000.0, 120000.0, t);
             gWorn = 1.0 - detail;
+            gT = t;
             vec4 B = bodyHere(pb, r);
-            float tall = gColumn.a, above = gAlt - tall;
+            float tall = gColumn.a;
             float dt = min(clamp(t * 0.016, 14.0, 3000.0), max(0.11 * tall, 35.0) / sink) * late;
             float d = B.x > 0.1 ? cloudCarved(B, pb, gAlt, detail) : 0.0;
             d *= cloudVolume(t, down);
             if (d < 0.002) {
                 empty = true;
-                float stride = clamp(t * 0.036, 50.0, 4000.0) * late;
-                if (walk > 0) stride = dt * (B.x > 0.1 ? 0.6 : 1.5), walk--;
-                else if (tall <= 0.0) stride *= 2.0;
-                else if (above > 0.0 && dot(p, rd) < 0.0) {
-                    // (Not beyond where the weather may be another.)
-                    unseen = 0.25 * tall / sink * fract(jitter * 3.17 + float(i) * 0.618034);
-                    float jump = above / sink + unseen;
-                    if (jump > 5000.0 + 0.05 * t) jump = unseen = 5000.0 + 0.05 * t;
-                    t += jump;
-                    continue;
-                } else if (above > 0.0) stride *= 2.5;
-                else stride = min(stride, 0.22 * tall / sink);
+                float stride = clamp(t * 0.036, 50.0, 4000.0) * late, melt;
+                int box = fieldBox(t, melt);
+                if (!gInside) stride *= 2.0;
+                else {
+                    // As far as there is no cloud in reach; near one in steps that cannot miss it.
+                    float way = walk > 0 && B.x > 0.1 ? 0.0 : freeWay(pb / r, r, dot(p, rd) / r);
+                    if (way > stride) {
+                        walk = 0;
+                        unseen = 0.0;
+                        t += way * (0.9 + 0.1 * fract(jitter * 3.17 + float(i) * 0.618034));
+                        continue;
+                    }
+                    if (walk > 0) stride = dt * (B.x > 0.1 ? 0.6 : 1.5), walk--;
+                    else stride = min(min(stride, uFieldHalf[box] / 128.0 * late), max(0.22 * tall / sink, 50.0));
+                }
                 unseen = stride;
                 t += stride;
                 continue;
@@ -349,12 +408,13 @@ void main() {
                 for (int k = 0; k < 4; k++) {
                     float m = 0.5 * (lo + hi);
                     vec3 q = toBody * (ro + rd * m);
+                    gT = m;
                     vec4 Bm = bodyHere(q, length(q));
                     float dm = Bm.x > 0.1 ? cloudCarved(Bm, q, gAlt, detail) : 0.0;
                     if (dm > 0.03) hi = m, d = dm, B = Bm;
                     else lo = m;
                 }
-                t = hi;
+                t = gT = hi;
                 p = ro + rd * t;
                 r = length(p);
                 pb = toBody * p;
@@ -458,6 +518,7 @@ void main() {
             float r = length(p);
             vec3 pb = toBody * p;
             gFoot = max(t * uPxAngle * 2.0, dt * 0.5);
+            gT = t;
             float d = precipDensity(pb, r);
             if (d < 0.002) continue;
             float sigma = d * ext;
@@ -510,7 +571,10 @@ void main() {
     // clouds, from above they are behind them.
     int box0;
     vec2 q0;
-    if (r0 < uCloudR + columnAt(toBody * (ro / r0), box0, q0).r) {
+    vec4 C0;
+    gT = 0.0;
+    columnAt(toBody * (ro / r0), box0, q0, C0);
+    if (r0 < uCloudR + C0.r) {
         L = Lp + Tp * L;
         G = Gp + Tp * G;
         wsum = wp + Tp * wsum;

@@ -2,6 +2,7 @@
 // time; with the first slices, the weather of every column.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(rgba8, binding = 0) uniform writeonly image3D oBody;       // see cloudBody()
+layout(rg16f, binding = 2) uniform image2DArray oTop;               // how high above uCloudR there is cloud in fact (m): r now, g as far as the slices have got
 layout(rgba16f, binding = 1) uniform writeonly image2DArray oColumn; // height of the base above uCloudR (m), type, rain, how high the clouds reach (m)
 
 const float PI = 3.14159265358979;
@@ -18,7 +19,7 @@ void main() {
     vec2 q = ((vec2(id) + 0.5) / FIELD_N * 2.0 - 1.0) * uFieldHalf[uBox] - uFieldShift[uBox];
     gWind = uCloudOffset;
     float cell = 2.0 * uFieldHalf[uBox] / FIELD_N;
-    gFoot = cell * 0.7;
+    gFoot = cell * 0.2; // (smoothed any more, small clouds would be gone from the coarser boxes)
     vec3 d = normalize(uFieldN[uBox] * uCloudR + uFieldE1[uBox] * q.x + uFieldE2[uBox] * q.y);
     float base = cloudBase(d);
     vec4 W = weatherAt(d);
@@ -31,6 +32,7 @@ void main() {
     }
     if (uSlices.x == 0) imageStore(oColumn, ivec3(id, uBox), vec4(base - uCloudR, W.g, W.b, top));
     gKeepVig = false;
+    float seen = -5000.0;
     for (int k = uSlices.x; k < uSlices.y; k++) {
         float hf = pow((float(k) + 0.5) / FIELD_Z, FIELD_SQUASH);
         vec4 B = vec4(0.0);
@@ -38,7 +40,12 @@ void main() {
             float r = base + hf * uCloudThick;
             B = cloudBody(d * r, r, W, base);
             gKeepVig = true; // (one life for the whole column)
+            // (0.1: what counts for the rays, see clouds_volume.frag. Up to where the next slice is felt.)
+            if (B.x > 0.08) seen = base - uCloudR + pow((float(k) + 1.6) / FIELD_Z, FIELD_SQUASH) * uCloudThick;
         }
         imageStore(oBody, ivec3(id, uBox * int(FIELD_Z) + k), B);
     }
+    vec2 was = uSlices.x == 0 && uSlices.y == int(FIELD_Z) ? vec2(-5000.0) : imageLoad(oTop, ivec3(id, uBox)).rg;
+    float all_ = max(uSlices.x == 0 ? -5000.0 : was.g, seen);
+    imageStore(oTop, ivec3(id, uBox), vec4(uSlices.y == int(FIELD_Z) ? all_ : max(was.r, all_), all_, 0.0, 0.0));
 }

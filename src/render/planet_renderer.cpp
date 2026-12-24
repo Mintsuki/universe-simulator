@@ -36,6 +36,7 @@ bool PlanetRenderer::init(Renderer& r) {
     ok &= cloudShadow_.loadCompute("planet/cloud_shadow.comp");
     ok &= cloudGrid_.loadCompute("planet/cloud_grid.comp");
     ok &= cloudLight_.loadCompute("planet/cloud_light.comp");
+    ok &= cloudReach_.loadCompute("planet/cloud_reach.comp");
     ok &= highGrid_.loadCompute("planet/high_grid.comp");
     shadowTex_.create2DArray(SHADOW_SIZE, SHADOW_SIZE, CASCADES, GL_DEPTH_COMPONENT32F);
     shadowTex_.filter(GL_NEAREST, GL_NEAREST);
@@ -132,6 +133,7 @@ void PlanetRenderer::reload() {
     cloudShadow_.reload();
     cloudGrid_.reload();
     cloudLight_.reload();
+    cloudReach_.reload();
     highGrid_.reload();
     for (auto& c : cascades_) c.valid = false;
     cloudNoiseReady_ = false;
@@ -2172,6 +2174,8 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
             cloudVol_.set("uBodyRot", mat3(glm::mat3_cast(b.orientation(simTime))));
             setWeatherUniforms(cloudVol_, pg, 6, 3, simTime);
             setFieldUniforms(cloudVol_, b.id, 8, 9, 11);
+            cloudVol_.set("uFieldReach", 15);
+            if (fieldReach_.id) fieldReach_.bind(15);
             setHighMap(cloudVol_, 14);
             setStormUniforms(cloudVol_, b.id, 2);
             cloudVol_.set("uHasHigh", high ? 1 : 0);

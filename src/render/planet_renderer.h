@@ -147,6 +147,8 @@ public:
     // Moons and planets standing between a body and its star.
     void setEclipses(Shader& s, const StarSystem& sys, int index, double simTime);
     double surfaceHeight(const Body& b, const dvec3& dirBody);
+    // How far the patterns of its clouds have drifted by now, 11 vectors (see PlanetGpu; null: none yet).
+    std::vector<dvec3*> cloudDrift(const Body& b);
     float gone = 0.0f;       // how far the sky of a giant (GiantRenderer) stands for the air of ...
     uint64_t goneBody = 0;   // ... this one
     const Texture& cloudNoise() { ensureCloudNoise(); return cloudNoise_; }
@@ -266,8 +268,8 @@ private:
         int step = 0;                                         // which piece of it is next to be renewed
     };
     FieldBox box_[3];
-    Texture field_, fieldColumn_, fieldLight_;
-    Shader cloudGrid_, cloudLight_;
+    Texture field_, fieldColumn_, fieldLight_, fieldTop_, fieldReach_;
+    Shader cloudGrid_, cloudLight_, cloudReach_;
     // The same for the layers above, as a map (high_grid.comp).
     static constexpr double HIGH_HALF = 30000.0;
     static constexpr int HIGH_N = 1024;
