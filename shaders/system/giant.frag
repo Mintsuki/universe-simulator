@@ -101,14 +101,16 @@ vec3 outbreaks(vec3 col, vec3 d) {
         float n = tfbm(q) * 2.0, n2 = tfbm(q * 3.1 + 5.0) * 2.0;
         // (Waves in the wake: its edges roll up into curls.)
         float along = x / len, y = (lat - uPlumeA[i].x) / width + 0.45 * n + 0.6 * tn(vec3(x * 7.0, uSeed, uDays * 0.12 + float(i))) + 0.25 * sin(x * 2.2 / max(width, 0.01) + n * 2.0);
-        float spread = mix(0.55, 1.3, smoothstep(0.0, 0.3, along)), body = along < 1.0 ? exp(-y * y / (spread * spread)) * smoothstep(1.0, 0.7, along) : 0.0;
+        float spread = mix(0.55, 1.3, smoothstep(0.0, 0.3, along)), body = along < 1.0 ? exp(-y * y / (spread * spread)) * smoothstep(1.0, 0.7, along) * smoothstep(0.0, 1.5 * width, x + 0.3 * width * n) : 0.0; // (it begins under the head, not at a line)
         // White tops stand out of it, fewer and thinner towards its end.
         float wake = smoothstep(0.35, 1.0, body * 1.15 + 0.55 * n2 + 0.25 * n - 0.45 * along) * mix(1.0, 0.55, along);
         float r = length(vec2(ahead * cos(lat) / 1.35, lat - uPlumeA[i].x)) / (width * (1.0 + 0.3 * n + 0.18 * n2));
         float head = smoothstep(1.05, 0.7, r) * uPlumeB[i].y;
         // Between the white tops, holes down to darker air.
         col *= 1.0 - 0.4 * strength * body * smoothstep(0.0, 0.6, -n2);
-        col = mix(col, vec3(0.97, 0.96, 0.93) * (0.86 + 0.22 * n2), clamp(max(wake * strength * 0.85, head * 0.95), 0.0, 1.0));
+        // (Tops of towers in the light, and the dips between them.)
+        vec3 white = vec3(0.97, 0.96, 0.93) * clamp(0.76 + 0.34 * n2 + 0.16 * n, 0.5, 1.0);
+        col = mix(col, white, clamp(max(wake * strength * 0.85, head * (0.9 + 0.1 * smoothstep(-0.5, 0.0, n2))), 0.0, 1.0));
         gFresh = max(gFresh, uPlumeB[i].y * smoothstep(2.2, 0.6, r));
     }
     return col;

@@ -22,6 +22,11 @@ ceiling of the weather, opens into an anvil, rains, and falls apart.*
 | ![A comet with its dust and ion tails](docs/comet.jpg) A comet near its star: dust, ions, and a green coma | ![A cratered asteroid](docs/asteroid.jpg) An asteroid 330 km across |
 | ![Methane rain](docs/methane.jpg) Methane rain on a hydrocarbon world | ![A cold desert world](docs/desert.jpg) A cold desert world with seasonal frost |
 
+![A great storm on a ringed giant](docs/outbreak.jpg)
+
+*A great storm breaks out on a ringed giant: after four days, after ten, and after about
+a month, when its wake has wrapped a good part of the planet.*
+
 All of these are taken in the program with seed 1, most of them with the
 [script commands](#scripting-and-testing) below.
 
