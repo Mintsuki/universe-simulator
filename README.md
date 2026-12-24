@@ -73,7 +73,7 @@ universe. It can also be changed at run time in the settings window (F2).
 | Left click | Select a galaxy, star, planet or moon (double click: go to it) |
 | W A S D, R F | Move forward/left/back/right, up/down |
 | Q / E | Roll |
-| Mouse wheel | Speed multiplier (speed also scales with distance to the nearest object) |
+| Mouse wheel | Flying speed, which nothing else changes (with Shift held: ten times per step) |
 | Shift / Ctrl | 10× faster / slower |
 | G | Fly to the selection |
 | C | Point the camera at the selection |
@@ -398,7 +398,7 @@ riverend I KIND RANK ALT PITCH [BACK]
            saltpan, inland, dry, sinkhole; largest first, in daylight if any)
 fly X Y Z FRAMES          (hold movement keys: x right, y up, z back)
 advance SECONDS           (jump ahead in time)          time SECONDS   (go to that moment)
-speed FACTOR              (how fast one flies, like turning the wheel; 1 at first)
+speed M/S                 (how fast one flies, like turning the wheel; 1000 km/s at first)
 ready I                   (wait until the maps of a nearby planet are made)
 lowsun I ELEV ALT PITCH HEADING                     shadows 0..3
 cloudview I KIND DIST ALT PITCH

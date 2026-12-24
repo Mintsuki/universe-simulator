@@ -72,7 +72,7 @@ private:
         double fovY = 60.0 * units::PI / 180.0;
         dvec3 vel{0};
     } cam_;
-    double speedMul_ = 1.0;
+    double speed_ = 1.0e6;       // m/s, set with the wheel and by nothing else
     double currentSpeed_ = 0.0;
     double nearestStarLy_ = -1.0;
     float starBrightness_ = 1.0f;
@@ -82,7 +82,7 @@ private:
     dvec3 camLocalPos_{0};
     dquat camLocalRot_{1, 0, 0, 0};
     double camTime_ = 0.0; // when that was so (simulated seconds)
-    double scaleDist_ = 1.0;  // metres, drives automatic speed
+    double scaleDist_ = 1.0;  // to the nearest surface or star (m)
     // Newtonian ship mode: the camera is a spacecraft in the N-body field.
     bool shipMode_ = false;
     bool landed_ = false;

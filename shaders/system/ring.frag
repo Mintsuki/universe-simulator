@@ -10,6 +10,8 @@ out vec4 fragColor;
 uniform float uInner;
 uniform float uOuter;
 uniform float uPlanetR;
+uniform float uAirR;   // top of the planet's air
+uniform int uFront;    // draw what lies in front of that air (1) or behind it (0)
 uniform vec3 uSunDir;
 uniform float uIrr;
 uniform vec3 uSunColor;
@@ -21,6 +23,11 @@ uniform sampler3D uNoise3D;
 float n1(float x, float s) { return texture(uNoise3D, vec3(x, s, 0.37) * 0.0625).r; }
 
 void main() {
+    // The air of the planet is drawn over all that is behind it. What is nearer than that comes later.
+    vec3 c = vRel - vLocal;
+    float far = length(vRel), along = dot(c, vRel) / far, off2 = dot(c, c) - along * along, enter = along - sqrt(max(uAirR * uAirR - off2, 0.0));
+    bool front = dot(c, c) > uAirR * uAirR && (off2 >= uAirR * uAirR || along < 0.0 || far < enter);
+    if (front != (uFront == 1)) discard;
     float r = length(vLocal);
     float x = (r - uInner) / (uOuter - uInner);
     if (x < 0.0 || x > 1.0) discard;

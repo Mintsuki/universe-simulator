@@ -425,16 +425,31 @@ void App::updateCamera(double dt) {
     double boost = 1.0;
     if (keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT]) boost = 10.0;
     if (keys[SDL_SCANCODE_LCTRL] || keys[SDL_SCANCODE_RCTRL]) boost = 0.1;
-    double speed = scaleDist_ * 0.8 * speedMul_ * boost;
+    const double speed = speed_ * boost; // (whatever is near: only the wheel changes it)
     currentSpeed_ = speed;
     dvec3 target = glm::length2(move) > 0 ? cam_.orient * (glm::normalize(move) * speed) : dvec3(0);
     double k = 1.0 - std::exp(-dt * 6.0);
     cam_.vel += (target - cam_.vel) * k;
     if (glm::length2(move) == 0 && glm::length(cam_.vel) < speed * 0.01) cam_.vel = dvec3(0);
-    // Never move further than a fraction of the distance to the nearest surface per frame.
+    // However fast, one does not fly through a world: where the way meets one, it ends.
     dvec3 step = cam_.vel * dt;
-    double maxStep = scaleDist_ * 0.9;
-    if (glm::length(step) > maxStep) step *= maxStep / glm::length(step);
+    if (sys && glm::length2(step) > 0.0) {
+        const double far = glm::length(step);
+        const dvec3 dir = step / far;
+        double way = far;
+        for (size_t i = 0; i < sys->bodies.size(); i++) {
+            const Body& b = sys->bodies[i];
+            if (!b.alive || (b.type == BodyType::Star && !isCompactBody(b))) continue;
+            double R = b.radius;
+            if (isCompactBody(b)) R = std::max(R, 2.35 * compact::gravRadius(b.mass));
+            else if (isGiant(b.type)) R += giants::lowest(b);
+            const dvec3 to = sys->bodyPos((int)i) - cam_.pos;
+            const double along = glm::dot(to, dir), off2 = glm::length2(to) - along * along;
+            if (along <= 0.0 || off2 >= R * R || glm::length2(to) <= R * R) continue;
+            way = std::min(way, std::max(along - std::sqrt(R * R - off2), 0.0));
+        }
+        step = dir * way;
+    }
     cam_.pos += step;
     if (roll != 0) cam_.orient = glm::normalize(cam_.orient * glm::angleAxis(roll * dt * 1.2, dvec3(0, 0, 1)));
 
@@ -537,8 +552,8 @@ void App::handleEvent(const SDL_Event& e) {
         if (io.WantCaptureMouse) break;
         if (shipMode_) thrustG_ = std::clamp(thrustG_ * std::pow(1.5, e.wheel.y), 0.01, 1e5);
         else {
-            speedMul_ *= std::pow(1.5, e.wheel.y);
-            speedMul_ = std::clamp(speedMul_, 1e-4, 1e8);
+            // (With Shift in big strides: it is a long way from a walk to a flight between galaxies.)
+            speed_ = std::clamp(speed_ * std::pow(SDL_GetModState() & SDL_KMOD_SHIFT ? 10.0 : 1.5, e.wheel.y), 0.1, 1e7 * LY);
         }
         break;
     case SDL_EVENT_KEY_DOWN: {
@@ -1043,7 +1058,7 @@ void App::drawUi() {
             ImGui::Text("Orbit: periapsis %s, apoapsis %s", formatDistance(a * (1 - e) - b.radius).c_str(), formatDistance(a * (1 + e) - b.radius).c_str());
         } else ImGui::TextUnformatted("Escape trajectory");
     } else
-        ImGui::Text("Speed: %s/s  (x%.3g, wheel to change)", formatDistance(currentSpeed_).c_str(), speedMul_);
+        ImGui::Text("Speed: %s/s  (wheel to change)", formatDistance(currentSpeed_).c_str());
     ImGui::Text("%s   warp %s%s", formatTime(world_->simTime).c_str(), formatWarp(world_->timeWarp).c_str(), world_->paused ? "  [PAUSED]" : "");
     if (world_->system && world_->system->lastSteps >= 4000) ImGui::TextColored(ImVec4(1, 0.6f, 0.3f, 1), "N-body integrator at capacity: time runs slower than requested");
     ImGui::Text("%.0f fps (%.1f ms)  stars %zu  F1 help, F2 settings", fps_, frameMs_, world_->stars.starCount());
@@ -1305,7 +1320,7 @@ void App::drawUi() {
             "Left click            select object (double click: go to)\n"
             "W A S D / R F         move forward/left/back/right, up/down\n"
             "Q / E                 roll\n"
-            "Mouse wheel           speed multiplier (speed scales with distance)\n"
+            "Mouse wheel           flying speed (with Shift: ten times per step)\n"
             "Shift / Ctrl          faster / slower\n"
             "G                     go to selection\n"
             "C                     center view on selection\n"
@@ -1778,9 +1793,9 @@ void App::runScript() {
             // time <seconds since the start>: go to that moment
             ss >> world_->simTime;
         } else if (cmd == "speed") {
-            // speed <factor>: like turning the wheel, 1 at first
-            ss >> speedMul_;
-            speedMul_ = std::clamp(speedMul_, 1e-4, 1e8);
+            // speed <m/s>: like turning the wheel
+            ss >> speed_;
+            speed_ = std::clamp(speed_, 0.1, 1e7 * LY);
         } else if (cmd == "fov") {
             double f;
             ss >> f;

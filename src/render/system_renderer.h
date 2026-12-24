@@ -55,6 +55,8 @@ private:
     std::unique_ptr<SmallRenderer> small_;
     std::unique_ptr<GiantRenderer> sky_;
     void buildSphere();
+    // The rings in front of (or behind) the air of their planet.
+    void drawRings(Renderer& r, const FrameView& v, const StarSystem& sys, bool front);
 };
 
 // Unit conversion: irradiance in W/m^2 to scene radiance units (L_sun / ly^2).

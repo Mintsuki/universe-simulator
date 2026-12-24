@@ -295,37 +295,8 @@ void SystemRenderer::render(Renderer& r, const FrameView& v, World& w, int selec
         glDepthFunc(GL_GREATER);
     }
 
-    // Rings: translucent, depth tested against bodies.
-    glDepthMask(GL_FALSE);
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-    for (size_t i = 0; i < sys.bodies.size(); i++) {
-        const Body& b = sys.bodies[i];
-        if (!b.alive || !b.rings) continue;
-        dvec3 rel = sys.bodyPos((int)i) - v.camPos;
-        double px = b.ringOuter / glm::length(rel) / pxAngle;
-        if (px < 1.5) continue;
-        dvec3 lightDir(0, 0, 1);
-        double E = sys.irradiance(b.pos, &lightDir);
-        ring_.use();
-        ring_.set("uCenter", toF(rel));
-        ring_.set("uAxis", mat3(glm::mat3_cast(b.axisFrame)));
-        ring_.set("uInner", (float)b.ringInner);
-        ring_.set("uOuter", (float)b.ringOuter);
-        ring_.set("uPlanetR", (float)b.radius);
-        ring_.set("uSunDir", toF(lightDir));
-        ring_.set("uIrr", (float)(E * W_TO_SCENE));
-        ring_.set("uSunColor", blackbodyColor(sys.bodies[0].temperature));
-        ring_.set("uRingColor", b.ringColor);
-        ring_.set("uSeed", (float)(b.ringSeed % 1000) * 0.0131f);
-        ring_.set("uNoise3D", 5);
-        r.noise3D().bind(5);
-        glBindVertexArray(ringVao_);
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, ringVerts_);
-    }
-    glBindVertexArray(0);
-    glDisable(GL_BLEND);
-    glDepthMask(GL_TRUE);
+    // Rings, as far as they are behind the air of their planet: the rest comes after that, in renderPost().
+    drawRings(r, v, sys, false);
 
     // Additive overlays: depth-tested but not written.
     glDepthMask(GL_FALSE);
@@ -460,6 +431,45 @@ void SystemRenderer::render(Renderer& r, const FrameView& v, World& w, int selec
     glDepthMask(GL_TRUE);
 }
 
+void SystemRenderer::drawRings(Renderer& r, const FrameView& v, const StarSystem& sys, bool front) {
+    const double pxAngle = 2.0 * std::tan(v.fovY * 0.5) / v.height;
+    // Rings: translucent, depth tested against bodies.
+    glDepthMask(GL_FALSE);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_GREATER);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    for (size_t i = 0; i < sys.bodies.size(); i++) {
+        const Body& b = sys.bodies[i];
+        if (!b.alive || !b.rings) continue;
+        dvec3 rel = sys.bodyPos((int)i) - v.camPos;
+        double px = b.ringOuter / glm::length(rel) / pxAngle;
+        if (px < 1.5) continue;
+        dvec3 lightDir(0, 0, 1);
+        double E = sys.irradiance(b.pos, &lightDir);
+        ring_.use();
+        ring_.set("uCenter", toF(rel));
+        ring_.set("uAxis", mat3(glm::mat3_cast(b.axisFrame)));
+        ring_.set("uInner", (float)b.ringInner);
+        ring_.set("uOuter", (float)b.ringOuter);
+        ring_.set("uPlanetR", (float)b.radius);
+        ring_.set("uFront", front ? 1 : 0);
+        ring_.set("uAirR", (float)(b.radius + (b.atm.present ? (double)b.atm.height : 0.0)));
+        ring_.set("uSunDir", toF(lightDir));
+        ring_.set("uIrr", (float)(E * W_TO_SCENE));
+        ring_.set("uSunColor", blackbodyColor(sys.bodies[0].temperature));
+        ring_.set("uRingColor", b.ringColor);
+        ring_.set("uSeed", (float)(b.ringSeed % 1000) * 0.0131f);
+        ring_.set("uNoise3D", 5);
+        r.noise3D().bind(5);
+        glBindVertexArray(ringVao_);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, ringVerts_);
+    }
+    glBindVertexArray(0);
+    glDisable(GL_BLEND);
+    glDepthMask(GL_TRUE);
+}
+
 void SystemRenderer::renderPost(Renderer& r, const FrameView& v, World& w) {
     if (!w.system || !planets_) return;
     const StarSystem& sys = *w.system;
@@ -476,6 +486,8 @@ void SystemRenderer::renderPost(Renderer& r, const FrameView& v, World& w) {
     planets_->goneBody = giant >= 0 ? sys.bodies[giant].id : 0;
     planets_->renderAtmospheres(r, v, sys, w.simTime);
     if (giant >= 0) sky_->render(r, v, sys, giant, w.simTime, *planets_, near);
+    r.bindSceneFbo();
+    drawRings(r, v, sys, true);
     planets_->renderPrecipitation(r, v, *w.system, w.simTime);
     planets_->renderLightning(r, v, *w.system, w.simTime);
 }
