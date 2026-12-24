@@ -430,3 +430,22 @@ src/app        window, camera, navigation, UI, maps, scripting
 shaders        GLSL (shaders/common/*.glsl are also compiled as C++)
 tests          flicker test
 ```
+
+## License
+
+Copyright (C) 2026 Mintsuki
+
+This program is free software: you can redistribute it and/or modify it under the
+terms of the GNU General Public License as published by the Free Software Foundation,
+either version 3 of the License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+PARTICULAR PURPOSE. See the GNU General Public License for more details: its text is
+in [LICENSE](LICENSE).
+
+`SPDX-License-Identifier: GPL-3.0-or-later`
+
+The libraries in `third_party` keep their own licenses: Dear ImGui is under the MIT
+license ([its text](third_party/imgui/LICENSE.txt)), stb_image_write under the MIT
+license or in the public domain, as one prefers (text at the end of the file).
