@@ -1,7 +1,9 @@
 #include "system/giant_weather.h"
 #include "system/body.h"
 #include "core/rng.h"
+#include <algorithm>
 #include <cmath>
+#include <glm/gtx/norm.hpp>
 
 using namespace units;
 
@@ -125,6 +127,48 @@ Weather weather(const Body& b, double t) {
     w.murkTurn = (float)turned(t * 1.6e-6);
     w.belts = (float)std::fmod(t / YEAR, 4096.0);
     return w;
+}
+
+double cloudUnit(const Body& b) { return std::clamp(b.atm.scaleHeightR, 15000.0, 60000.0); }
+double lowest(const Body& b) { return -3.7 * cloudUnit(b); }
+double nearness(const Body& b, double altitude) { return 1.0 - ramp(0.035, 0.07, altitude / b.radius); }
+
+void cells(const Body& b, double t, const dvec3& at, double reach, std::vector<Cell>& out) {
+    out.clear();
+    const double unit = cloudUnit(b) / 27000.0, size = 620000.0 * unit / b.radius, SLOT = 10.0 * 3600.0;
+    const double lat0 = std::asin(std::clamp(at.z, -1.0, 1.0)), lon0 = std::atan2(at.y, at.x), far = reach / b.radius, seed = (double)(b.surf.seed % 1000) * 0.0137;
+    const Weather w = weather(b, t);
+    for (int64_t y = (int64_t)std::floor((lat0 - far) / size); y <= (int64_t)std::floor((lat0 + far) / size); y++) {
+        const double la = (y + 0.5) * size;
+        if (std::abs(la) > 1.45) continue;
+        // (Each row goes with its jet.)
+        const double wide = size / std::cos(la), drift = turned(t * jet(b, la)), span = std::min(far / std::cos(la), PI);
+        // Dark belts are where warm air wells up.
+        const double belt = 1.0 - ramp(0.3, 0.7, 0.5 + 0.5 * std::sin(la * b.surf.bandCount * 1.7 + seed * 3.0));
+        for (int64_t x = (int64_t)std::floor((lon0 - drift - span) / wide); x <= (int64_t)std::floor((lon0 - drift + span) / wide); x++) {
+            const int64_t round_ = (int64_t)std::llround(TAU / wide), col = ((x % round_) + round_) % round_;
+            for (int64_t slot = (int64_t)std::floor(t / SLOT) - 1; slot <= (int64_t)std::floor(t / SLOT); slot++) {
+                Rng r(hashCombine(b.surf.seed, 0xCE11ull + (uint64_t)slot, hashCombine((uint64_t)y, (uint64_t)col)));
+                const double dice = r.uniform(), birth = (slot + r.uniform()) * SLOT, life = r.range(4.5, 10.0) * 3600.0, a = (t - birth) / life;
+                const double lat = la + r.range(-0.42, 0.42) * size, lon = (x + 0.5 + r.range(-0.42, 0.42)) * wide + drift;
+                double odds = 0.1 + 0.42 * belt, power = r.range(0.45, 1.0);
+                for (const Plume& p : w.plume)
+                    if (p.fresh > 0.1f && std::abs(lat - p.lat) < 3.0 * p.width && std::abs(std::remainder(lon - p.lon, TAU)) * std::cos(lat) < 5.0 * p.width) odds = 0.95, power = 1.0;
+                if (dice > odds || a <= 0.0 || a >= 1.0) continue;
+                Cell c;
+                c.dir = dvec3(std::cos(lat) * std::cos(lon), std::cos(lat) * std::sin(lon), std::sin(lat));
+                if (glm::length(c.dir - at) > far) continue;
+                c.radius = (float)((26000.0 + 36000.0 * r.uniform()) * unit * (0.6 + 0.4 * power) * (0.5 + 0.5 * ramp(0.0, 0.3, a)));
+                c.tower = (float)(power * ramp(0.0, 0.32, a) * ramp(0.97, 0.68, a));
+                c.anvil = (float)(power * ramp(0.24, 0.5, a) * ramp(1.0, 0.76, a));
+                c.anvilRadius = (float)(c.radius * (1.4 + 3.4 * ramp(0.24, 0.72, a)));
+                c.seed = (float)r.uniform();
+                c.age = a;
+                out.push_back(c);
+            }
+        }
+    }
+    std::sort(out.begin(), out.end(), [&](const Cell& p, const Cell& q) { return glm::length2(p.dir - at) < glm::length2(q.dir - at); });
 }
 
 }

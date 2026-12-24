@@ -3,6 +3,7 @@
 #pragma once
 
 #include "core/math.h"
+#include <vector>
 
 struct Body;
 
@@ -43,5 +44,25 @@ struct Weather {
 // Angular speed of the jets at a latitude (rad/s).
 double jet(const Body& b, double lat);
 Weather weather(const Body& b, double t);
+
+// The height the clouds are measured by (m): about the scale height of the gas. The tops of ordinary ones
+// are at the datum (1 bar), the lower deck starts some 2.6 of it below.
+double cloudUnit(const Body& b);
+// There is no ground, but nobody gets deeper than this (m, negative).
+double lowest(const Body& b);
+// How far the sky one flies in has taken over from the globe seen from afar, at a height over the datum: 0..1.
+double nearness(const Body& b, double altitude);
+
+// A thunderstorm, a tower that spreads into an anvil and falls apart again within half a day.
+struct Cell {
+    dvec3 dir;                   // body frame
+    float radius = 0;            // of the tower (m)
+    float tower = 0;             // 0..1: how far it has grown
+    float anvilRadius = 0, anvil = 0; // m; 0..1
+    float seed = 0;
+    double age = 0;              // 0..1
+};
+// Those within reach (m) of a direction, the nearest first.
+void cells(const Body& b, double t, const dvec3& at, double reach, std::vector<Cell>& out);
 
 }

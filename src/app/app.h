@@ -81,6 +81,7 @@ private:
     bool camCorot_ = false;
     dvec3 camLocalPos_{0};
     dquat camLocalRot_{1, 0, 0, 0};
+    double camTime_ = 0.0; // when that was so (simulated seconds)
     double scaleDist_ = 1.0;  // metres, drives automatic speed
     // Newtonian ship mode: the camera is a spacecraft in the N-body field.
     bool shipMode_ = false;
@@ -135,6 +136,7 @@ private:
 
     // Script
     std::deque<std::string> script_;
+    struct GiantStorm { int body = -1; double age = 0.4, dist = 3e5, alt = 5e4, pitch = 0.0, turn = 60.0; float seed = 0; dvec3 dir{0}, from{0}; } giantStorm_; // see the command "giantstorm"
     double listenSince_ = -1.0, listenSaid_ = 0.0; // see the script command "listen"
     int scriptWait_ = 0;
     std::string pendingShot_;

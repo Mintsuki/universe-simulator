@@ -52,6 +52,9 @@ public:
     const Texture& noise3D() const { return noise3D_; }
     // The same with mipmaps, for shaders that sample with an explicit footprint.
     const Texture& noise3DMip() const { return noise3DMip_; }
+    // The slope of its first channel (rgb: x, y, z, 0.5 for level, 1 for 3 per cell), finer and so free of
+    // corners; the same 16 cells to a side. Made when first asked for.
+    const Texture& slope3D();
     const Texture& sceneColor() const { return hdrColor_; }
     const Texture& sceneDepth() const { return hdrDepth_; }
     GLuint sceneFbo() const { return hdrFbo_.id; }
@@ -80,7 +83,7 @@ private:
     Shader downsample_, upsample_, luminance_, tonemap_, fxaa_;
     Texture ldr_;          // tone-mapped image, luma in alpha
     Framebuffer ldrFbo_;
-    Texture noise3D_, noise3DMip_;
+    Texture noise3D_, noise3DMip_, slope3D_;
     float exposure_ = 1e-2f;
     double lastTime_ = 0;
     double dt_ = 0.016;

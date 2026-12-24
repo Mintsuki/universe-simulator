@@ -17,6 +17,7 @@ uniform sampler2D uPrevCol, uPrevInfo;
 uniform ivec2 uSub;           // the pixel of each block seen this frame
 uniform int uBlock;           // side of the blocks
 uniform int uHistory;         // the previous picture is valid
+uniform int uNoScene;         // 1: nothing stands before or in them (the sky of a giant)
 uniform mat4 uPrevViewProj;   // previous frame (rotation-only view, camera at origin)
 uniform mat3 uToPrev;         // from a place relative to the camera now to the same bit of
 uniform vec3 uPrevShift;      // cloud relative to the camera then: turn, then move (m)
@@ -25,7 +26,7 @@ const float NONE = 60000.0;
 
 float sceneAt(ivec2 p, out vec3 rd) {
     rd = rayDirFromNdc((vec2(p) + 0.5) / uViewport.xy * 2.0 - 1.0);
-    float d = texelFetch(uDepth, p, 0).r;
+    float d = uNoScene == 1 ? 0.0 : texelFetch(uDepth, p, 0).r;
     vec3 fwd = -vec3(uView[0][2], uView[1][2], uView[2][2]);
     return d > 0.0 ? viewZFromDepth(d) / max(dot(rd, fwd), 1e-4) : 1e30;
 }
@@ -47,7 +48,7 @@ vec4 sharpFetch(vec2 uv) {
 void main() {
     ivec2 px = ivec2(gl_FragCoord.xy), rawMax = (ivec2(uViewport.xy) + uBlock - 1) / uBlock - 1, pxMax = ivec2(uViewport.xy) - 1;
     vec3 rd;
-    float tScene = sceneAt(px, rd), zHere = texelFetch(uDepth, px, 0).r;
+    float tScene = sceneAt(px, rd), zHere = uNoScene == 1 ? 0.0 : texelFetch(uDepth, px, 0).r;
     float limit = tScene * 1.02 + 2.0;
 
     // What this frame saw around here: only looks that ended on the same surface count.
@@ -71,7 +72,7 @@ void main() {
             float d = texelFetch(uRawDist, h, 0).r;
             if (d < 0.0) { d = -d; turning = 1.0; }
             if (at == px) { fresh = true; mine = c; mineD = d; }
-            float z = texelFetch(uDepth, at, 0).r; // (reversed: near over distance)
+            float z = uNoScene == 1 ? 0.0 : texelFetch(uDepth, at, 0).r; // (reversed: near over distance)
             vec2 off = vec2(at - px);
             float w = exp(-dot(off, off) * 2.2 / float(uBlock * uBlock));
             if (d < 0.9 * tScene) {

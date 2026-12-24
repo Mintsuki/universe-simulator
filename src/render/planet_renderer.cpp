@@ -2088,6 +2088,8 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
     glBlendFunc(GL_ONE, GL_SRC1_COLOR);
     for (auto& it : items) {
         const Body& b = sys.bodies[it.idx];
+        const float goneHere = b.id == goneBody ? gone : 0.0f;
+        if (goneHere >= 1.0f) continue;
         PlanetGpu& pg = get(b);
         pg.lastFrame = frame_;
         pg.body = b;
@@ -2300,6 +2302,7 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
             atmo_.set("uSunDir", vec3(lightDir));
             atmo_.set("uSunColor", lightColor);
             atmo_.set("uSunIrr", (float)(E * W_TO_SCENE));
+            atmo_.set("uGone", goneHere);
             atmo_.set("uBodyRot", mat3(glm::mat3_cast(b.orientation(simTime))));
             atmo_.set("uVolClouds", vol ? 1 : 0);
             {

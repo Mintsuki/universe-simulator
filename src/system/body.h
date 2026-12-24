@@ -30,6 +30,7 @@ enum class BodyType : int {
 enum class SmallKind : int { None = 0, IrregularMoon, InnerMoon, Belt, Trojan, Stray, Distant, Comet, LongComet };
 
 const char* bodyTypeName(BodyType t);
+inline bool isGiant(BodyType t) { return t == BodyType::GasGiant || t == BodyType::IceGiant; }
 inline bool isRocky(BodyType t) { return t != BodyType::Star && t != BodyType::GasGiant && t != BodyType::IceGiant; }
 
 // The kind of ground the terrain shaders know it as.

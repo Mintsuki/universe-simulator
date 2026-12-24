@@ -349,11 +349,20 @@ Other worlds have weather of their own, and it changes with time as well:
   shrink and grow, and pale and redden over the years. Lesser ovals form and fade
   within months. Thunderstorms burst out for days, and every few years a great one,
   whose wake fills its belt all round the planet. Whole belts fade and return. Round
-  the poles cyclones jostle each other, or a six-sided jet runs; there are aurorae,
-  and lightning where it boils up.
+  the poles cyclones wind up the clouds around them and jostle each other, or a
+  six-sided jet runs; there are aurorae, and lightning where it boils up.
 - *Ice giants:* streaks of methane ice that last a day or two, dark spots that drift
   towards the equator and fall apart within some years, and a bright hood over the
   pole that has summer.
+- *The sky of a giant:* there is no ground. One flies down between banks and towers of
+  cloud, through the gaps in them to a dim world between two decks, and into the brown
+  murk of the lower one, where it gets no deeper than some hundred kilometres under the
+  level of 1 bar. Bright zones are high closed cloud, in the dark belts one looks down on
+  what lies below. Thunderstorms taller than any mountain well up, spread into anvils a
+  thousand kilometres long, throw their shadows on the clouds beneath and fall apart
+  within half a day; by night their own lightning shows them, and the light of the rings.
+  One drifts with the wind there, and the panel tells height, pressure, temperature and
+  the nearest storm.
 
 **Rendering.** All positions use 64-bit integer cells plus double offsets, so
 precision holds from intergalactic distances to standing on a planet. Rendering
@@ -423,6 +432,11 @@ passes FRAMES LABEL       (how long each drawing pass takes, on average)
 shaders DIR               (go on with the shaders of another directory, to compare the same
                            picture; best after `pause`)
 giantview I oval|outbreak K RADII                   (over the K-th of the storms of a giant by day)
+giantstorm I AGE DIST ALT PITCH [TURN]              (before a thunderstorm in the sky of a giant at that
+                           point of its life, 0..1; below 0: by night; TURN: degrees from the sun)
+giantstorm again          (the same one from the same side, some time later)
+lowview I K RADII         (over the K-th strongest low of a world with weather by day; from 5 on:
+                           tropical storms)
 dustview I RADII          (over a dust storm of a desert world, when there is one)
 listen FILE [SECONDS]     (take further lines from a file as soon as it is there, again and
                            again, until none has come for so long: to steer a running game)

@@ -147,6 +147,9 @@ public:
     // Moons and planets standing between a body and its star.
     void setEclipses(Shader& s, const StarSystem& sys, int index, double simTime);
     double surfaceHeight(const Body& b, const dvec3& dirBody);
+    float gone = 0.0f;       // how far the sky of a giant (GiantRenderer) stands for the air of ...
+    uint64_t goneBody = 0;   // ... this one
+    const Texture& cloudNoise() { ensureCloudNoise(); return cloudNoise_; }
     const PlanetMacro* macro(uint64_t id) const {
         auto it = planets_.find(id);
         return it == planets_.end() ? nullptr : it->second->macro.get();

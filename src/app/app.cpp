@@ -157,6 +157,7 @@ void App::attachToBody(int i) {
     dquat qi = glm::inverse(q);
     camLocalPos_ = qi * (cam_.pos - sys.bodyPos(i));
     camLocalRot_ = glm::normalize(qi * cam_.orient);
+    camTime_ = world_->simTime;
 }
 
 void App::lookAt(const dvec3& worldDir, const dvec3* upVec) {
@@ -329,6 +330,8 @@ void App::computeScaleDistance() {
                     d -= systemRenderer_->surfaceHeight(*world_, (int)i, dirBody);
                 }
             }
+            // (Among the clouds of a giant it is their size that counts.)
+            if (isGiant(b.type)) d = std::max(d + giants::cloudUnit(b), 0.5 * giants::cloudUnit(b));
             best = std::min(best, std::max(d, 0.5));
         }
     }
@@ -382,6 +385,14 @@ void App::updateCamera(double dt) {
         int bi = sys->findById(camFrameId_);
         if (bi >= 0) {
             const Body& b = sys->bodies[bi];
+            if (camCorot_ && isGiant(b.type)) {
+                // Nothing to stand on: close by one drifts with the wind, like a balloon.
+                const double r = glm::length(camLocalPos_), near = giants::nearness(b, r - b.radius);
+                const dquat w = glm::angleAxis(giants::jet(b, std::asin(std::clamp(camLocalPos_.z / r, -1.0, 1.0))) * near * (world_->simTime - camTime_), dvec3(0, 0, 1));
+                camLocalPos_ = w * camLocalPos_;
+                camLocalRot_ = glm::normalize(w * camLocalRot_);
+                camTime_ = world_->simTime;
+            }
             dquat q = camCorot_ ? b.orientation(world_->simTime) : dquat(1, 0, 0, 0);
             cam_.pos = sys->bodyPos(bi) + q * camLocalPos_;
             cam_.orient = glm::normalize(q * camLocalRot_);
@@ -443,6 +454,7 @@ void App::updateCamera(double dt) {
             double r = glm::length(rel);
             if (r > b.radius * b.reach()) continue;
             double ground = b.radius;
+            if (isGiant(b.type)) ground += giants::lowest(b); // (nothing to stand on: down into the murk)
             if (isRocky(b.type) && systemRenderer_) {
                 dvec3 dirBody = glm::inverse(b.orientation(world_->simTime)) * (rel / r);
                 ground += systemRenderer_->surfaceHeight(*world_, (int)i, dirBody);
@@ -471,6 +483,7 @@ void App::updateCamFrame() {
             dquat qi = glm::inverse(q);
             camLocalPos_ = qi * (cam_.pos - sys->bodyPos(bi));
             camLocalRot_ = glm::normalize(qi * cam_.orient);
+            camTime_ = world_->simTime;
         }
     }
 }
@@ -874,6 +887,15 @@ void App::updateShip(double dt) {
         dvec3 rel = cam_.pos - sys.bodyPos((int)i);
         double r = glm::length(rel);
         if (r > b.radius * b.reach()) continue;
+        if (isGiant(b.type)) {
+            // No ground: one sinks into the murk until the air is as dense as the ship.
+            const double least = b.radius + giants::lowest(b);
+            if (r < least) {
+                cam_.pos = sys.bodyPos((int)i) + rel / r * least;
+                cam_.vel = b.vel;
+            }
+            continue;
+        }
         dquat q = b.orientation(world_->simTime);
         dvec3 dirB = glm::inverse(q) * (rel / r);
         double ground = b.radius + (isRocky(b.type) ? systemRenderer_->surfaceHeight(*world_, (int)i, dirB) : 0.0) + 2.0;
@@ -913,7 +935,22 @@ void App::drawUi() {
                     dvec3 dirBody = glm::inverse(b.orientation(world_->simTime)) * glm::normalize(cam_.pos - sys.bodyPos(bi));
                     alt -= systemRenderer_->surfaceHeight(*world_, bi, dirBody);
                 }
-                ImGui::Text("Near %s, altitude %s%s", b.name.c_str(), formatDistance(alt).c_str(), camCorot_ ? " (surface frame)" : "");
+                if (isGiant(b.type) && alt < 12.0 * giants::cloudUnit(b)) {
+                    // Heights count from where the pressure is 1 bar. It is an adiabat below, and hardly warmer above.
+                    const double H = b.atm.scaleHeightR, u = giants::cloudUnit(b), bar = std::exp(-alt / H), T = b.temperature * std::max(std::pow(bar, 0.3), 0.75);
+                    ImGui::Text("In the sky of %s, %s %s the 1 bar level%s", b.name.c_str(), formatDistance(std::abs(alt)).c_str(), alt < 0 ? "below" : "above", shipMode_ ? "" : ", drifting with the wind");
+                    ImGui::Text("Pressure %.3g bar, %.0f K. %s", bar, T, alt < -2.7 * u ? "Inside the lower clouds" : alt < -0.95 * u ? "Between the cloud decks" : alt < 0.45 * u ? "Among the upper clouds" : "Above the clouds");
+                    std::vector<giants::Cell> cells;
+                    const dvec3 dirB = glm::inverse(b.orientation(world_->simTime)) * glm::normalize(cam_.pos - sys.bodyPos(bi));
+                    giants::cells(b, world_->simTime, dirB, 1500000.0, cells);
+                    if (!cells.empty()) {
+                        const giants::Cell& c = cells[0];
+                        const dvec3 e = glm::normalize(glm::cross(dvec3(0, 0, 1), dirB)), n = glm::cross(dirB, e), to = c.dir - dirB;
+                        static const char* way[8] = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"};
+                        ImGui::Text("Thunderstorm, %s, %s to the %s", c.age < 0.32 ? "growing" : c.age < 0.68 ? "mature" : "fading", formatDistance(glm::length(to) * b.radius).c_str(),
+                                    way[(int)std::lround(std::atan2(glm::dot(to, e), glm::dot(to, n)) / (PI / 4.0) + 8.0) % 8]);
+                    }
+                } else ImGui::Text("Near %s, altitude %s%s", b.name.c_str(), formatDistance(alt).c_str(), camCorot_ ? " (surface frame)" : "");
                 const auto& wx = systemRenderer_->planets()->localWeather();
                 if (wx.body == b.id) {
                     static const char* compass[8] = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"};
@@ -3159,6 +3196,64 @@ void App::runScript() {
             cam_.pos = sys->bodyPos(i) + out * (b.radius * dist);
             lookAt(-out);
             attachToBody(i);
+        } else if (cmd == "giantstorm") {
+            // giantstorm <body> <age> <distance m> <altitude m> <pitch> [turn]: before a thunderstorm of a giant that is so old
+            // (0..1), by day (age below 0: at night); turn: from where, in degrees from the sun's side.
+            // giantstorm again: the same one from the same side as it is now
+            std::string first;
+            ss >> first;
+            StarSystem* sys = world_->system.get();
+            GiantStorm& g = giantStorm_;
+            const bool again = first == "again";
+            if (!again) {
+                g = GiantStorm();
+                g.body = std::atoi(first.c_str());
+                ss >> g.age >> g.dist >> g.alt >> g.pitch >> g.turn;
+            }
+            if (!sys || g.body < 0 || g.body >= (int)sys->bodies.size() || !isGiant(sys->bodies[g.body].type)) {
+                LOGW("giantstorm: body %d is no giant", g.body);
+                continue;
+            }
+            const Body& b = sys->bodies[g.body];
+            dvec3 sun;
+            sys->irradiance(b.pos, &sun);
+            const dquat q = b.orientation(world_->simTime);
+            const dvec3 sunB = glm::inverse(q) * sun;
+            std::vector<giants::Cell> all;
+            const giants::Cell* best = nullptr;
+            if (again) {
+                giants::cells(b, world_->simTime, g.dir, 9.0e6, all);
+                for (const giants::Cell& c : all)
+                    if (c.seed == g.seed) best = &c;
+                if (!best) LOGW("giantstorm: it is gone");
+            } else {
+                const dvec3 side = glm::normalize(glm::cross(dvec3(0, 0, 1), sunB));
+                giants::cells(b, world_->simTime, glm::normalize(g.age < 0.0 ? -sunB + side * 0.5 : sunB + side * 0.9 + dvec3(0, 0, 0.2)), 0.25 * b.radius, all);
+                double score = -1e9;
+                for (const giants::Cell& c : all) {
+                    const double x = c.radius / 40000.0 / (giants::cloudUnit(b) / 27000.0) - 6.0 * std::abs(c.age - std::abs(g.age));
+                    if (x > score) score = x, best = &c;
+                }
+                if (!best) LOGW("giantstorm: none there now");
+            }
+            if (!best) continue;
+            g.seed = best->seed;
+            g.dir = best->dir;
+            const dvec3 up = best->dir;
+            if (!again) {
+                const dvec3 to = glm::normalize(sunB - up * glm::dot(sunB, up)), across = glm::cross(up, to);
+                const double a = g.turn * PI / 180.0;
+                g.from = to * std::cos(a) + across * std::sin(a);
+            }
+            const dvec3 from = glm::normalize(g.from - up * glm::dot(g.from, up)), at = glm::normalize(up + from * (g.dist / b.radius));
+            const dvec3 way = -glm::normalize(from - at * glm::dot(from, at));
+            const double p = g.pitch * PI / 180.0;
+            cam_.pos = sys->bodyPos(g.body) + q * (at * (b.radius + g.alt));
+            const dvec3 upW = q * at;
+            lookAt(q * (way * std::cos(p) + at * std::sin(p)), &upW);
+            attachToBody(g.body);
+            LOGI("giantstorm: age %.2f, tower %.2f of %.0f km, anvil %.2f of %.0f km, sun %.0f deg high", best->age, best->tower, best->radius / 1000.0, best->anvil, best->anvilRadius / 1000.0,
+                 std::asin(glm::dot(best->dir, sunB)) * 180.0 / PI);
         } else if (cmd == "dustview") {
             // dustview <body> <distance in radii> [tries]: over the greatest dust storm of a desert world by day, when
             // there is one

@@ -94,6 +94,32 @@ void Renderer::buildNoise3D() {
     glGenerateMipmap(GL_TEXTURE_3D);
 }
 
+const Texture& Renderer::slope3D() {
+    if (slope3D_.id) return slope3D_;
+    const int N = 192, CELLS = 16;
+    std::vector<uint8_t> data((size_t)N * N * N * 4, 255);
+    JobSystem::get().parallelFor(N, [&](int z) {
+        for (int y = 0; y < N; y++)
+            for (int x = 0; x < N; x++) {
+                const dvec3 p = (dvec3(x, y, z) + 0.5) * ((double)CELLS / N), fl = glm::floor(p), f = p - fl;
+                const dvec3 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0), du = 30.0 * f * f * (f * (f - 2.0) + 1.0);
+                dvec3 slope(0.0);
+                for (int i = 0; i < 8; i++) {
+                    const ivec3 d(i & 1, (i >> 1) & 1, (i >> 2) & 1), c = (ivec3(fl) + d) & (CELLS - 1);
+                    const dvec3 g = cnoise::grad(cnoise::hash3(c.x, c.y, c.z, 1000u)), w = glm::mix(1.0 - u, u, dvec3(d)), dw = du * (dvec3(d) * 2.0 - 1.0);
+                    const double v = glm::dot(g, f - dvec3(d));
+                    slope += g * (w.x * w.y * w.z) + v * dvec3(dw.x * w.y * w.z, w.x * dw.y * w.z, w.x * w.y * dw.z);
+                }
+                uint8_t* o = &data[(((size_t)z * N + y) * N + x) * 4];
+                for (int k = 0; k < 3; k++) o[k] = (uint8_t)std::clamp((int)std::lround((slope[k] * 1.1 / 6.0 + 0.5) * 255.0), 0, 255);
+            }
+    });
+    slope3D_.create3D(N, N, N, GL_RGBA8, 6);
+    glTexSubImage3D(GL_TEXTURE_3D, 0, 0, 0, 0, N, N, N, GL_RGBA, GL_UNSIGNED_BYTE, data.data());
+    glGenerateMipmap(GL_TEXTURE_3D);
+    return slope3D_;
+}
+
 void Renderer::resize(int w, int h) {
     if (w == w_ && h == h_) return;
     w_ = w;

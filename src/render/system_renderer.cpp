@@ -1,4 +1,4 @@
-#include "system/giant_weather.h"
+#include "render/giant_renderer.h"
 #include "render/system_renderer.h"
 #include "core/rng.h"
 #include "render/planet_renderer.h"
@@ -69,6 +69,8 @@ bool SystemRenderer::init(Renderer& r) {
     ok &= planets_->init(r);
     compact_ = std::make_unique<CompactRenderer>();
     ok &= compact_->init();
+    sky_ = std::make_unique<GiantRenderer>();
+    ok &= sky_->init();
     return ok;
 }
 
@@ -83,6 +85,7 @@ void SystemRenderer::reload() {
     if (planets_) planets_->reload();
     if (small_) small_->reload();
     if (compact_) compact_->reload();
+    if (sky_) sky_->reload();
 }
 
 void SystemRenderer::buildSphere() {
@@ -241,6 +244,7 @@ void SystemRenderer::render(Renderer& r, const FrameView& v, World& w, int selec
             star_.set("uSeed", (float)(b.id % 997) * 0.13f);
             r.noise3D().bind(5);
         } else if (b.type == BodyType::GasGiant || b.type == BodyType::IceGiant) {
+            if ((float)giants::nearness(b, glm::length(sys.bodyPos((int)i) - v.camPos) - b.radius) >= 1.0f) continue; // (renderPost() draws its sky)
             giant_.use();
             giant_.set("uCenter", toF(rel));
             giant_.set("uRadius", (float)b.radius);
@@ -248,62 +252,10 @@ void SystemRenderer::render(Renderer& r, const FrameView& v, World& w, int selec
             giant_.set("uLightDir", toF(lightDir));
             giant_.set("uIrradiance", (float)(E * W_TO_SCENE));
             giant_.set("uLightColor", lightColor);
-            giant_.setArr("uBand", b.surf.bandColors, 4);
-            giant_.set("uBandCount", b.surf.bandCount);
-            giant_.set("uTurb", b.surf.turbulence);
-            giant_.set("uSeed", (float)(b.surf.seed % 1000) * 0.0137f);
-            {
-                // Band weather: a two-phase flow map (bounded shear, re-forming each
-                // epoch), with the phases computed here in double precision.
-                const double P = 5.0e5;
-                double x = simT / P;
-                giant_.set("uPhase0", (float)((x - std::floor(x)) * P));
-                giant_.set("uPhase1", (float)((x + 0.5 - std::floor(x + 0.5)) * P));
-                giant_.set("uEpoch0", (float)std::fmod(std::floor(x), 97.0));
-                giant_.set("uEpoch1", (float)std::fmod(std::floor(x + 0.5) + 0.5, 97.0));
-                giant_.set("uPhaseW", (float)(1.0 - std::abs((x - std::floor(x)) * 2.0 - 1.0)));
-                // Clouds of ice last a day or two.
-                const double ICE = 1.1e5;
-                x = simT / ICE;
-                giant_.set("uIce0", (float)((x - std::floor(x)) * ICE));
-                giant_.set("uIce1", (float)((x + 0.5 - std::floor(x + 0.5)) * ICE));
-                giant_.set("uIceEpoch0", (float)std::fmod(std::floor(x), 97.0) * 1.7f);
-                giant_.set("uIceEpoch1", (float)std::fmod(std::floor(x + 0.5) + 0.5, 97.0) * 1.7f);
-                giant_.set("uIceW", (float)(1.0 - std::abs((x - std::floor(x)) * 2.0 - 1.0)));
-                // What lives in them.
-                const giants::Weather w = giants::weather(b, simT);
-                vec4 A[giants::VORTICES], B[giants::VORTICES], plumes[giants::PLUMES], C[2 * giants::CYCLONES];
-                vec2 Q[giants::PLUMES];
-                int n = 0;
-                for (const giants::Vortex& o : w.vortex) {
-                    if (o.strength <= 0.0f || o.radius <= 0.0f) continue;
-                    A[n] = vec4((float)(std::cos(o.lat) * std::cos(o.lon)), (float)(std::cos(o.lat) * std::sin(o.lon)), (float)std::sin(o.lat), o.radius);
-                    B[n++] = vec4(o.strength, o.red, o.squash, o.spin);
-                }
-                giant_.set("uVortices", n);
-                if (n) giant_.setArr("uVortexA", A, n), giant_.setArr("uVortexB", B, n);
-                for (int k = 0; k < giants::PLUMES; k++) {
-                    plumes[k] = vec4((float)w.plume[k].lat, (float)std::remainder(w.plume[k].lon, 2.0 * PI), w.plume[k].wake, w.plume[k].width);
-                    Q[k] = vec2(w.plume[k].strength, w.plume[k].fresh);
-                }
-                giant_.setArr("uPlumeA", plumes, giants::PLUMES);
-                glUniform2fv(giant_.loc("uPlumeB"), giants::PLUMES, &Q[0].x);
-                for (int k = 0; k < 2 * giants::CYCLONES; k++) C[k] = w.cyclone[k / giants::CYCLONES][k % giants::CYCLONES];
-                giant_.setArr("uCyclone", C, 2 * giants::CYCLONES);
-                const int count[2] = {w.cyclones[0], w.cyclones[1]}, hexagon[2] = {w.hexagon[0], w.hexagon[1]};
-                glUniform1iv(giant_.loc("uCyclones"), 2, count);
-                glUniform1iv(giant_.loc("uHexagon"), 2, hexagon);
-                glUniform1fv(giant_.loc("uHexTurn"), 2, w.hexTurn);
-                giant_.set("uMurkTurn", w.murkTurn);
-                giant_.set("uYears", w.belts);
-                giant_.set("uDays", (float)std::fmod(simT / 86400.0, 4096.0));
-                giant_.set("uSunZ", (float)(glm::inverse(b.orientation(simT)) * dvec3(lightDir)).z);
-                giant_.set("uWallTime", (float)std::fmod(v.time, 3600.0));
-            }
+            GiantRenderer::setClouds(r, giant_, b, simT, (glm::inverse(b.orientation(simT)) * dvec3(lightDir)).z);
+            giant_.set("uWallTime", (float)std::fmod(v.time, 3600.0));
             planets_->setEclipses(giant_, sys, (int)i, simT);
-            giant_.set("uNoise3D", 5);
             giant_.set("uHasRings", b.rings ? 1 : 0);
-            giant_.set("uIceGiant", b.type == BodyType::IceGiant ? 1 : 0);
             giant_.set("uRingRadii", vec2((float)b.ringInner, (float)b.ringOuter));
             giant_.set("uPxAngle", (float)(2.0 * std::tan(v.fovY * 0.5) / v.height));
             r.noise3DMip().bind(5);
@@ -510,7 +462,20 @@ void SystemRenderer::render(Renderer& r, const FrameView& v, World& w, int selec
 
 void SystemRenderer::renderPost(Renderer& r, const FrameView& v, World& w) {
     if (!w.system || !planets_) return;
-    planets_->renderAtmospheres(r, v, *w.system, w.simTime);
+    const StarSystem& sys = *w.system;
+    // Close to a giant its sky takes over from the globe and the air drawn round it.
+    int giant = -1;
+    float near = 0.0f;
+    for (int i : sys.heavy()) {
+        const Body& b = sys.bodies[i];
+        if (!b.alive || (b.type != BodyType::GasGiant && b.type != BodyType::IceGiant)) continue;
+        const float f = (float)giants::nearness(b, glm::length(sys.bodyPos(i) - v.camPos) - b.radius);
+        if (f > near) near = f, giant = i;
+    }
+    planets_->gone = near;
+    planets_->goneBody = giant >= 0 ? sys.bodies[giant].id : 0;
+    planets_->renderAtmospheres(r, v, sys, w.simTime);
+    if (giant >= 0) sky_->render(r, v, sys, giant, w.simTime, planets_->cloudNoise(), near);
     planets_->renderPrecipitation(r, v, *w.system, w.simTime);
     planets_->renderLightning(r, v, *w.system, w.simTime);
 }

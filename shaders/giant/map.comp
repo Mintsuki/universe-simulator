@@ -1,0 +1,60 @@
+// Maps of the clouds of a giant around the camera, for giant/sky.frag: a square of the tangent plane for
+// each of three levels, some rows at a time.
+//   A: rgb colour, a how closed the upper clouds are
+//   B: r how much higher or lower they stand, g towers of thunderstorms, b their anvils, a how far it is to the nearest of those (km)
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(rgba16f, binding = 0) uniform writeonly image2DArray oA;
+layout(rgba16f, binding = 1) uniform writeonly image2DArray oB;
+
+const float PI = 3.14159265358979;
+#include "giant/clouds.glsl"
+
+uniform int uLevel, uSize;
+uniform ivec2 uRows;           // from, to
+uniform vec3 uN, uE1, uE2;     // middle and axes of the square (body frame)
+uniform float uHalf, uRkm;     // half its width, radius of the planet (km)
+uniform float uCell;           // size of the clouds: 1 for Jupiter
+uniform float uBright;         // how bright the brightest bands are
+uniform int uCells;
+uniform vec4 uCellA[40];       // thunderstorms: direction (body frame), radius of the tower (km)
+uniform vec4 uCellB[40];       // how far grown 0..1, radius of the anvil (km), its thickness 0..1, a number of its own
+uniform vec3 uAlong;           // where the anvils trail off to
+
+void main() {
+    ivec2 id = ivec2(gl_GlobalInvocationID.xy) + ivec2(0, uRows.x);
+    if (id.x >= uSize || id.y >= uRows.y) return;
+    vec2 q = ((vec2(id) + 0.5) / float(uSize) * 2.0 - 1.0) * uHalf;
+    vec3 d = normalize(uN * uRkm + uE1 * q.x + uE2 * q.y);
+    gPx = 2.0 * uHalf / float(uSize) / uRkm;
+    vec3 col = giantAlbedo(d);
+    // Bright zones are high, closed cloud; in the dark belts it sinks and breaks, and one looks down on
+    // what lies deeper.
+    float bright = dot(col, vec3(0.3, 0.5, 0.2)) / max(uBright, 0.05), high = smoothstep(0.42, 0.98, bright);
+    float cover = mix(0.4, 0.97, high), lift = mix(-0.75, 0.4, high), away = gFreshAt * uRkm;
+    lift += 0.55 * gOval + 0.6 * gWake;
+    cover = max(cover, max(0.98 * gOval, 0.9 * gWake));
+    // A great outbreak is a crowd of towers, every one at another height, under lids that run together.
+    float tower = 0.0, anvil = 0.0;
+    if (gFresh > 0.0) {
+        float many = uRkm / (190.0 * uCell), crowd = tn(d * many + vec3(uSeed, 0.0, uDays * 1.7), gPx * many) + 0.6 * tn(d * many * 2.3 + vec3(uDays * 2.9, uSeed, 0.0), gPx * many * 2.3);
+        tower = gFresh * clamp(0.42 + 0.85 * crowd, 0.0, 1.0);
+        anvil = gFresh * clamp(0.3 + 0.9 * tn(d * many * 0.4 + vec3(uDays * 1.1, 5.0, uSeed), gPx * many * 0.4), 0.0, 0.8);
+    }
+    for (int i = 0; i < uCells; i++) {
+        vec3 dd = (d - uCellA[i].xyz) * uRkm;
+        float r = length(dd), R = uCellA[i].w, A = uCellB[i].y, reach = max(R * 1.9, A * 1.9);
+        away = min(away, max(r - reach, 0.0));
+        if (r > reach) continue;
+        // (A cluster of towers, not a cylinder.)
+        vec3 e = normalize(cross(vec3(0.0, 0.0, 1.0), uCellA[i].xyz)), n = cross(uCellA[i].xyz, e);
+        float th = atan(dot(dd, n), dot(dd, e)), s = uCellB[i].w * 6.2832;
+        float rag = 1.0 + 0.2 * sin(2.0 * th + s) + 0.14 * sin(3.0 * th + s * 2.7) + 0.1 * sin(5.0 * th + s * 5.1);
+        tower = max(tower, uCellB[i].x * smoothstep(1.25, 0.25, r / (R * rag)));
+        vec3 a = dd - uAlong * A * 0.55;
+        float along = dot(a, uAlong), across = length(a - uAlong * along);
+        anvil = max(anvil, uCellB[i].z * smoothstep(1.0, 0.25, length(vec2(along * 0.8, across * 1.25)) / A));
+    }
+    cover = max(cover, smoothstep(0.1, 0.6, tower));
+    imageStore(oA, ivec3(id, uLevel), vec4(col, cover));
+    imageStore(oB, ivec3(id, uLevel), vec4(lift, tower, anvil, min(away, 6e4)));
+}

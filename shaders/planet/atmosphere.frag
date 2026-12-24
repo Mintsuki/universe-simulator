@@ -19,6 +19,7 @@ uniform sampler2D uDepth;
 uniform vec3 uCenterRel;      // planet centre relative to the camera (world, m)
 uniform vec3 uSunColor;
 uniform float uSunIrr;
+uniform float uGone;          // 0..1: how far the sky of a giant has taken over (giant/show.frag)
 uniform samplerCube uElevCube;   // ground level for the weather: cloud bases rise over highlands
 uniform int uHasElev;
 uniform vec3 uCloudColor;
@@ -259,8 +260,8 @@ void main() {
             }
         }
         sum *= 1.05; // rough multiple scattering boost
-        outColor = vec4(min(sum * uSunIrr * uSunColor * exposure(), vec3(2e4)), 1.0);
-        outTrans = vec4(uAtmoDebug == 1 ? vec3(0.0) : air * through, 1.0);
+        outColor = vec4(min(sum * uSunIrr * uSunColor * exposure(), vec3(2e4)) * (1.0 - uGone), 1.0);
+        outTrans = vec4(uAtmoDebug == 1 ? vec3(0.0) : mix(air * through, vec3(1.0), uGone), 1.0);
         return;
     }
 
@@ -325,6 +326,6 @@ void main() {
     }
     // Rough multiple scattering boost.
     L *= 1.05;
-    outColor = vec4(min(L * uSunIrr * uSunColor * exposure(), vec3(2e4)), 1.0);
-    outTrans = vec4(uAtmoDebug == 1 ? vec3(0.0) : Tv, 1.0);
+    outColor = vec4(min(L * uSunIrr * uSunColor * exposure(), vec3(2e4)) * (1.0 - uGone), 1.0);
+    outTrans = vec4(uAtmoDebug == 1 ? vec3(0.0) : mix(Tv, vec3(1.0), uGone), 1.0);
 }

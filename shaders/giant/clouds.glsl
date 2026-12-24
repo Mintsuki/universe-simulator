@@ -5,6 +5,7 @@
 #define GIANT_CLOUDS_GLSL
 
 uniform sampler3D uNoise3D;
+uniform sampler3D uSlope3D; // its slope, see Renderer::slope3D()
 uniform vec3 uBand[4];
 uniform float uBandCount;
 uniform float uTurb;
@@ -60,13 +61,8 @@ vec3 turnAbout(vec3 p, vec3 k, float a) { return p * cos(a) + cross(k, p) * sin(
 vec3 eddies(vec3 d, float many, float strength, float slide) {
     float px = gPx * many;
     if (px > 0.8) return d;
-    // (Smooth hills: a gradient taken across the grid of the noise would break the curls in steps.)
-    px = max(px, 0.3);
-    const float e = 0.5;
-    vec3 p = d * many + vec3(uSeed * 3.1, slide, uSeed);
-    float n = tn(p, px);
-    vec3 g = vec3(tn(p + vec3(e, 0.0, 0.0), px), tn(p + vec3(0.0, e, 0.0), px), tn(p + vec3(0.0, 0.0, e), px)) - n;
-    return normalize(d + cross(d, g) * (strength / (e * many)));
+    vec3 g = (textureLod(uSlope3D, (d * many + vec3(uSeed * 3.1, slide, uSeed)) * 0.0625, log2(max(px, 0.2) * 12.0)).rgb - 0.5) * 5.4;
+    return normalize(d + cross(d, g) * (strength / many));
 }
 
 // The banded pattern after phaseT seconds of zonal shear from a fresh state.
@@ -101,14 +97,19 @@ vec3 bandAlbedo(vec3 d, float phaseT, float epoch) {
 
 // How freshly it boils up at a place: 0..1 (lightning goes with it).
 float gFresh = 0.0;
+float gFreshAt = 9.0; // how far off the nearest of that begins (rad)
+float gWake = 0.0, gOval = 0.0; // the same for the wake of an outbreak, and the inside of a great oval
 
 // Convective outbreaks: white heads, and wakes torn up by the shear.
 vec3 outbreaks(vec3 col, vec3 d) {
     float lat = asin(clamp(d.z, -1.0, 1.0)), lon = atan(d.y, d.x);
-    gFresh = 0.0;
+    gFresh = gWake = 0.0;
+    gFreshAt = 9.0;
     for (int i = 0; i < 5; i++) {
         float strength = uPlumeB[i].x, width = uPlumeA[i].w;
-        if (strength <= 0.0 || abs(lat - uPlumeA[i].x) > width * 3.5) continue;
+        if (strength <= 0.0) continue;
+        if (uPlumeB[i].y > 0.0) gFreshAt = min(gFreshAt, max(distance(d, vec3(cos(uPlumeA[i].x) * vec2(cos(uPlumeA[i].y), sin(uPlumeA[i].y)), sin(uPlumeA[i].x))) - width * 4.0, 0.0));
+        if (abs(lat - uPlumeA[i].x) > width * 3.5) continue;
         float way = sign(uPlumeA[i].z), len = abs(uPlumeA[i].z), x = mod((lon - uPlumeA[i].y) * way, 2.0 * PI);
         float ahead = x > PI ? x - 2.0 * PI : x; // (negative: before the head)
         // Turbulence of its own size, drawn out along the wake, that never stands still.
@@ -128,6 +129,7 @@ vec3 outbreaks(vec3 col, vec3 d) {
         vec3 white = vec3(0.97, 0.96, 0.93) * clamp(0.76 + 0.34 * n2 + 0.16 * n, 0.5, 1.0);
         col = mix(col, white, clamp(max(wake * strength * 0.85, head * (0.9 + 0.1 * smoothstep(-0.5, 0.0, n2))), 0.0, 1.0));
         gFresh = max(gFresh, uPlumeB[i].y * smoothstep(2.2, 0.6, r));
+        gWake = max(gWake, wake * strength);
     }
     return col;
 }
@@ -197,6 +199,7 @@ vec3 giantAlbedo(vec3 d) {
     float colat = acos(clamp(abs(d.z), 0.0, 1.0));
     vec3 col = mix(bandAlbedo(dw, uPhase1, uEpoch1), bandAlbedo(dw, uPhase0, uEpoch0), uPhaseW);
     col = outbreaks(col, d);
+    gOval = 0.0;
     // Vortices: ovals drifting with their jet and turning, their clouds wound up inside.
     for (int i = 0; i < uVortices; i++) {
         vec3 sc = uVortexA[i].xyz;
@@ -214,6 +217,7 @@ vec3 giantAlbedo(vec3 d) {
         vec3 white = vec3(0.93, 0.91, 0.86), brick = uBand[3] * vec3(1.05, 0.78, 0.68);
         vec3 sCol = (uIceGiant == 1 ? col * vec3(0.42, 0.52, 0.7) : mix(white, brick, red)) * (0.9 + 0.2 * rings + 0.12 * wisp);
         col = mix(col, sCol, smoothstep(1.05, 0.72, r + 0.12 * wisp) * 0.9 * strength);
+        gOval = max(gOval, smoothstep(1.1, 0.6, r) * strength);
         col *= 1.0 - 0.17 * strength * smoothstep(1.3, 1.02, r) * smoothstep(0.84, 1.0, r); // dark collar
         // Air pushed up over the storm freezes into bright companion clouds, which change from day to day.
         if (uIceGiant == 1) {

@@ -9,6 +9,7 @@
 class PlanetRenderer;
 class SmallRenderer;
 class CompactRenderer;
+class GiantRenderer;
 class GalaxyRenderer;
 
 struct BodyScreenInfo {
@@ -52,6 +53,7 @@ private:
     std::unique_ptr<PlanetRenderer> planets_;
     std::unique_ptr<CompactRenderer> compact_;
     std::unique_ptr<SmallRenderer> small_;
+    std::unique_ptr<GiantRenderer> sky_;
     void buildSphere();
 };
 
