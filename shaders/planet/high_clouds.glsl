@@ -77,10 +77,14 @@ float hcBanks(vec3 p, vec4 w, float last, float foot, out float lost) {
     return dot(n, w) + (hcNoiseG(p, 43000.0, foot) - 0.5) * last;
 }
 
+// Towards where the weather has none of a kind of cloud, its banks shrink and dissolve. (They would be
+// cut off there in the thick of them, along the grid of the weather map.)
+float hcFew(float amt) { return 1.0 - smoothstep(0.02, 0.26, amt); }
+
 // How strong the tufted middle cloud is about a point.
 float altoFill(vec3 p, float amt, float foot) {
     float lost, banks = hcBanks(p, vec4(1.0, 0.85, 0.65, 0.6), 0.45, foot, lost);
-    return hcStep(0.2, 1.0, amt * 0.95 + banks, lost);
+    return hcStep(0.2, 1.0, amt * 0.95 + banks - 1.1 * hcFew(amt), lost);
 }
 const float ALTO_PITCH = 720.0, ALTO_SOFT = 0.9, CIRRO_PITCH = 270.0, CIRRO_SOFT = 0.85;
 
@@ -137,7 +141,7 @@ HighLayer highLayer(int k, vec3 pb, float t, float foot, int taps) {
         if (H.kind < 0.98 && amt > 0.02) {
             // Altostratus: thicker and thinner in banks, torn where there is little of it.
             float lost, banks = hcBanks(pBank + 9000.0, vec4(0.75, 0.7, 0.5, 0.4), 0.3, foot, lost), much = amt * smoothstep(0.1, 0.6, amt);
-            sheet = 0.9 * hcStep(0.3, 1.3, much * 0.95 + 0.14 + banks, lost);
+            sheet = 0.9 * hcStep(0.3, 1.3, much * 0.95 + 0.14 + banks - 0.9 * hcFew(amt), lost);
             // (Never quite even: long folds, thicker and thinner, with the sun showing through.)
             float folds = hcNoise(pBank * vec3(1.0, 1.0, 0.5), 43000.0, foot) * 0.5 + hcNoiseG(pBank * vec3(1.0, 1.0, 2.0), 86000.0, foot) * 0.6 + hcNoiseG(pBank, 10750.0, foot) * 0.3 - 0.7;
             sheet *= clamp(0.72 + 1.5 * folds, 0.2, 1.0);
@@ -175,13 +179,13 @@ HighLayer highLayer(int k, vec3 pb, float t, float foot, int taps) {
         // (Averaged over seven places, they have a good half of the ups and downs left to lose.)
         float lostF = 0.55 * hcLost(10750.0, foot);
         float fibre = hcStep(0.4, 0.66, 0.5 + (fine - 0.5) * 2.3 + (hair - 0.5) * 1.5, length(vec2(2.3 * lostF, 0.8 * hcLost(2687.5, foot))));
-        float patches = hcStep(0.42, 0.95, amt * 0.8 + (wide - 0.5) * 2.2 + (fine - 0.5) * 1.2, length(vec2(2.2 * lostW, 1.2 * lostF)));
+        float patches = hcStep(0.42, 0.95, amt * 0.8 + (wide - 0.5) * 2.2 + (fine - 0.5) * 1.2 - 1.2 * hcFew(amt), length(vec2(2.2 * lostW, 1.2 * lostF)));
         float streaks = patches * (0.12 + 0.88 * fibre);
         // Ripples: tiny heaps in rows, in patches with much clear sky between them.
         float ripples = 0.0;
         if (H.kind > 0.55) {
             float lostB, banks = hcBanks(pBank + 5000.0, vec4(1.4, 1.4, 1.1, 0.9), 0.6, foot, lostB);
-            H.fill = hcStep(0.25, 1.15, amt * 0.55 + banks + 0.12, lostB) * wR;
+            H.fill = hcStep(0.25, 1.15, amt * 0.55 + banks + 0.12 - 1.4 * hcFew(amt), lostB) * wR;
             float film = H.fill * 0.3;
             H.tufts = heaps(p + uHighEvo[2], CIRRO_PITCH, H.fill, CIRRO_SOFT, foot);
             ripples = film + (1.0 - film) * H.tufts;
