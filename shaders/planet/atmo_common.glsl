@@ -37,7 +37,9 @@ vec3 skyAmbientT(vec3 t, float muSun) {
     vec3 mieTint = uBetaM / max(max(uBetaM.r, max(uBetaM.g, uBetaM.b)), 1e-12);
     float thick = clamp((uBetaR.b * uHR + uBetaM.g * uHM) * 4.0, 0.0, 1.0);
     float day = smoothstep(-0.12, 0.25, muSun);
-    return mix(tint, mieTint, clamp(uBetaM.g * uHM * 8.0, 0.0, 0.8)) * t * day * 0.1 * thick + vec3(0.002) * day;
+    // (What the air has taken out of a low sun's light, blue above all, is just what comes from the sky.)
+    vec3 left = mix(t, vec3(dot(t, vec3(0.3, 0.5, 0.2))), 0.8);
+    return mix(tint, mieTint, clamp(uBetaM.g * uHM * 8.0, 0.0, 0.8)) * left * day * 0.1 * thick + vec3(0.002) * day;
 }
 
 vec3 skyAmbient(float r, float muSun) { return skyAmbientT(transmittanceToTop(r, max(muSun, 0.02)), muSun); }
