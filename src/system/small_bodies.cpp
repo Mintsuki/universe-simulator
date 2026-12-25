@@ -1,4 +1,5 @@
 #include "system/small_bodies.h"
+#include "system/stability.h"
 #include "core/rng.h"
 #include "core/log.h"
 #include "core/jobs.h"
@@ -207,7 +208,7 @@ void addSmallBodies(StarSystem& sys, const SmallSetup& s) {
     for (int pi : planets) {
         const Body P = sys.bodies[pi];
         Rng q(hashCombine(P.id, 0x1223E6ull));
-        const double hill = P.sma * (1.0 - P.ecc) * std::cbrt(P.mass / (3.0 * s.starMass));
+        const double hill = stability::hill(P.sma, P.mass, s.starMass), room = 0.72 * hill * stability::moon(P.ecc, 0.02, false);
         int count = regular[pi];
         auto add = [&](Body b) {
             b.name = P.name + " " + romanNumeral(++count);
@@ -215,15 +216,17 @@ void addSmallBodies(StarSystem& sys, const SmallSetup& s) {
             sys.bodies.push_back(b);
         };
         if (isGiant(pi)) {
-            const double lo = std::max({0.09 * hill, farMoon[pi] * 1.6, P.radius * 25.0}), hi = 0.42 * hill;
-            int left = P.type == BodyType::GasGiant ? q.irange(6, 14) : q.irange(3, 8);
+            const double lo = std::max({0.08 * hill, farMoon[pi] * 1.6, P.radius * 20.0}), hi = 0.62 * hill;
+            int left = P.type == BodyType::GasGiant ? q.irange(24, 64) : q.irange(8, 26);
             for (int g = 0; left > 0 && lo < hi * 0.8; g++) {
                 const bool back = q.chance(0.62);
-                const double a = q.range(lo, hi), e = q.range(0.1, back ? 0.42 : 0.3), inc = (back ? q.range(138, 174) : q.range(24, 55)) * PI / 180.0;
+                const double e = q.range(0.1, back ? 0.42 : 0.3), most = std::min(hi, 0.8 * hill * stability::moon(P.ecc, e + 0.03, back)); // (those that go the wrong way hold on farther out)
+                if (most < lo * 1.05) { left--; continue; }
+                const double a = q.range(lo, most), inc = (back ? q.range(138, 174) : q.range(24, 55)) * PI / 180.0;
                 const double lan = q.uniform() * TAU, peri = q.uniform() * TAU;
-                int n = std::min(left, q.chance(0.55) ? q.irange(2, 5) : 1);
+                int n = std::min(left, q.chance(0.55) ? q.irange(2, 9) : 1);
                 left -= n;
-                const double R0 = q.logUniform(12e3, 95e3);
+                const double R0 = q.logUniform(n > 1 ? 15e3 : 2e3, 95e3);
                 const Stuff what = P.sma / AU > s.frost * 3.0 ? Stuff::Ice : Stuff::Carbon;
                 for (int k = 0; k < n; k++) {
                     Body m = mk.make(hashCombine(P.id, 0x9000 + (uint64_t)g * 16 + k), k ? R0 * q.range(0.12, 0.45) : R0, what, P.sma / AU);
@@ -236,10 +239,10 @@ void addSmallBodies(StarSystem& sys, const SmallSetup& s) {
                 }
             }
             // Shepherds of the rings, and lumps too close in to have grown.
-            int n = P.rings ? q.irange(1, 3) : q.chance(0.5) ? 1 : 0;
+            int n = P.rings ? q.irange(2, 4) : q.irange(1, 3);
             for (int k = 0; k < n; k++) {
-                double a = (P.rings ? P.ringOuter * (1.04 + 0.12 * k) : P.radius * q.range(2.2, 3.2)) * q.range(1.0, 1.03);
-                if ((farMoon[pi] > 0 && a > farMoon[pi]) || a > 0.3 * hill) break; // (farther out, close to a star, it would soon fall)
+                double a = (P.rings ? P.ringOuter * (1.03 + 0.055 * k) : P.radius * (1.9 + 0.35 * k)) * q.range(1.0, 1.02);
+                if ((farMoon[pi] > 0 && a > farMoon[pi]) || a > room) break; // (farther out, close to a star, it would soon fall)
                 Body m = mk.make(hashCombine(P.id, 0x9800 + (uint64_t)k), q.logUniform(12e3, 85e3), P.sma / AU > s.frost ? Stuff::Ice : Stuff::Stone, P.sma / AU);
                 m.smallKind = SmallKind::InnerMoon;
                 double per = TAU * std::sqrt(a * a * a / P.gm());
@@ -253,12 +256,31 @@ void addSmallBodies(StarSystem& sys, const SmallSetup& s) {
                 m.rotPhase = std::atan2(lx.y, lx.x) - std::fmod(TAU * s.t / per, TAU);
                 add(m);
             }
-        } else if (q.chance(regular[pi] ? 0.15 : 0.5)) {
+            // Some share the orbit of a larger moon, a sixth of the way round before or behind it, and stay there.
+            for (size_t i = 0; i < big; i++) {
+                const Body M = sys.bodies[i];
+                if (M.parent != pi || M.level != 2 || !q.chance(0.22)) continue;
+                const dvec3 x = M.pos - P.pos, u = M.vel - P.vel, axis = glm::normalize(glm::cross(x, u));
+                for (int side : {1, -1}) {
+                    if (side < 0 && !q.chance(0.5)) continue;
+                    Body m = mk.make(hashCombine(P.id, 0x9C00 + (uint64_t)i * 2 + (side > 0)), q.logUniform(4e3, std::min(30e3, 0.12 * M.radius)), P.sma / AU > s.frost ? Stuff::Ice : Stuff::Stone, P.sma / AU);
+                    m.smallKind = SmallKind::InnerMoon;
+                    const dquat turn = glm::angleAxis(side * PI / 3.0, axis);
+                    m.pos = P.pos + turn * x;
+                    m.vel = P.vel + turn * u;
+                    m.parent = pi;
+                    m.level = 2;
+                    m.sma = M.sma, m.ecc = M.ecc, m.inc = M.inc;
+                    m.inStep = std::string("1:1 with ") + M.name + (side > 0 ? ", ahead of it" : ", behind it");
+                    add(m);
+                }
+            }
+        } else if (q.chance(regular[pi] ? 0.3 : 0.65)) {
             // Like Phobos and Deimos.
             int n = q.irange(1, 2);
             double a = P.radius * q.range(2.8, 6.0);
             for (int k = 0; k < n; k++, a *= q.range(2.2, 3.2)) {
-                if (a > 0.12 * hill || (farMoon[pi] > 0 && a > 0.33 * farMoon[pi])) break;
+                if (a > std::min(room, 0.3 * hill) || (farMoon[pi] > 0 && a > 0.33 * farMoon[pi])) break;
                 Body m = mk.make(hashCombine(P.id, 0x9900 + (uint64_t)k), q.logUniform(3.5e3, 16e3), Stuff::Carbon, P.sma / AU);
                 m.smallKind = SmallKind::InnerMoon;
                 double per = TAU * std::sqrt(a * a * a / P.gm());
@@ -392,6 +414,8 @@ void addSmallBodies(StarSystem& sys, const SmallSetup& s) {
 struct StarSystem::Track {
     std::vector<int> heavy;
     std::vector<dvec3> pos, vel; // [step * heavy.size() + k], steps + 1 of them
+    std::vector<double> bulge;   // J2 times the radius squared (0: none)
+    std::vector<dvec3> axis;
     std::vector<double> gm, radius, reach; // reach: within it a passer-by feels it as strongly as its own star
     int steps = 0;
     double h = 0;
@@ -494,6 +518,7 @@ void StarSystem::advanceSmall(const Track& T, const std::vector<int>& small) {
                     dvec3 d = at[k] - p;
                     double d2 = glm::dot(d, d);
                     a += d * (T.gm[k] / (d2 * std::sqrt(d2)));
+                    if ((int)k == par && T.bulge[k] > 0) a += stability::bulge(-d, T.axis[k], T.bulge[k]) * T.gm[k];
                     if (in[k]) continue;
                     dvec3 e = at[k] - c;
                     double e2 = glm::dot(e, e);
@@ -603,11 +628,13 @@ int StarSystem::advanceHeavy(int steps, double h, bool keepTrack) {
     if (keepTrack) {
         T.heavy = heavy;
         T.h = h;
-        T.pos.clear(), T.vel.clear(), T.gm.clear(), T.radius.clear(), T.reach.clear();
+        T.pos.clear(), T.vel.clear(), T.gm.clear(), T.radius.clear(), T.reach.clear(), T.bulge.clear(), T.axis.clear();
         for (int i : heavy) {
             const Body& b = bodies[i];
             T.gm.push_back(b.gm());
             T.radius.push_back(b.radius);
+            T.bulge.push_back(b.j2 * b.radius * b.radius);
+            T.axis.push_back(b.spinAxis);
             double reach = 0;
             if (b.type != BodyType::Star) {
                 int p = b.parent >= 0 ? b.parent : 0;
@@ -618,6 +645,15 @@ int StarSystem::advanceHeavy(int steps, double h, bool keepTrack) {
         note();
     }
     std::vector<dvec3> x(n), v(n), acc(n);
+    // Moons feel that their planet is not a ball.
+    struct Pull { size_t moon, planet; double q; dvec3 axis; };
+    std::vector<Pull> bulges;
+    for (size_t i = 0; i < n; i++) {
+        const Body& m = bodies[heavy[i]];
+        if (m.level != 2 || m.parent < 0 || bodies[m.parent].j2 <= 0) continue;
+        for (size_t j = 0; j < n; j++)
+            if (heavy[j] == m.parent) bulges.push_back({i, j, bodies[m.parent].j2 * bodies[m.parent].radius * bodies[m.parent].radius, bodies[m.parent].spinAxis});
+    }
     std::vector<double> gm(n);
     for (size_t i = 0; i < n; i++) x[i] = bodies[heavy[i]].pos, v[i] = bodies[heavy[i]].vel, gm[i] = bodies[heavy[i]].gm();
     int s = 0;
@@ -633,6 +669,11 @@ int StarSystem::advanceHeavy(int steps, double h, bool keepTrack) {
                     acc[i] += e * (gm[j] * inv);
                     acc[j] -= e * (gm[i] * inv);
                 }
+            for (const Pull& b : bulges) {
+                const dvec3 f = stability::bulge(x[b.moon] - x[b.planet], b.axis, b.q);
+                acc[b.moon] += f * gm[b.planet];
+                acc[b.planet] -= f * gm[b.moon];
+            }
             for (size_t i = 0; i < n; i++) v[i] += acc[i] * (d[k] * h);
         }
         time += h;

@@ -99,6 +99,7 @@ struct Body {
     double mass = 0;          // kg
     double radius = 0;        // m (mean / datum)
     double gm() const { return units::G * mass; }
+    double j2 = 0;            // how much it bulges at its equator, as its spin makes it (what that does to moons)
     // Nothing of it sticks out farther than so many radii.
     double reach() const { return small ? 2.6 : 1.3; }
 
@@ -140,6 +141,7 @@ struct Body {
 
     // Initial orbital elements (for information)
     double sma = 0, ecc = 0, inc = 0;
+    std::string inStep;       // "3:2 with ...": goes round in step with its neighbour
     double albedo = 0.3;
 
     Atmosphere atm;

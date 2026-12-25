@@ -1,6 +1,7 @@
 #include "system/system.h"
 #include "system/small_bodies.h"
 #include "system/compact.h"
+#include "system/stability.h"
 #include "universe/names.h"
 #include "core/rng.h"
 #include "core/log.h"
@@ -499,7 +500,7 @@ std::unique_ptr<StarSystem> StarSystem::generate(const StarDesc& s, const BigPos
     // Companion star.
     bool remnant = s.kind == StarKind::WhiteDwarf || s.kind == StarKind::NeutronStar || s.kind == StarKind::BlackHole;
     double binProb = remnant ? 0.15 : std::clamp(0.25 + 0.15 * std::log10(std::max((double)s.mass, 0.1)) + 0.1, 0.15, 0.6);
-    double sepB = 0;
+    double sepB = 0, eccB = 0, partB = 0; // the second star: how far, on what an orbit, its part of the mass
     bool circumbinary = false;
     double totalStarMass = A.mass;
     double totalLum = s.lum;
@@ -575,6 +576,8 @@ std::unique_ptr<StarSystem> StarSystem::generate(const StarDesc& s, const BigPos
         sepB = r.logUniform(0.04, 2000.0) * AU;
         double e = std::min(r.rayleigh(0.25), 0.8);
         if (sepB < 1.0 * AU) e *= 0.2;
+        eccB = e;
+        partB = B.mass / (A.mass + B.mass);
         double mu = units::G * (A.mass + B.mass);
         dvec3 rr, vv;
         keplerToState(mu, sepB, e, r.rayleigh(0.05), r.uniform() * TAU, r.uniform() * TAU,
@@ -603,9 +606,10 @@ std::unique_ptr<StarSystem> StarSystem::generate(const StarDesc& s, const BigPos
     // Planets
     double Ms = totalStarMass / M_SUN;
     double frost = 2.7 * std::sqrt(std::max(totalLum, 1e-4));
-    double inner = std::max({0.02 * std::cbrt(Ms), 4.0 * sys->bodies[0].radius / AU, circumbinary ? 3.5 * sepB / AU : 0.0});
+    double inner = std::max({0.02 * std::cbrt(Ms), 4.0 * sys->bodies[0].radius / AU, circumbinary ? 1.2 * stability::roundBoth(std::min(partB, 1.0 - partB), eccB) * sepB / AU : 0.0});
     double outer = 60.0 * std::sqrt(Ms);
-    if (!circumbinary && sepB > 0) outer = std::min(outer, sepB / AU / 4.0);
+    const double kept = !circumbinary && sepB > 0 ? 0.8 * std::max(stability::besideStar(partB, eccB), 0.0) * sepB / AU : 1e9; // (as far as the second star leaves alone)
+    outer = std::min(outer, kept);
     if (s.kind == StarKind::Giant || s.kind == StarKind::BrightGiant || s.kind == StarKind::Supergiant)
         inner = std::max(inner, 8.0 * sys->bodies[0].radius / AU);
     double lambda = remnant ? 1.2 : 6.0 * std::clamp(1.0 + s.metal, 0.4, 1.8);
@@ -615,24 +619,64 @@ std::unique_ptr<StarSystem> StarSystem::generate(const StarDesc& s, const BigPos
     int pIdx = 0;
     double muStar = units::G * totalStarMass;
     std::vector<int> planetIdx;
+    // Planets that drifted inwards together, while there was still gas, are often caught in step with each
+    // other: chains of them, three rounds of the one to two of the next.
+    Rng sr(hashCombine(s.id, 0x57E9ull));
+    const bool chain = !circumbinary && sr.chance(0.3);
+    std::vector<stability::Step> steps;
+    // What a planet at a (AU) weighs, in Earths (1: gas giant, 2: ice giant).
+    auto weigh = [&](Rng& pr, double a, int& kind) {
+        kind = 0;
+        if (a < frost) {
+            if (a < 0.1 && pr.chance(0.05)) { kind = 1; return pr.logUniform(100, 1500); }
+            return 0.04 * std::pow(10.0, pr.uniform() * 2.3);
+        }
+        if (a < frost * 6) {
+            if (pr.chance(0.5 + 0.4 * s.metal)) { kind = 1; return pr.logUniform(40, 1800); }
+            kind = 2;
+            return pr.logUniform(8, 40);
+        }
+        if (pr.chance(0.5)) { kind = 2; return pr.logUniform(8, 30); }
+        return pr.logUniform(0.005, 0.4);
+    };
     for (int k = 0; k < nPlanets && a < outer; k++) {
         Body p;
         p.level = 1;
         p.parent = circumbinary ? -1 : 0;
         p.id = hashCombine(s.id, 100 + (uint64_t)k);
         Rng pr(p.id);
-        double me;
-        bool giant = false, iceGiant = false;
-        if (a < frost) {
-            if (a < 0.1 && pr.chance(0.05)) { me = pr.logUniform(100, 1500); giant = true; }
-            else me = 0.04 * std::pow(10.0, pr.uniform() * 2.3);
-        } else if (a < frost * 6) {
-            if (pr.chance(0.5 + 0.4 * s.metal)) { me = pr.logUniform(40, 1800); giant = true; }
-            else { me = pr.logUniform(8, 40); iceGiant = true; }
-        } else {
-            if (pr.chance(0.5)) { me = pr.logUniform(8, 30); iceGiant = true; }
-            else me = pr.logUniform(0.005, 0.4);
+        int kind = 0, step = 0;
+        double me = weigh(pr, a, kind), mostE = 0.35;
+        if (!planetIdx.empty()) {
+            const Body L = sys->bodies[planetIdx.back()];
+            const double a1 = L.sma / AU;
+            // In step with the one before, if that is about where it would be anyway ...
+            if (chain && L.type != BodyType::GasGiant && sr.chance(0.85))
+                for (int q : {3, 2, 1}) {
+                    const double at = a1 * std::pow((q + 1.0) / q, 2.0 / 3.0);
+                    if (at < 0.80 * a && q > 1) continue;
+                    Rng again(p.id);
+                    int kindThere = 0;
+                    const double there = weigh(again, at, kindThere);
+                    if (kindThere == 1 || stability::apart(a1, 0.02, L.mass, at, 0.02, there * M_EARTH, totalStarMass) < 5.5) continue;
+                    step = q;
+                    a = at, me = there, kind = kindThere, pr = again;
+                    break;
+                }
+            // ... or else so far from it that neither ever upsets the other.
+            for (; step == 0 && a < outer; a *= 1.02) {
+                pr = Rng(p.id);
+                me = weigh(pr, a, kind);
+                const double need = stability::enough(kind == 1 || L.type == BodyType::GasGiant);
+                if (stability::apart(a1, L.ecc, L.mass, a, 0.02, me * M_EARTH, totalStarMass) < need) continue;
+                // (Its orbit may be as long as leaves it that distance.)
+                const double R = 0.5 * (a1 + a) * std::cbrt((L.mass + me * M_EARTH) / (3.0 * totalStarMass));
+                mostE = std::clamp(1.0 - (a1 * (1.0 + L.ecc) + need * R) / a, 0.0, 0.35);
+                break;
+            }
+            if (a >= outer) break;
         }
+        const bool giant = kind == 1, iceGiant = kind == 2;
         p.mass = me * M_EARTH;
         double teq = 278.6 * std::pow(std::max(totalLum, 1e-6), 0.25) / std::sqrt(a) * std::pow((1 - 0.3) / 0.7, 0.25);
         if (giant) {
@@ -646,19 +690,34 @@ std::unique_ptr<StarSystem> StarSystem::generate(const StarDesc& s, const BigPos
             p.radius = rockyRadius(me);
             p.type = classifyRocky(pr, me, teq, false, 0);
         }
-        double e = std::min(pr.rayleigh(0.035), 0.35);
+        double e = std::min({pr.rayleigh(0.035), 0.35, mostE});
         double inc = pr.rayleigh(1.2 * PI / 180.0);
+        // (Nor may it reach beyond what a second star leaves alone.)
+        e = std::min(e, std::max(kept / a - 1.0, 0.0));
         double mu = muStar + units::G * p.mass;
         double n = std::sqrt(mu / (a * a * a * AU * AU * AU));
+        const double lan = pr.uniform() * TAU, argp = pr.uniform() * TAU, M0 = pr.uniform() * TAU;
+        stability::Step at{n, lan + argp + M0, lan + argp};
+        if (step) {
+            at = stability::inStep(steps.back(), step);
+            n = at.n;
+            a = stability::axisFor(mu, n) / AU;
+            e = std::min(e, 0.02);
+            inc *= 0.3;
+            p.inStep = std::to_string(step + 1) + ":" + std::to_string(step) + " with " + sys->bodies[planetIdx.back()].name;
+        }
+        steps.push_back(at);
         dvec3 rr, vv;
-        keplerToState(mu, a * AU, e, inc, pr.uniform() * TAU, pr.uniform() * TAU, std::fmod(pr.uniform() * TAU + n * t, TAU), rr, vv);
+        keplerToState(mu, a * AU, e, inc, lan, at.peri - lan, std::fmod(at.lambda - at.peri + n * t, TAU), rr, vv);
         p.pos = sysRot * rr;
         p.vel = sysRot * vv;
+        if (!circumbinary) p.pos += sys->bodies[0].pos, p.vel += sys->bodies[0].vel; // (which itself goes round the centre it has in common with a second star)
         p.sma = a * AU;
         p.ecc = e;
         p.inc = inc;
         // Spin
         double tilt = pr.chance(0.1) ? pr.range(0.0, PI) : std::min(pr.rayleigh(0.3), 1.4);
+        tilt *= smoothstepd(0.06, 0.4, a / std::cbrt(Ms)); // (tides set those close to the star upright)
         bool locked = a < 0.08 * std::sqrt(std::max(totalLum, 1e-3)) && !giant;
         dvec3 axis = sysRot * (glm::angleAxis(tilt, dvec3(1, 0, 0)) * glm::angleAxis(pr.uniform() * TAU, dvec3(0, 0, 1)) * dvec3(0, 0, 1));
         if (locked) axis = sysN;
@@ -669,6 +728,7 @@ std::unique_ptr<StarSystem> StarSystem::generate(const StarDesc& s, const BigPos
             p.tidallyLocked = true;
             p.rotPeriod = TAU / n;
         }
+        p.j2 = std::min((giant || iceGiant ? 0.13 : 0.31) * TAU * TAU * p.radius * p.radius * p.radius / (p.gm() * p.rotPeriod * p.rotPeriod), 0.02);
         p.rotPhase = pr.uniform() * TAU;
         p.albedo = giant ? 0.45 : (p.type == BodyType::Ice ? 0.7 : 0.25);
         p.name = s.name() + " " + std::string(1, (char)('b' + pIdx));
@@ -694,23 +754,62 @@ std::unique_ptr<StarSystem> StarSystem::generate(const StarDesc& s, const BigPos
         Rng mr(hashCombine(P.id, 0x30017));
         double me = P.mass / M_EARTH;
         bool giant = P.type == BodyType::GasGiant || P.type == BodyType::IceGiant;
-        double hill = P.sma * std::cbrt(P.mass / (3.0 * totalStarMass));
-        int n = 0;
-        if (P.type == BodyType::GasGiant) n = std::min(mr.poisson(3.5), 7);
-        else if (P.type == BodyType::IceGiant) n = std::min(mr.poisson(2.0), 5);
-        else if (me > 0.15 && mr.chance(0.45)) n = 1;
-        double am = P.radius * (giant ? mr.range(4.0, 7.0) : mr.range(18.0, 60.0));
-        if (P.rings) am = std::max(am, P.ringOuter * 1.3);
+        // Room for moons: as far out as they stay for good (with something to spare).
+        const double room = 0.72 * stability::hill(P.sma, P.mass, totalStarMass) * stability::moon(P.ecc, 0.02, false);
+        // A large moon inside the orbit that takes a planet's day would be dragged down by its tides.
+        const double sameDay = std::cbrt(P.gm() * P.rotPeriod * P.rotPeriod / (TAU * TAU));
+        int n = 0, bigOnes = 0;
+        double am;
+        bool line = false; // some of them in step, like Io, Europa and Ganymede
+        std::vector<stability::Step> moonSteps;
+        if (giant) {
+            // Many small ones and one large one farther out, or a few large ones.
+            const bool gas = P.type == BodyType::GasGiant;
+            n = std::min((gas ? 4 : 3) + mr.poisson(gas ? 2.8 : 1.8), gas ? 10 : 8);
+            bigOnes = gas ? mr.irange(1, 4) : mr.irange(0, 1);
+            line = mr.chance(0.55);
+            am = std::max(P.radius * mr.range(3.0, 4.6), P.rings ? P.ringOuter * 1.22 : 0.0);
+        } else {
+            n = me > 0.08 && mr.chance(me > 0.5 ? 0.88 : 0.62) ? (mr.chance(0.2) ? 2 : 1) : 0;
+            const double lo = std::max(P.radius * 9.0, 1.25 * sameDay), hi = std::min(P.radius * 62.0, room);
+            if (hi < lo * 1.02) n = 0;
+            am = n ? mr.logUniform(lo, hi) : 0.0;
+        }
         double teqP = 278.6 * std::pow(std::max(totalLum, 1e-6), 0.25) / std::sqrt(P.sma / AU);
+        double lastMass = 0.0, lastA = 0.0;
+        std::string lastName;
+        // In the plane of the equator, or, farther out, in that of the planet's orbit.
+        const double turnover = stability::laplace(P.j2 * P.radius * P.radius, P.sma, P.ecc, P.mass, totalStarMass);
+        dvec3 star(0.0), starV(0.0);
+        if (!circumbinary) star = sys->bodies[0].pos, starV = sys->bodies[0].vel;
+        const dquat orbitFrame = quatFromZ(glm::normalize(glm::cross(P.pos - star, P.vel - starV)));
+        dquat plane = P.axisFrame;
+        // (Of a planet that lies on its side neither holds them where both pull alike: nothing stays there.)
+        const double lean = std::acos(std::clamp(glm::dot(P.spinAxis, orbitFrame * dvec3(0, 0, 1)), -1.0, 1.0));
+        const bool steep = lean > 0.5 && lean < PI - 0.5;
+        auto nowhere = [&](double at) { return steep && at > 0.6 * turnover && at < 1.6 * turnover; };
         for (int k = 0; k < n; k++) {
-            if (am > 0.3 * hill) break;
+            if (am > room) break;
             Body m;
             m.level = 2;
             m.parent = pi;
             m.id = hashCombine(P.id, 0x3003 + (uint64_t)k);
             Rng q(m.id);
-            double frac = giant ? q.logUniform(3e-6, 9e-5) : q.logUniform(0.002, 0.025);
+            const bool great = giant && k >= n - bigOnes - (n > 5 ? 1 : 0) && (n <= 5 || k < n - 1);
+            double frac = !giant ? q.logUniform(k ? 0.0004 : 0.002, k ? 0.003 : 0.02) : great ? q.logUniform(1.2e-5, 9e-5) : q.logUniform(6e-8, 3.5e-6);
             m.mass = P.mass * frac;
+            // Clear of the one before it, or in step with it: two rounds to one, or three to two.
+            int step = 0;
+            if (k > 0) {
+                if (line && !moonSteps.empty()) {
+                    const int s2 = q.chance(0.72) ? 1 : 2;
+                    if (stability::apart(lastA, 0.005, lastMass, lastA * std::pow((s2 + 1.0) / s2, 2.0 / 3.0), 0.005, m.mass, P.mass) > 6.0 && q.chance(0.7)) step = s2;
+                }
+                if (step && nowhere(lastA * std::pow((step + 1.0) / step, 2.0 / 3.0))) step = 0;
+                while (!step && stability::apart(lastA, 0.01, lastMass, am, 0.01, m.mass, P.mass) < 11.0) am *= 1.02;
+            }
+            if (!step && nowhere(am)) am = 1.6 * turnover;
+            if (!step && am > room) break;
             double mme = m.mass / M_EARTH;
             m.radius = mme < 0.01 ? R_EARTH * std::pow(mme, 0.3) * 1.1 : rockyRadius(mme);
             if (P.type == BodyType::IceGiant || teqP < 150) m.radius *= 1.15; // icy, less dense
@@ -719,21 +818,33 @@ std::unique_ptr<StarSystem> StarSystem::generate(const StarDesc& s, const BigPos
                 if (mme < 0.08) m.type = BodyType::Barren;
             }
             double mu = P.gm() + m.gm();
-            double e = std::min(q.rayleigh(0.01), 0.1);
-            double inc = q.rayleigh(0.5 * PI / 180.0);
+            double e = std::min(q.rayleigh(giant ? 0.004 : 0.02), giant ? 0.01 : 0.06);
+            double inc = q.rayleigh((giant ? 0.3 : 2.0) * PI / 180.0);
             double nmo = std::sqrt(mu / (am * am * am));
+            const double lan = q.uniform() * TAU, argp = q.uniform() * TAU, M0 = q.uniform() * TAU;
+            stability::Step at{nmo, lan + argp + M0, lan + argp};
+            if (step) {
+                at = stability::inStep(moonSteps.back(), step);
+                nmo = at.n;
+                am = stability::axisFor(mu, nmo);
+                e = 0.004;
+                inc *= 0.3;
+                m.inStep = std::to_string(step + 1) + ":" + std::to_string(step) + " with " + lastName;
+            }
+            if (am > room) break;
+            moonSteps.push_back(at);
             dvec3 rr, vv;
-            keplerToState(mu, am, e, inc, q.uniform() * TAU, q.uniform() * TAU, std::fmod(q.uniform() * TAU + nmo * t, TAU), rr, vv);
-            // Moons orbit in the planet's equatorial plane.
-            m.pos = P.pos + P.axisFrame * rr;
-            m.vel = P.vel + P.axisFrame * vv;
+            keplerToState(mu, am, e, inc, lan, at.peri - lan, std::fmod(at.lambda - at.peri + nmo * t, TAU), rr, vv);
+            if (!step) plane = am < turnover ? P.axisFrame : orbitFrame;
+            m.pos = P.pos + plane * rr;
+            m.vel = P.vel + plane * vv;
             m.sma = am;
             m.ecc = e;
             m.inc = inc;
             m.tidallyLocked = true;
             m.rotPeriod = TAU / nmo;
-            m.axisFrame = P.axisFrame;
-            m.spinAxis = P.spinAxis;
+            m.axisFrame = plane;
+            m.spinAxis = plane * dvec3(0, 0, 1);
             // Face the planet: body +X towards the parent at time t.
             dvec3 toP = glm::normalize(P.pos - m.pos);
             dvec3 lx = glm::inverse(m.axisFrame) * toP;
@@ -742,7 +853,8 @@ std::unique_ptr<StarSystem> StarSystem::generate(const StarDesc& s, const BigPos
             m.name = P.name + " " + romanNumeral(k + 1);
             configureBody(m, q, teqP);
             sys->bodies.push_back(m);
-            am *= q.range(1.5, 2.2);
+            lastMass = m.mass, lastA = am, lastName = m.name;
+            am *= giant ? q.range(1.28, 1.75) : q.range(1.9, 2.8);
         }
     }
 
@@ -757,7 +869,7 @@ std::unique_ptr<StarSystem> StarSystem::generate(const StarDesc& s, const BigPos
     for (auto& b : sys->bodies) {
         b.vel -= p / M;
     }
-    if (!super && small) addSmallBodies(*sys, SmallSetup{frost, totalLum, totalStarMass, circumbinary, sysRot, outer, !circumbinary && sepB > 0 ? sepB / AU / 4.0 : 1e9, t});
+    if (!super && small) addSmallBodies(*sys, SmallSetup{frost, totalLum, totalStarMass, circumbinary, sysRot, outer, !circumbinary && sepB > 0 ? kept : 1e9, t});
     sys->sortOut();
     sys->recomputeTimestep();
     return sys;

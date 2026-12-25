@@ -1166,6 +1166,7 @@ void App::drawUi() {
                         if (P > 1000 * DAY) ImGui::Text("Period %.4g years", P / YEAR);
                         else if (P > 2 * DAY) ImGui::Text("Period %.2f days", P / DAY);
                         else ImGui::Text("Period %.2f hours", P / 3600);
+                        if (!b.inStep.empty()) ImGui::TextWrapped("In step: %s", b.inStep.c_str());
                     } else ImGui::TextColored(ImVec4(1, 0.5f, 0.4f, 1), "Unbound trajectory");
                 }
                 if (ImGui::CollapsingHeader("Gravity sandbox")) {
