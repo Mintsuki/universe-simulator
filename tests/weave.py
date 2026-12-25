@@ -47,7 +47,8 @@ def look(a, step=54):
             p = p - slopes @ (fit @ p.ravel())  # (or it would ring where the edges meet)
             q = np.fft.ifft2(np.fft.fft2(p * edge) * band).real
             s = q.std()
-            if s < 1.5:  # (a smooth sky: only the steps between its shades)
+            # (A smooth sky has only the steps between its shades; and a few shapes on an even ground may stand in line by chance.)
+            if s < 1.5 or (q**4).mean() > 7 * s**4:
                 continue
             c = np.fft.ifft2(np.abs(np.fft.fft2(np.clip(q, -2.5 * s, 2.5 * s) * hann, (2 * N, 2 * N))) ** 2).real / own
             c /= c[0, 0]

@@ -43,6 +43,7 @@ public:
     // Advance the simulation to newTime with a symplectic 4th-order integrator.
     // Returns the number of substeps taken (capped; time may lag if capped).
     int advance(double newTime, int maxSteps = 4000);
+    double stepLength() const { return dt_; }
     double minPeriod() const { return minPeriod_; }
     void recomputeTimestep();
     int lastSteps = 0;

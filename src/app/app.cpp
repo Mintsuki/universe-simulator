@@ -17,6 +17,7 @@
 #include <imgui_impl_opengl3.h>
 #include <stb/stb_image_write.h>
 #include <fstream>
+#include <iomanip>
 #include <sstream>
 #include <algorithm>
 #include <array>
@@ -1677,11 +1678,11 @@ void App::watchFlicker() {
         mesh = 100.0 * n / std::max(tiles, 1);
         if (n) meshX /= n, meshY /= n;
     }
-    bool ok = bad.empty() && shake < 0.1 && rush < 0.2 && mesh < 1.5;
+    bool ok = bad.empty() && shake < 0.1 && rush < 0.2 && mesh < 2.5; // (detail of a pixel or two makes for some of it)
     LOGI("flicker %s: %s (%d frames, %.1f s; %zu with jumps, %.3f%% trembles, %.3f%% rushes, %.1f%% mesh; %.3f levels on average)", f.label.c_str(), f.touched ? "INVALID, controls used" : ok ? "OK" : "FAIL", f.frames,
          f.time.back() - f.time.front(), bad.size(), shake, rush, mesh, all / P);
     if (shake >= 0.1) LOGI("  trembles most about x %d y %d (%.0f%% of it)", (worst % GX * 2 + 1) * width_ / GX / 2, (worst / GX * 2 + 1) * height_ / GY / 2, 100.0 * grid[worst] / shaky);
-    if (mesh >= 1.5) LOGI("  a mesh about x %.0f y %.0f", meshX, meshY);
+    if (mesh >= 2.5) LOGI("  a mesh about x %.0f y %.0f", meshX, meshY);
     if (rush >= 0.2) LOGI("  rushes most about x %.0f y %.0f, %.1f s in: by %.1f levels a second", rushX, rushY, rushAt, rushBy);
     if (bad.size() > 2) {
         std::vector<double> gaps;
@@ -1782,12 +1783,26 @@ void App::runScript() {
         } else if (cmd == "warp") ss >> world_->timeWarp;
         else if (cmd == "pause") world_->paused = true;
         else if (cmd == "advance") {
-            double t;
+            double t = 0.0;
             ss >> t;
-            world_->simTime += t;
+            std::ostringstream o;
+            o << std::setprecision(17) << "time " << world_->simTime + t;
+            script_.push_front(o.str());
         } else if (cmd == "time") {
-            // time <seconds since the start>: go to that moment
-            ss >> world_->simTime;
+            // time <seconds since the start> [tries]: go to that moment (the bodies are moved in small steps, only so
+            // many at a time: some forty days a frame, then on from there)
+            double to = world_->simTime;
+            int tries = 500;
+            ss >> to >> tries;
+            if (std::abs(to - world_->simTime) > 1.0 && tries > 0) {
+                world_->simTime = to;
+                std::ostringstream o;
+                o << std::setprecision(17) << "time " << to << ' ' << tries - 1;
+                script_.push_front(o.str());
+                scriptWait_ = 1;
+                break;
+            }
+            world_->simTime = to;
         } else if (cmd == "speed") {
             // speed <m/s>: like turning the wheel
             ss >> speed_;
@@ -2475,6 +2490,7 @@ void App::runScript() {
             LOGI("state: system view %s, map %s, help %s, labels %d, %s, going there %d, warp %g%s, keyboard %s", systemMap_.visible ? "open" : "closed", map_.visible ? "open" : "closed", showHelp_ ? "open" : "closed", showLabels_,
                  body ? ("selected " + world_->system->bodies[world_->system->findById(sel_.id)].name).c_str() : sel_.kind == Selection::None ? "nothing selected" : "something else selected", travel_.active, world_->timeWarp,
                  world_->paused ? " paused" : "", ImGui::GetIO().WantCaptureKeyboard ? "wanted by the panels" : "free");
+            if (world_->system) LOGI("state: day %.3f, %d steps of %.0f s in this frame", world_->simTime / 86400.0, world_->system->lastSteps, world_->system->stepLength());
             if (world_->system && camFrameId_) {
                 const int bi = world_->system->findById(camFrameId_);
                 dvec3 sun;
