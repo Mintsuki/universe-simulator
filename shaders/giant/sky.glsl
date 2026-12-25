@@ -62,10 +62,9 @@ float gCrease = 0.5, gUp = 0.5; // between the billows, and how high in its clou
 // Upper clouds at a place of the pattern p, h high (uU); foot: size of what matters (km). 0..1
 float upperCloud(vec3 p, float h, Face P, float foot, bool fine) {
     // Where they are, and how high, the map says: all that is larger than some tens of kilometres, as it
-    // is seen from afar. Here come the billows. (Heaps well up out of the sheet and sink again.)
+    // is seen from afar. Here come the billows.
     vec4 n0 = cn(p - gVert * (h * uU) + uEvo[0] * 0.5, 688.0, foot);
-    float heap = smoothstep(0.42, 0.8, n0.g * 0.55 + n0.b * 0.45);
-    float top = P.lift * 0.5 - 0.02 + heap * 0.42 * P.cover, z = (h - BASE) / (top - BASE);
+    float top = P.lift * 0.5 + 0.04 + 0.1 * (n0.g + n0.b - 1.0), z = (h - BASE) / (top - BASE);
     float d = gBody = 0.0;
     gUp = clamp(z, 0.0, 1.0);
     if (z > 0.0 && z < 1.3) {
@@ -140,7 +139,8 @@ vec3 sunLeft(vec3 pB) {
         float t = -pB.z / (abs(uSunB.z) > 1e-6 ? uSunB.z : 1e-6);
         if (t > 0.0) {
             float q = length(pB + uSunB * t);
-            left *= 1.0 - 0.6 * smoothstep(uRingRadii.x, uRingRadii.x * 1.05, q) * smoothstep(uRingRadii.y, uRingRadii.y * 0.97, q);
+            // (Edge on to the sun, or nearly, they hide next to nothing of its disc.)
+            left *= 1.0 - 0.6 * smoothstep(0.3, 2.5, abs(uSunB.z) / max(uSunAngR, 1e-4)) * smoothstep(uRingRadii.x, uRingRadii.x * 1.05, q) * smoothstep(uRingRadii.y, uRingRadii.y * 0.97, q);
         }
     }
     return left;

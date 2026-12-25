@@ -444,6 +444,7 @@ giantstorm I AGE DIST ALT PITCH [TURN]              (before a thunderstorm in th
 giantstorm again          (the same one from the same side, some time later)
 lowview I K RADII         (over the K-th strongest low of a world with weather by day; from 5 on:
                            tropical storms)
+pairview I J RADII [ASIDE]                          (past one body at another, both in sunlight)
 dustview I RADII          (over a dust storm of a desert world, when there is one)
 listen FILE [SECONDS]     (take further lines from a file as soon as it is there, again and
                            again, until none has come for so long: to steer a running game)

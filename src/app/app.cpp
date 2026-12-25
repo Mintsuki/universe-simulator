@@ -3302,6 +3302,36 @@ void App::runScript() {
             attachToBody(g.body);
             LOGI("giantstorm: age %.2f, tower %.2f of %.0f km, anvil %.2f of %.0f km, sun %.0f deg high", best->age, best->tower, best->radius / 1000.0, best->anvil, best->anvilRadius / 1000.0,
                  std::asin(glm::dot(best->dir, sunB)) * 180.0 / PI);
+        } else if (cmd == "pairview") {
+            // pairview <body> <other body> <distance in radii of the first> [degrees aside] [tries]: past the first at the other,
+            // when the sun stands behind the camera
+            int i = -1, j = -1, tries = 200;
+            double dist = 4.0, aside = 12.0;
+            ss >> i >> j >> dist >> aside >> tries;
+            StarSystem* sys = world_->system.get();
+            if (!sys || std::min(i, j) < 0 || std::max(i, j) >= (int)sys->bodies.size() || i == j) continue;
+            const Body& a = sys->bodies[i];
+            dvec3 sun;
+            sys->irradiance(a.pos, &sun);
+            const dvec3 to = glm::normalize(sys->bodies[j].pos - a.pos);
+            const double lit = -glm::dot(to, sun);
+            if ((lit < 0.45 || lit > 0.93) && tries > 0) {
+                double sma, e;
+                dvec3 p, n;
+                const Body& m = a.level > sys->bodies[j].level ? a : sys->bodies[j];
+                const double P = sys->osculating(&m - sys->bodies.data(), sma, e, p, n) ? 2.0 * PI * std::sqrt(sma * sma * sma / (G * (sys->bodies[std::max(m.parent, 0)].mass + m.mass))) : 86400.0;
+                world_->simTime += P / 48.0;
+                script_.push_front("pairview " + std::to_string(i) + " " + std::to_string(j) + " " + std::to_string(dist) + " " + std::to_string(aside) + " " + std::to_string(tries - 1));
+                scriptWait_ = 1;
+                break;
+            }
+            const dvec3 up = sys->bodies[std::max(a.parent, 0)].type == BodyType::Star ? a.spinAxis : sys->bodies[a.parent].spinAxis, side = glm::normalize(glm::cross(to, up));
+            const double w = aside * PI / 180.0;
+            const dvec3 back = -(to * std::cos(w) + side * std::sin(w)), at = back * (a.radius * dist);
+            cam_.pos = sys->bodyPos(i) + at;
+            // (Looking between the two.)
+            lookAt(glm::normalize(glm::normalize(-at) + glm::normalize(sys->bodies[j].pos - a.pos - at)), &up);
+            attachToBody(i);
         } else if (cmd == "dustview") {
             // dustview <body> <distance in radii> [tries]: over the greatest dust storm of a desert world by day, when
             // there is one

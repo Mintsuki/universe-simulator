@@ -159,6 +159,7 @@ void main() {
                 else if (hh < BASE) stride = sink > 0.0 ? max((BASE - hh) * uU / max(sink, 0.02) * 0.9, dt) : max(min((hh - DEEP - 0.5) * uU / max(-sink, 0.02), dt * 6.0), dt);
                 stride = min(stride, max(P.away, walk > 0 ? dt : free)); // (not past a storm)
                 if (lid) stride = dt;
+                stride = min(stride, 5.0 * uU); // (the air is anything but even over longer stretches)
                 walk = max(walk - 1, 0);
                 float s1 = min(stride * (0.75 + 0.5 * fract(jitter + float(i) * 0.618034)), tOut - t + 0.01);
                 gas(t, t + s1, mu, rdB, shade);
@@ -174,7 +175,7 @@ void main() {
                 float lo = t - clear, hi = t;
                 for (int k = 0; k < 7; k++) {
                     float m = 0.5 * (lo + hi), hm = heightAt(uH0, mu, m) / uU;
-                    if (hm > BASE && upperCloud(uPat + rdB * m, hm, P.tower > 0.02 ? placeAt(uCamB + rdB * m) : P, foot, true) > 0.02) hi = m;
+                    if (hm > BASE && upperCloud(uPat + rdB * m, hm, placeAt(uCamB + rdB * m), foot, true) > 0.02) hi = m;
                     else lo = m;
                 }
                 // (What one sees is a little way in: right at the edge its density would be a matter of luck.)

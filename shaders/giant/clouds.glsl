@@ -105,6 +105,7 @@ const float FLOW_SHEAR = 3.0; // how far the winds have drawn it out (in widths 
 float gHigh = 0.0;  // how high and closed the clouds are at the place (about -1..1)
 float gLost = 0.0;  // how much of its ups and downs is too small to be seen
 float gFine = 0.0;  // the smaller ones among them
+float gHeap = 0.0;  // 0..1: here they well up in heaps
 
 // The bands. Each drifts as a whole; between two of them both patterns meet.
 vec3 bandsAt(vec3 d) {
@@ -112,7 +113,7 @@ vec3 bandsAt(vec3 d) {
     int i0 = clamp(int(k), 0, BANDS - 2);
     // Where the winds rub against each other it is wilder than in the middle of a band.
     float restless = uTurb * (mix(uBandLook[i0].z, uBandLook[i0 + 1].z, w) + 0.45 * exp(-pow((f - 0.5) / 0.22, 2.0)));
-    float shift = 0.0, streak = 0.0, fine = 0.0;
+    float shift = 0.0, streak = 0.0, fine = 0.0, heaps = 0.0;
     for (int n = 0; n < 2; n++) {
         float part = n == 0 ? 1.0 - w : w;
         if (part < 0.02) continue;
@@ -131,12 +132,15 @@ vec3 bandsAt(vec3 d) {
         streak += part * (0.42 * dye(e, 0, M * 1.3, 2.5) + 0.46 * dye(e, 1, M * 3.7, 2.5) + 0.42 * dye(e, 2, M * 10.0, 2.5) + 0.36 * dye(e, 3, M * 27.0, 2.5));
         gPx = px;
         // Clouds in banks and heaps.
+        heaps += part * (0.6 * dye(a, 3, M * 26.0, 1.6) + 0.8 * dye(a, 4, M * 60.0, 1.4) + 0.3 * dye(a, 5, M * 150.0, 1.3) + 0.9 * dye(e, 1, M * 2.1, 1.5) - 0.12);
         fine += part * (0.14 * dye(a, 3, M * 30.0, 3.5) + 0.2 * dye(a, 4, M * 78.0, 3.0) + 0.27 * dye(a, 5, M * 200.0, 2.4) + 0.3 * dye(a, 6, M * 520.0, 1.8));
     }
     float both = 1.0 / sqrt(w * w + (1.0 - w) * (1.0 - w)); // (two patterns laid together have less contrast than one)
     shift *= both;
     streak *= both;
     fine *= both;
+    float unseen = 0.35 * (1.0 - seen(M * 60.0));
+    gHeap = smoothstep(0.26 - unseen, 0.74 + unseen, heaps * both) * (1.0 - 0.55 * (1.0 - seen(M * 60.0)));
     // Edges are sharp, most of them: what wavers is the line they follow.
     float x = bandX(lat + shift) + 0.1 * streak, edge = floor(x + 0.5), soft = fract(sin(edge * 12.9 + uSeed * 7.1) * 43758.5), width = 0.05 + 0.4 * soft * soft * soft, side = smoothstep(-width, width, x - edge);
     int i1 = clamp(int(edge), 1, BANDS - 1);
@@ -325,7 +329,7 @@ Face giantFace(vec3 d) {
     F.colour = giantAlbedo(d);
     float high = max(gHigh, 1.1 * gWake);
     F.cover = smoothstep(-0.2 - gLost, 0.2 + gLost, high);
-    F.lift = mix(-0.75, 0.45, smoothstep(-0.7, 1.0, high)) + 0.45 * gOval + 0.3 * gWake;
+    F.lift = mix(-0.75, 0.45, smoothstep(-0.7, 1.0, high)) + 0.45 * gOval + 0.3 * gWake + 0.85 * gHeap * F.cover;
     F.away = gFreshAt * uRkm;
     F.tower = F.anvil = 0.0;
     // A great outbreak is a crowd of towers, every one at another height, under lids that run together.
@@ -368,7 +372,7 @@ vec3 faceLight(Face F, vec3 sun, vec3 sky, float slope) {
     float storm = F.tower + F.anvil;
     vec3 top = topTint(F.colour, F.lift * 0.5 + 0.1, storm) * (sun * clamp(1.0 - slope, 0.35, 1.5) + sky);
     vec3 deep = deepTint(F.colour) * (sun * 0.62 + sky * 0.8) * 0.8;
-    return mix(deep, top, max(F.cover, smoothstep(0.05, 0.3, F.anvil)));
+    return mix(deep, top, max(F.cover, smoothstep(0.05, 0.3, F.anvil))) * 0.93; // (billows throw little shadows on each other)
 }
 float faceHeight(Face F) { return F.lift * 0.5 * F.cover + 1.1 * smoothstep(0.05, 0.6, F.tower) + 0.9 * smoothstep(0.05, 0.4, F.anvil) * (1.0 - smoothstep(0.05, 0.6, F.tower)) - 0.8 * (1.0 - F.cover); } // (uU)
 
