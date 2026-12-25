@@ -115,7 +115,7 @@ vec4 marchDeep(vec3 ro, vec3 rd, float t0, float t1, float down, mat3 toBody, ve
         vec3 p = ro + rd * t;
         float r = length(p), climb = dot(p, rd) / r, steep = max(abs(climb), 0.02), late = 1.0 + 0.08 * max(float(i) - (down > 0.02 ? 26.0 : 10.0), 0.0);
         vec3 pb = toBody * p, up = pb / r;
-        float px = t * uPxAngle, foot = px / sqrt(max(steep, 0.1));
+        float px = t * uPxAngle, foot = px * slantBlur(steep);
         // (The weather changes over some kilometres; the way down through the clouds is mostly shorter.)
         if (abs(t - wAt) * sqrt(max(1.0 - climb * climb, 0.0)) > max(2500.0, 3.0 * foot)) D = deepAt(up, t, foot), wAt = t;
         float dt = clamp(0.085 * D.top / steep, 0.6 * px, 700.0 + 0.012 * t) * late, over = r - D.base - 1.45 * D.top;

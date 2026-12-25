@@ -205,13 +205,27 @@ float highForward(int k, float cosT, float alpha) {
 }
 
 #ifdef HAZE_GLSL // (in the atmosphere pass)
+// Billows of all sizes, around 0.5. The patterns repeat every so many kilometres: each has to be gone before that is
+// so few pixels that it can be made out (it would look like weaving), and coarser ones take its place.
+float hcBillows(vec3 q, float foot) {
+    const vec4 period = vec4(16000.0, 43000.0, 172000.0, 688000.0);
+    vec4 w = 1.0 - smoothstep(period / vec4(64.0, 72.0, 75.0, 1e3), period / vec4(28.0, 27.0, 26.0, 1.0), vec4(foot));
+    float sum = 0.0;
+    for (int i = 0; i < 4; i++) {
+        if (w[i] < 0.02) continue;
+        vec3 p = (i & 1) == 0 ? q.yzx : q;
+        sum += w[i] * (dot(textureLod(uCloudNoise, p / period[i] + 0.17 * float(i), max(log2(foot * 128.0 / period[i]), 0.0)).gba, vec3(0.34, 0.33, 0.33)) - 0.5);
+    }
+    return 0.5 + 0.8 * sum / length(w);
+}
+
 // Light (for unit sunlight, times opacity) and opacity of layer k where the ray
 // crosses it at pw (from the planet's centre, world axes), t metres away.
 vec4 highCloud(int k, vec3 pw, float t, vec3 rd) {
     vec3 pb = transpose(uBodyRot) * pw, sb = transpose(uBodyRot) * uSunDir;
     vec3 up = normalize(pb);
     float slant = max(abs(dot(normalize(pw), rd)), 0.06);
-    float foot = t * pxRad() / sqrt(slant);
+    float foot = t * pxRad() * slantBlur(slant);
     HighLayer H = highLayer(k, pb, t, foot, 3);
     float alpha = H.alpha, shade = 1.0;
     if (alpha < 0.002) return vec4(0.0);
@@ -219,22 +233,16 @@ vec4 highCloud(int k, vec3 pw, float t, vec3 rd) {
     if (k == 0 && foot > 40.0) {
         // From afar: swells and lumps of its own, and slopes that face the sun or lie in the shade.
         vec3 q = pb + uHighWind[0] + uHighEvo[1], side = sb - up * mu, o = side / max(length(side), 1e-3) * max(600.0, 1.6 * foot);
-        // (Of many sizes: cells of one size look like scales.)
-        const vec3 w = vec3(0.34, 0.33, 0.33);
-        float l1 = max(log2(foot / 125.0), 0.0), l2 = max(log2(foot / 538.0), 0.0), far = smoothstep(40.0, 300.0, foot);
-        float a = 0.45 * dot(textureLod(uCloudNoise, q.yzx / 16000.0, l1).gba, w) + 0.55 * dot(textureLod(uCloudNoise, q / 68800.0, l2).gba, w);
-        float b = 0.45 * dot(textureLod(uCloudNoise, (q + o).yzx / 16000.0, l1).gba, w) + 0.55 * dot(textureLod(uCloudNoise, (q + o) / 68800.0, l2).gba, w);
+        float a = hcBillows(q, foot), b = hcBillows(q + o, foot), far = smoothstep(40.0, 300.0, foot);
         float thin = clamp(alpha * (1.0 + far * (a - 0.5) * 4.5 * (1.2 - alpha)), 0.0, 0.97);
         relief = far * (a - b) * mix(3.4, 1.6, clamp(mu, 0.0, 1.0)) * smoothstep(0.1, 0.6, alpha);
         alpha = thin;
     } else if (k == 1 && foot > 100.0) {
         // Ice is combed out into fibres and plumes at every scale, not only in those too fine to be seen from here.
         vec3 q = pb + uHighWind[1] + uHighEvo[1];
-        const vec3 w = vec3(0.34, 0.33, 0.33);
-        float a = 0.0, l1 = max(log2(foot / 125.0), 0.0), l2 = max(log2(foot / 336.0), 0.0);
-        for (int i = -2; i <= 2; i++)
-            a += 0.55 * dot(textureLod(uCloudNoise, (q + H.along * (float(i) * 3600.0)) / 43000.0 + 0.17, l2).gba, w) + 0.45 * dot(textureLod(uCloudNoise, (q + H.along * (float(i) * 1300.0)).yzx / 16000.0, l1).gba, w);
-        float x = (a * 0.2 - 0.5) * 9.0;
+        float a = 0.0, reach = max(1300.0, 1.5 * foot);
+        for (int i = -1; i <= 1; i++) a += hcBillows(q + H.along * (float(i) * reach), foot);
+        float x = (a / 3.0 - 0.5) * 7.5;
         alpha = clamp(alpha * mix(1.0, clamp(0.85 + x, 0.05, 2.0), smoothstep(100.0, 260.0, foot)), 0.0, 0.85);
         shade = 1.0 + 0.5 * alpha;
     }

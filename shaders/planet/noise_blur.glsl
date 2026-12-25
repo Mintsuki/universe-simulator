@@ -2,6 +2,11 @@
 #ifndef NOISE_BLUR_GLSL
 #define NOISE_BLUR_GLSL
 
+// A pixel that looks at a layer at a flat angle (its sine) covers a long stretch of it. How much more to blur than when it
+// looks straight at it: more than the middle between its width and its length, or the pattern beats against its own cells and
+// there are fine slanted lines.
+float slantBlur(float sine) { return pow(max(sine, 0.06), -0.78); }
+
 float hcNoise(vec3 p, float period, float foot) { return textureLod(uNoise3D, p / period, max(log2(foot * 128.0 / period), 0.0)).r; }
 float hcNoiseG(vec3 p, float period, float foot) { return textureLod(uNoise3D, p / period, max(log2(foot * 128.0 / period), 0.0)).g; }
 // How much of the ups and downs of that noise (their standard deviation) a pixel of foot metres

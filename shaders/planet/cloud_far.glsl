@@ -67,7 +67,8 @@ float gShine = 1.0; // of the clouds farClouds() has looked at last
 float deckFolds(vec3 p, float foot) {
     vec3 q = p + gWarp * 0.9;
     vec4 a = textureLod(uCloudNoise, q / 344000.0 + 0.23, max(log2(foot / 2688.0), 0.0)), b = textureLod(uCloudNoise, q.yzx / 172000.0 + 0.61, max(log2(foot / 1344.0), 0.0));
-    float cells = (a.b - 0.5) * 0.55 + (b.b - 0.5) * 0.5 + (b.a - 0.5) * 0.3;
+    // (Gone before one can see that they repeat.)
+    float cells = (a.b - 0.5) * 0.65 * (1.0 - smoothstep(4500.0, 13000.0, foot)) + ((b.b - 0.5) * 0.5 + (b.a - 0.5) * 0.3) * (1.0 - smoothstep(2300.0, 6500.0, foot));
     return cells + (hcNoise(q * vec3(1.0, 1.0, 2.0), 688000.0, foot) - 0.5) * 0.7 + (hcNoiseG(q * vec3(1.0, 1.0, 2.0), 344000.0, foot) - 0.5) * 0.5;
 }
 

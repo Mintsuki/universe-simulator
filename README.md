@@ -507,7 +507,8 @@ or FAIL with what is wrong, where, when, and what the renderer had renewed in th
 frame: parts that *jump* from one frame to the next, that *tremble* all the time, that
 change smoothly but too fast (*rush*; drifting clouds do not count), or that show a
 *mesh* repeating every few pixels. Failures leave a map of the trouble spots in
-`build/flicker`. `tests/flicker.sh ab` runs only the parts a and b of the list; using
+`build/flicker`. With numpy and ffmpeg around, `tests/weave.py` also looks at a picture of each place
+for patterns that repeat, such as the tiles of a noise. `tests/flicker.sh ab` runs only the parts a and b of the list; using
 the keyboard or mouse in the window makes a result invalid. There is no lightning during
 the test: that is meant to be sudden.
 

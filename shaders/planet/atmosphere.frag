@@ -97,7 +97,7 @@ vec4 flatCloud(vec3 pc, vec3 rd, float tc) {
         // (Pixel footprint over the weather map's texel, pi/2 R / 1024.)
         vec4 W = cloudsAt(up, max(log2(tc * pxRad() / (uAtmR * 0.00153)), 0.0));
         float base = uCloudR + (uHasElev == 1 ? max(textureLod(uElevCube, up, 0.0).r + 700.0 - (uCloudR - uAtmR), 0.0) : 0.0);
-        dens = farClouds(pb, transpose(uBodyRot) * rd, base, W, tc * pxRad() / sqrt(max(abs(dot(up, transpose(uBodyRot) * rd)), 0.1)));
+        dens = farClouds(pb, transpose(uBodyRot) * rd, base, W, tc * pxRad() * slantBlur(abs(dot(up, transpose(uBodyRot) * rd))));
     }
     float alpha = dens * fade;
     if (alpha <= 0.002) return vec4(0.0);
@@ -262,7 +262,8 @@ void main() {
         return;
     }
 
-    float jitter = interleavedGradientNoise(gl_FragCoord.xy);
+    // (Seen from space the air is smooth: there every pixel looks at the same depths, or the rim would look woven.)
+    float jitter = mix(0.5, interleavedGradientNoise(gl_FragCoord.xy), length(ro) < uAtmTop ? 1.0 : 0.12);
     float cosT = dot(rd, uSunDir);
     float pR = phaseRayleigh(cosT), pM = phaseMie(cosT, uMieG);
     vec3 L = vec3(0.0);
