@@ -58,6 +58,9 @@ float cloudShine(float thick, float top, float vig, float heapy, float lost, flo
     float tau = exp(2.6 * folds) * top * mix(0.016, 0.022, heapy) * mix(0.3, 1.0, vig) * mix(clamp(0.06 + 1.5 * thick, 0.03, 1.0), clamp(0.2 + 0.9 * thick, 0.1, 1.0), lost);
     return (0.1 + 2.4 * tau / (9.0 + tau)) * clamp(1.0 + 1.1 * folds, 0.5, 1.3);
 }
+// Very thin cloud is not dark: one sees through it. How much of it is there to be seen, and how bright that is.
+float shineOpaque(float shine) { return smoothstep(0.05, 0.75, shine); }
+float shineLight(float shine) { return max(shine, 0.62); }
 float gShine = 1.0; // of the clouds farClouds() has looked at last
 // A deck is not of one thickness over hundreds of kilometres: it has long folds, and cells of some ten to forty
 // kilometres in which the air turns over, bright in the middle and thin along their seams. Around 0.

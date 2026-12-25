@@ -108,6 +108,7 @@ vec4 marchDeep(vec3 ro, vec3 rd, float t0, float t1, float down, mat3 toBody, ve
     float T = 1.0, ws = 0.0, ts = 0.0, t = t0, wAt = -1e9, before = 0.0, unlit = 1.0;
     Deep D = Deep(0.0, 0.0, 1.0, uCloudR, 1000.0, 0.0, 0.0);
     int lights = 0;
+    float shine = 1.0;
     bool first = true;
     int most = down > 0.02 ? 44 : 26; // (level looks from close by end in haze)
     for (int i = 0; i < most && t < t1; i++) {
@@ -167,9 +168,10 @@ vec4 marchDeep(vec3 ro, vec3 rd, float t0, float t1, float down, mat3 toBody, ve
             float over_ = 4.5 + max(1.0 - u, 0.0) * f * D.top * water * 0.6;
             lit = cloudLight(p, pb, r, p / r, od, over_, 0.03, clamp(u, 0.0, 1.0), 0.5, smoothstep(0.2, 0.8, D.rain), cosT, ph0, ph1, ph2);
             // (1.2: fitted to the clouds close by.)
-            lit *= 1.2 * (down > -0.03 ? cloudShine(thick, D.top, D.vig, smoothstep(0.2, 0.36, D.type), lost, D.folds) : 1.0);
+            shine = down > -0.03 ? cloudShine(thick, D.top, D.vig, smoothstep(0.2, 0.36, D.type), lost, D.folds) : 1.0;
+            lit *= 1.2 * shineLight(shine);
         }
-        float st = exp(-solid * dt);
+        float st = exp(-solid * shineOpaque(shine) * dt);
         L += T * lit * (1.0 - st);
         ws += T * (1.0 - st);
         ts += T * (1.0 - st) * t;

@@ -227,6 +227,16 @@ vec4 highCloud(int k, vec3 pw, float t, vec3 rd) {
         float thin = clamp(alpha * (1.0 + far * (a - 0.5) * 4.5 * (1.2 - alpha)), 0.0, 0.97);
         relief = far * (a - b) * mix(3.4, 1.6, clamp(mu, 0.0, 1.0)) * smoothstep(0.1, 0.6, alpha);
         alpha = thin;
+    } else if (k == 1 && foot > 100.0) {
+        // Ice is combed out into fibres and plumes at every scale, not only in those too fine to be seen from here.
+        vec3 q = pb + uHighWind[1] + uHighEvo[1];
+        const vec3 w = vec3(0.34, 0.33, 0.33);
+        float a = 0.0, l1 = max(log2(foot / 125.0), 0.0), l2 = max(log2(foot / 336.0), 0.0);
+        for (int i = -2; i <= 2; i++)
+            a += 0.55 * dot(textureLod(uCloudNoise, (q + H.along * (float(i) * 3600.0)) / 43000.0 + 0.17, l2).gba, w) + 0.45 * dot(textureLod(uCloudNoise, (q + H.along * (float(i) * 1300.0)).yzx / 16000.0, l1).gba, w);
+        float x = (a * 0.2 - 0.5) * 9.0;
+        alpha = clamp(alpha * mix(1.0, clamp(0.85 + x, 0.05, 2.0), smoothstep(100.0, 260.0, foot)), 0.0, 0.85);
+        shade = 1.0 + 0.5 * alpha;
     }
     vec3 T = uHasAtm == 1 ? transmittanceToTop(length(pw), mu) : vec3(1.0);
     float day = smoothstep(-0.1, 0.06, mu);

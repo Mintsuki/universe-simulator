@@ -102,7 +102,8 @@ vec4 flatCloud(vec3 pc, vec3 rd, float tc) {
     float alpha = dens * fade;
     if (alpha <= 0.002) return vec4(0.0);
     const float SHEET = 1.0; // (fitted to the volumes that take over closer by)
-    float shine = uOpaqueDeck == 1 ? 1.0 : SHEET * gShine;
+    float shine = uOpaqueDeck == 1 ? 1.0 : SHEET * shineLight(gShine);
+    if (uOpaqueDeck == 0) alpha *= shineOpaque(gShine);
     vec3 cl = cloudLight(pc, rd, dens, uOpaqueDeck == 1 ? 1.0 : cloudRelief(pc, tc)) * shine;
     vec3 pcb = transpose(uBodyRot) * pc;
     if (uOpaqueDeck == 1) {

@@ -448,10 +448,10 @@ void main() {
                 }
                 lit = cloudLight(p, pb, r, up, od, lightHere(pb).y, sigma, hf, crease, rain, cosT, ph0, ph1, ph2);
                 if (T > 0.35) shine = shineHere(pb, t, down); // (what lies deeper hardly counts)
-                lit *= shine;
+                lit *= shineLight(shine);
                 if (storm) glow = flashLight(pb);
             } else age--;
-            float stepT = exp(-sigma * dt);
+            float stepT = exp(-sigma * shineOpaque(shine) * dt);
             L += T * lit * (1.0 - stepT);
             if (storm) G += T * glow * (1.0 - stepT);
             wsum += T * (1.0 - stepT);
