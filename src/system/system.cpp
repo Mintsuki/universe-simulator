@@ -144,7 +144,9 @@ static void configureBody(Body& b, Rng& r, double teq) {
         a.pressure = pressure;
         // Density at the datum relative to Earth's sea level.
         double rho = pressure * (288.0 / std::max(tK, 50.0)) * (mu / 29.0);
-        a.rayleigh = vec3(5.802e-6f, 13.558e-6f, 33.1e-6f) * (float)rho;
+        // (For the colours of a screen, not for light of 680, 550 and 440 nm as in most tables: the red of a screen
+        // is scattered more.)
+        a.rayleigh = vec3(7.3e-6f, 13.8e-6f, 33.3e-6f) * (float)rho;
         a.mie = vec3(3.996e-6f) * (float)rho;
         a.mieAbsorb = vec3(0.44e-6f) * (float)rho;
         a.mieG = 0.8f;
@@ -165,7 +167,10 @@ static void configureBody(Body& b, Rng& r, double teq) {
         tSurf = teq + 33.0 * std::pow(column, 0.4);
         double p = pressureForColumn(column, tSurf, 29.0);
         earthAtm(p, tSurf, 29.0);
-        a.ozone = vec3(0.650e-6f, 1.881e-6f, 0.085e-6f) * (float)p;
+        // (The red of a screen lies where ozone absorbs most. With the values of the tables too much of it is left,
+        // and the rim of the planet turns pink.)
+        a.ozone = vec3(2.66e-6f, 1.79e-6f, 0.05e-6f) * (float)p;
+        a.fineHaze = vec3(0.0f, 6.4e-6f, 14.4e-6f) * (float)p; // (this makes evenings golden)
         a.clouds = true;
         a.cloudCover = (float)(ocean ? r.range(0.55, 0.8) : r.range(0.4, 0.65));
         a.cloudHeight = (float)r.range(1500, 3500);

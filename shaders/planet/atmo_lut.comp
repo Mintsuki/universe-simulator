@@ -9,8 +9,13 @@ uniform vec3 uBetaR;
 uniform vec3 uBetaM;
 uniform vec3 uBetaMA;
 uniform vec3 uBetaO;
+uniform vec3 uFineHaze;   // reddens low sunlight (the view through it is hazed by uBetaM alone)
 uniform float uHR;
 uniform float uHM;
+
+// By the numbers a low sun is yellower than anyone remembers it: the eye gets used to it. So ozone takes less of the
+// red out of sunlight than out of the view.
+const vec3 LOW_SUN = vec3(0.35, 1.0, 1.0);
 
 void main() {
     ivec2 id = ivec2(gl_GlobalInvocationID.xy);
@@ -33,7 +38,7 @@ void main() {
         float h = max(rr - uAtmR, 0.0);
         float dR = exp(-h / uHR), dM = exp(-h / uHM);
         float dO = max(0.0, 1.0 - abs(h - 25000.0) / 15000.0);
-        od += (uBetaR * dR + (uBetaM + uBetaMA) * dM + uBetaO * dO) * dt;
+        od += (uBetaR * dR + (uBetaM + uBetaMA) * dM + uBetaO * LOW_SUN * dO + uFineHaze * exp(-h / 2500.0)) * dt;
     }
     imageStore(oLut, id, vec4(exp(-od), 1.0));
 }

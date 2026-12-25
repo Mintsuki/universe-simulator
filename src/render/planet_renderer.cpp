@@ -461,6 +461,7 @@ void PlanetRenderer::ensureLut(PlanetGpu& pg, const Body& b) {
     pg.lut.create2D(256, 64, GL_RGBA16F);
     lutGen_.use();
     setAtmoUniforms(lutGen_, b);
+    lutGen_.set("uFineHaze", b.atm.fineHaze);
     glBindImageTexture(0, pg.lut.id, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA16F);
     glDispatchCompute(32, 8, 1);
     glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);

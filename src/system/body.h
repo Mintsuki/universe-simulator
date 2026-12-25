@@ -46,6 +46,7 @@ struct Atmosphere {
     vec3 mie{0};              // scattering per metre at datum
     vec3 mieAbsorb{0};        // absorption per metre at datum
     vec3 ozone{0};            // absorption per metre, peaked layer
+    vec3 fineHaze{0};         // what haze too fine to be seen takes out of low sunlight, per metre at datum (scale height 2500 m)
     float mieG = 0.76f;
     // Weather layer
     bool clouds = false;
