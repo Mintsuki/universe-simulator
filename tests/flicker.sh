@@ -5,7 +5,7 @@
 # map (red: jumps, green: trembles, blue: too fast) in OUT.
 #   tests/flicker.sh [parts, e.g. ab] [frames] ; OUT=dir, SEED=1
 cd "$(dirname "$0")/.." || exit 1
-PARTS=${1:-abcd} FRAMES=${2:-240} OUT=${OUT:-build/flicker} SEED=${SEED:-1}
+PARTS=${1:-abcdef} FRAMES=${2:-240} OUT=${OUT:-build/flicker} SEED=${SEED:-1}
 mkdir -p "$OUT"
 S="$OUT/flicker_$PARTS.script" L="$OUT/flicker_$PARTS.log"
 {

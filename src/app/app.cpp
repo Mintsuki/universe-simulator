@@ -2500,6 +2500,9 @@ void App::runScript() {
                     double t = day * k / 96.0, e = glm::dot(b.orientation(world_->simTime + t) * d, sunDir);
                     if (e > best) best = e, bestT = t;
                 }
+                for (double step = day / 192.0; step > 0.5; step *= 0.5)
+                    for (double t : {bestT - step, bestT + step})
+                        if (double e = glm::dot(b.orientation(world_->simTime + t) * d, sunDir); e > best) best = e, bestT = t;
                 world_->simTime += bestT;
             }
         } else if (cmd == "seams") {
@@ -3238,7 +3241,7 @@ void App::runScript() {
             LOGI("giantview: %s at lat %.1f lon %.1f, %.0f km across, strength %.2f", kind.c_str(), all[k].x * 180.0 / PI, all[k].y * 180.0 / PI, 2.0 * all[k].z * b.radius / 1000.0, all[k].w);
             dvec3 out = q * dir;
             cam_.pos = sys->bodyPos(i) + out * (b.radius * dist);
-            lookAt(-out);
+            lookAt(-out, &b.spinAxis); // (north is up)
             attachToBody(i);
         } else if (cmd == "giantstorm") {
             // giantstorm <body> <age> <distance m> <altitude m> <pitch> [turn]: before a thunderstorm of a giant that is so old
@@ -3387,7 +3390,7 @@ void App::runScript() {
             }
             LOGI("lowview: lat %.1f lon %.1f, winds of %.0f m/s, strength %.2f", std::asin(dir.z) * 180.0 / PI, std::atan2(dir.y, dir.x) * 180.0 / PI, c.vmax, c.strength);
             cam_.pos = sys->bodyPos(i) + out * (b.radius * dist);
-            lookAt(-out);
+            lookAt(-out, &b.spinAxis); // (north is up)
             attachToBody(i);
         } else if (cmd == "listen") {
             // listen <file> [seconds]: take further lines from a file as soon as it is there (it is removed), again

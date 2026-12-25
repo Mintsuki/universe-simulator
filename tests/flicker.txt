@@ -32,3 +32,6 @@ e giantbreak  | time 20177400; wait 60; dayview 3 3; wait 5; giantview 3 outbrea
 e giantcrowd  | dayview 3 3; wait 5; giantview 3 outbreak 0 1.008; look 0 65; wait 60
 d asteroid    | findsmall belt 0; found dayview @ 3; found ready @ 60
 d comet       | findsmall comet 0; found cometview @ 9000000 80 20
+f orbit       | time 3000; wait 3; lowsun 6 35 400000 -40 60; wait 60
+f deck        | time 3000; wait 3; daysurface 6 200000 5 0 -89; wait 60
+f farther     | time 3000; wait 3; lowsun 6 45 1700000 -70 60; wait 60

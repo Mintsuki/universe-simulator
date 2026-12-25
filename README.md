@@ -11,6 +11,11 @@ Nothing in it is a real astronomical object; everything comes from the seed.
 *An hour and a half in the life of a thunderstorm: a tower wells up, hits the
 ceiling of the weather, opens into an anvil, rains, and falls apart.*
 
+![A front crosses the sea, from sunrise to sunset, seen from orbit](docs/front.gif)
+
+*A day over the sea from 600 km up: the sun rises on a front, which wanders on,
+loses clouds at its edge and gains others, and sets on it.*
+
 ![From space down into the clouds of a ringed giant](docs/approach.gif)
 
 *From 150,000 km away down to the cloud tops of a ringed giant. The clouds that make its
@@ -22,6 +27,7 @@ bands are the ones one arrives at.*
 | ![The same hills through the seasons](docs/seasons.gif) The same hills through a year | ![Fog in the valleys at dawn](docs/fog.jpg) Fog in the valleys at dawn |
 | ![Lightning at night](docs/lightning.jpg) Lightning lights its storm, the sea and the air | ![Cumulus over the sea](docs/clouds.jpg) Cumulus over the sea, tufts of altocumulus above |
 | ![The home planet from space](docs/planet.jpg) The home planet | ![Mountains in autumn](docs/autumn.jpg) Autumn in the lee of a mountain range |
+| ![A coast from orbit](docs/orbit.jpg) A coast in autumn from 350 km up: cumulus above their shadows, plumes of ice, first snow | ![Clouds from the edge of space](docs/stratosphere.jpg) From 30 km up, at the edge of space |
 | ![The home planet and its moon through a long lens](docs/moon.jpg) The home planet and its moon through a long lens | ![A volcanic moon before its giant](docs/volcanicmoon.jpg) A volcanic moon and the giant whose tides knead it |
 | ![A giant and its rings](docs/giant.jpg) A giant behind its rings, its bands folded by their jets | ![A white oval on a giant](docs/oval.jpg) A white oval winds up the clouds around it |
 | ![Cyclones round the pole of a gas giant](docs/poles.jpg) Cyclones crowd round the pole of the same giant | ![Between the cloud decks of a gas giant](docs/giantdeep.jpg) In its sky, between the upper clouds and the lower ones |
@@ -36,10 +42,10 @@ bands are the ones one arrives at.*
 *Six and a half hours in the sky of the ringed giant: a thunderstorm a hundred kilometres high
 wells up from the depths, spreads out under the calm air above and catches the last light.*
 
-![A great storm on a ringed giant](docs/outbreak.jpg)
+![A great storm breaks out on a ringed giant and fills its belt](docs/outbreak.gif)
 
-*A great storm breaks out on a ringed giant: after four days, after ten, and after about
-a month, when its wake has wrapped a good part of the planet.*
+*A great storm breaks out on a ringed giant. In a month, a picture for every turn of the
+storm, its wake wraps a good part of the planet, while ovals drift by to both sides.*
 
 ![Over the clouds of the great storm](docs/greatstorm.jpg)
 
