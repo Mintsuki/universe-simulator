@@ -328,10 +328,13 @@ window at the top left names what is overhead.
   from inside, and those around it, with their shadows; a bolt also lights the
   ground, the rain and the bases above, and glitters on water. The air scatters it
   too (Rayleigh and haze), so at night the sky flashes blue around it.
-- *From orbit* one sees the same clouds in the same places as from below: a thin sheet
-  made of the same patterns takes over from the volumes some 85 to 145 km away, and
-  sooner where one looks down on them. What gets too small to be told apart stays as
-  the haze it is on average, instead of vanishing or turning into specks.
+- *From orbit* one sees the same clouds in the same places as from below, and they still
+  have depth: up to some two thousand kilometres away, rays find the tops of the
+  clouds and look for the sun from there, so decks show their cells and folds, towers
+  their lit and shaded sides, thin cloud is dim and thick cloud shines, and all of
+  them cast shadows on land and sea. Only farther out, where a cloud is no higher
+  than a pixel or two, a sheet of the same patterns takes over. What gets too small to be
+  told apart stays as the haze it is on average, instead of vanishing or turning into specks.
 - *What falls depends on the cloud.* Small cumulus stays dry, stratus gives a
   drizzle at most, a deep closed sheet (nimbostratus) steady rain, and showers
   take towering cumulus or a thunderstorm; in the cold, less will do.

@@ -125,8 +125,16 @@ HighLayer highLayer(int k, vec3 pb, float t, float foot, int taps) {
                 // (Only where the air up there is damp enough; not every crest bears one, and
                 // none goes on for more than some kilometres.)
                 float part = smoothstep(0.47, 0.72, hcNoise(p * vec3(1.0, 1.0, 0.75), 129000.0, foot)); // (damp layers pass through: a lens swells where one does, and dries up behind it)
-                H.lens = smoothstep(0.3, 1.0, crest / sum) * part * uWindStrong * smoothstep(0.0, 0.4, amt + 0.1);
-                lens = 1.0 - exp(-5.0 * H.lens);
+                float swell = smoothstep(0.3, 1.0, crest / sum) * part * uWindStrong * smoothstep(0.0, 0.4, amt + 0.1);
+                if (swell > 0.02) {
+                    // The air flows through them without a swirl: their outlines are clean and smooth, and they are
+                    // stacked like plates, one for every damp layer, each smaller than the one below.
+                    vec3 s = p * vec3(1.0, 1.0, 0.5);
+                    float wavy = (hcNoise(s, 21500.0, foot) - 0.5) * 0.12 + (hcNoiseG(s, 10750.0, foot) - 0.5) * 0.05, x = swell + wavy * smoothstep(0.02, 0.2, swell), w = 0.02 + foot * 1.5e-5;
+                    float a = smoothstep(0.07 - w, 0.11 + w, x), b = smoothstep(0.2 - w, 0.25 + w, x + wavy * 1.5), c = smoothstep(0.38 - w, 0.45 + w, x - wavy * 1.5);
+                    H.lens = 0.16 * a + 0.16 * b + 0.14 * c + 0.54 * a * smoothstep(0.06, 0.8, x);
+                    lens = 1.0 - (1.0 - 0.62 * a) * (1.0 - 0.6 * b) * (1.0 - 0.6 * c);
+                }
             }
         }
         if (amt < 0.02 && lens < 0.01) return H;
@@ -232,9 +240,8 @@ vec4 highCloud(int k, vec3 pw, float t, vec3 rd) {
         shade = 1.16 - (0.3 * smoothstep(0.0, 0.7, toSun) * smoothstep(0.0, 0.5, H.tufts) + 0.36 * smoothstep(0.05, 0.75, H.tufts)) * H.kind - 0.12 * alpha;
         // Thick in the middle, bright at the rim, faintly and unevenly layered towards
         // it (in the middle, seen from above, layers would draw a target).
-        float lens = 1.0 - exp(-5.0 * H.lens);
-        if (lens > 0.01) shade = mix(shade, 1.05 - 0.55 * H.lens + 0.03 * sin(H.lens * 14.0 + hcNoise(p, 21500.0, foot) * 14.0) * smoothstep(0.55, 0.15, H.lens)
-                                          + 0.22 * (hcNoise(pb * vec3(1.0, 1.0, 3.0), 43000.0, foot) - 0.5), lens);
+        float lens = smoothstep(0.0, 0.2, H.lens);
+        if (lens > 0.01) shade = mix(shade, 1.3 - 0.95 * H.lens + 0.22 * (hcNoise(pb * vec3(1.0, 1.0, 3.0), 43000.0, foot) - 0.5), lens);
     } else {
         // Hexagonal ice crystals bend sunlight by at least 22 degrees: a halo, red
         // inside, and bright spots beside a low sun (flat crystals falling level).

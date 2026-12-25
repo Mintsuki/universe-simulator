@@ -51,10 +51,7 @@ uniform int uHasClouds;
 uniform float uCloudR;
 uniform float uCloudThick;
 uniform samplerCube uElevCube; // ground level for the weather (cloud bases rise over highlands)
-uniform sampler3D uCloudNoise;
-uniform vec3 uHighDrift;       // how far the wind has carried the clouds (body frame, m)
-uniform int uFarShadows;       // the clouds have patterns to cast them
-#include "planet/cloud_far.glsl"
+uniform int uFarShadows;       // 1: clouds_volume.frag adds the shadows of clouds beyond the reach of the maps
 uniform float uLavaRadiance;
 uniform int uDebug;
 #include "planet/lightning.glsl"
@@ -365,7 +362,7 @@ void main() {
         if (cs.y < 1.0) {
             vec4 Wc = cloudsAt(normalize(cp), max(log2(dist * pxRad() / (uAtmR * 0.00153)), 0.0));
             float hides = cloudHides(Wc), px = dist * pxRad();
-            if (uFarShadows == 1 && px < 6000.0) hides = mix(farClouds(cp, L, cloudR, Wc, max(px, 150.0)), hides, smoothstep(3000.0, 6000.0, px));
+            if (uFarShadows == 1) hides *= smoothstep(1500.0, 3000.0, px);
             shadow = 1.0 - 0.85 * hides;
         }
         shadow = mix(shadow, 0.08 + 0.92 * cs.x, cs.y);
@@ -489,7 +486,14 @@ void main() {
         vec3 diffuse = base / PI * E * ndl + base * amb;
         vec3 Rr = reflect(-V, Nw);
         // Unresolved waves widen the glint with distance (normalised Phong lobe).
-        float shin = mix(mix(800.0, 40.0, smoothstep(2e3, 1.5e6, dist)), 25.0, pocked * 0.8);
+        // (As wide as the slopes of the waves of a moderate wind make it, in streaks and patches where it blows more or
+        // less: seen from space it is no ball but a wide, silvery field.)
+        float shin = 800.0;
+        if (dist > 2e3 && dot(Rr, L) > 0.6) {
+            float calm = tn(posAbs * vec3(1.0, 1.0, 2.0), 9.0e5) * 0.4 + tn(posAbs.yzx * vec3(1.0, 2.0, 1.0) + 3.0e4, 2.3e5) * 0.35 + tn(posAbs, 6.0e4) * 0.25 - 0.5;
+            shin = exp(mix(log(800.0), log(15.0) + clamp(calm * 9.0, -1.0, 1.5), smoothstep(log(2e3), log(2.5e5), log(dist))));
+        }
+        shin = mix(shin, 25.0, pocked * 0.8);
         fres = mix(fres, min(fres, 0.45) * 0.85 + 0.02, pocked * smoothstep(20.0, 150.0, dist)); // rough water mirrors less
         float spec = pow(max(dot(Rr, L), 0.0), shin) * (shin + 2.0) / (2.0 * PI) * 0.6;
         // Mirrored sky: paler and brighter low down, plain grey under cloud.

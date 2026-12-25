@@ -82,7 +82,7 @@ vec3 cloudLight(vec3 pw, vec3 rd, float dens, float relief) {
     float thick = mix(0.45, 1.0, below) * mix(1.0, 0.75, dens);
     // Normalised to unit sun irradiance; the caller applies the sun colour and intensity.
     vec3 direct = T * day * phase * shade * thick * relief * max(mu * 0.7 + 0.3, 0.0) / PI;
-    vec3 amb = mix(skyAmbient(length(pw), mu), overcastAmbient(length(pw), mu), 0.5) * 0.9;
+    vec3 amb = mix(skyAmbient(length(pw), mu), overcastAmbient(length(pw), mu), 0.8) * 0.9;
     return uCloudColor * (direct + amb);
 }
 

@@ -360,6 +360,7 @@ void main() {
         int walk = 0, age = 0;  // fine steps left; steps since the light was worked out
         bool empty = true;      // no cloud at the last look
         vec3 lit = vec3(0.0), glow = vec3(0.0);
+        float shine = 1.0;
         for (int i = 0; i < uSteps && t < t1; i++) {
             float late = 1.0 + 0.07 * max(float(i) - 90.0, 0.0); // (as the budget runs down)
             vec3 p = ro + rd * t;
@@ -446,6 +447,8 @@ void main() {
                     s0 = s1;
                 }
                 lit = cloudLight(p, pb, r, up, od, lightHere(pb).y, sigma, hf, crease, rain, cosT, ph0, ph1, ph2);
+                if (T > 0.35) shine = shineHere(pb, t, down); // (what lies deeper hardly counts)
+                lit *= shine;
                 if (storm) glow = flashLight(pb);
             } else age--;
             float stepT = exp(-sigma * dt);
@@ -467,7 +470,7 @@ void main() {
     }
     // Those farther off.
     float dropped = -dot(ro, rd) / r0;
-    if (uFieldOn == 1) d0 = max(d0, 45000.0);
+    if (uFieldOn == 1) d0 = max(d0, 85000.0 * mix(1.0, 0.55, smoothstep(0.04, 0.3, dropped))); // (see cloudVolume())
     if (d1 > d0 && T > 0.02) {
         float tD;
         vec4 far = marchDeep(ro, rd, d0, d1, dropped, toBody, sunB, jitter, cosT, ph0, ph1, ph2, tD);
@@ -601,6 +604,17 @@ void main() {
         wsum = wsum + T * wp;
         tsum = tsum + T * tp;
         T = T * Tp;
+    }
+    // Shadows of clouds on the ground far off: as much less of it to be seen.
+    if (T > 0.02 && tStop < 1e29) {
+        vec3 g = toBody * (ro + rd * tStop);
+        float high = length(g) - uAtmR;
+        if (high > -8000.0 && high < 15000.0) {
+            float shade = shadeOnGround(g, sunB, tStop);
+            wsum += T * (1.0 - shade);
+            tsum += T * (1.0 - shade) * tStop * 0.998;
+            T *= shade;
+        }
     }
     if (wsum > 1e-4) outDist = tsum / wsum;
     outCloud = vec4(L, T);

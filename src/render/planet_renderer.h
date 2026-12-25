@@ -442,6 +442,7 @@ private:
     void generate(Renderer& r, PlanetGpu& pg, const Body& b, TerrainNode* n);
     void makeChildren(TerrainNode* n, const PlanetMacro* m, double radius);
     void setAtmoUniforms(Shader& s, const Body& b);
+    bool cloudsAreVolumes(const PlanetGpu& pg, const Body& b, double camR, double pxAngle) const;
     void scheduleMacros();
     std::vector<TerrainNode*> lastDraw_;
 public:

@@ -70,7 +70,9 @@ float deckFolds(vec3 p, float foot) {
 
 // How much the clouds hide where a ray (rdB) crosses their layer at pb; base: radius of their
 // undersides there. Body frame.
+bool gRough = false; // look at one height only, and at nothing but what is hidden (for shadows)
 float farClouds(vec3 pb, vec3 rdB, float base, vec4 W, float foot) {
+    if (W.r < 0.02) return 0.0;
     cloudBanks(normalize(pb) * uCloudR, uHighDrift, foot, W);
     vec2 k = farKind(W);
     float cov = k.x, type = k.y;
@@ -86,8 +88,8 @@ float farClouds(vec3 pb, vec3 rdB, float base, vec4 W, float foot) {
     float mu = dot(rdB, up);
     mu = (mu < 0.0 ? -1.0 : 1.0) * max(abs(mu), 0.15);
     float s = 0.0, blur = 0.0;
-    for (int i = 0; i < 2; i++) {
-        float a = top * (i == 0 ? 0.3 : 0.65);
+    for (int i = gRough ? 1 : 0; i < 2; i++) {
+        float a = top * (gRough ? 0.45 : i == 0 ? 0.3 : 0.65);
         vec2 f = farShape(pb + rdB * ((base + a - r) / mu) + uHighDrift + gWarp + up * a * 1.3, type, foot);
         s = max(s, f.x);
         blur = f.y;
@@ -101,6 +103,6 @@ float farClouds(vec3 pb, vec3 rdB, float base, vec4 W, float foot) {
     // (From far out an edge is no line: the small stuff around it blurs it.)
     soft *= 1.0 + 0.8 * (1.0 - cloudKept(foot, type));
     float thick = s - (1.0 - c + (edge + 0.05) * span);
-    gShine = cloudShine(thick, top, vig, heapy, lost, thick > -0.2 ? deckFolds(up * uCloudR + uHighDrift, foot) : 0.0);
+    if (!gRough) gShine = cloudShine(thick, top, vig, heapy, lost, thick > -0.2 ? deckFolds(up * uCloudR + uHighDrift, foot) : 0.0);
     return smoothstep(-1.0, 1.0, thick / (soft * 1.9));
 }
