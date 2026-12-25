@@ -283,7 +283,7 @@ void Renderer::updateExposureFromReadback() {
             // Incident-light metering for sunlit scenes: keeps dark worlds dark and
             // bright ones bright instead of normalising everything to grey.
             if (incidentIrradiance > 0) {
-                double inc = 1.2 * 3.14159265 / incidentIrradiance;
+                double inc = whiteLevel * 3.14159265 / incidentIrradiance;
                 double w = 0.78 * smoothstepd(0.01, 0.12, p98 * inc);
                 target = std::exp(std::log(target) * (1.0 - w) + std::log(inc) * w);
             }

@@ -1187,6 +1187,15 @@ bool PlanetRenderer::renderBody(Renderer& r, const FrameView& v, const StarSyste
         }
     }
     terrain_.set("uCloudThick", b.atm.cloudThickness);
+    terrain_.set("uCloudNoise", 18);
+    terrain_.set("uFarShadows", cloudNoise_.id && b.atm.clouds && !b.atm.opaqueDeck ? 1 : 0);
+    if (cloudNoise_.id) cloudNoise_.bind(18);
+    {
+        vec3 evo[4];
+        for (int k = 0; k < 4; k++) evo[k] = vec3(pg.evo[k]);
+        terrain_.setArr("uEvo", evo, 4);
+        terrain_.set("uHighDrift", vec3(pg.cloudOffset));
+    }
     {
         bool here = localWx_.body == b.id && localWx_.belowBase && b.type != BodyType::Desert;
         float rain = here && !localWx_.snow ? std::max(localWx_.w.z, localWx_.hail) : 0.0f;
@@ -2126,7 +2135,7 @@ void PlanetRenderer::renderAtmospheres(Renderer& r, const FrameView& v, const St
             windStrong = (float)smoothstepd(5.0, 13.0, glm::length(weather::wind(b, dirB, simTime, 1.0)));
         }
         if (clouds) driftClouds(pg, b, glm::inverse(b.orientation(simTime)) * (v.camPos - sys.bodyPos(it.idx)), simTime);
-        bool vol = clouds && !b.atm.opaqueDeck && isRocky(b.type) && camR < b.radius + FIELD_REACH + 20000.0 && !getenv("FLAT_CLOUDS");
+        bool vol = clouds && !b.atm.opaqueDeck && isRocky(b.type) && pg.macro && pg.uploaded && camR < b.radius + 3200.0 / pxAngle && !getenv("FLAT_CLOUDS"); // (see cloudSheet() in cloud_type.glsl)
         bool flash = false;   // lightning lights up the clouds just now (see uCloudGlow in atmosphere.frag),
         ivec2 glowSub(0);     // seen in this pixel of every block
         if (vol) {

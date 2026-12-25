@@ -24,14 +24,7 @@ float highVolume(int k, float t) { return uHighNear[k] * (1.0 - smoothstep(13000
 #include "planet/orography.glsl"
 #include "planet/storm.glsl"
 
-float hcNoise(vec3 p, float period, float foot) { return textureLod(uNoise3D, p / period, max(log2(foot * 128.0 / period), 0.0)).r; }
-float hcNoiseG(vec3 p, float period, float foot) { return textureLod(uNoise3D, p / period, max(log2(foot * 128.0 / period), 0.0)).g; }
-// How much of the ups and downs of that noise (their standard deviation) a pixel of foot metres
-// blurs away; and a limit set in it, softened by as much. A sharp one would leave specks of a
-// patch of cloud that is getting too small to see, then nothing, instead of the thin veil it is
-// from afar. (See also cloud_far.glsl.)
-float hcLost(float period, float foot) { return 0.148 * min(0.28 * max(log2(foot * 128.0 / period), 0.0), 1.0); }
-float hcStep(float a, float b, float x, float lost) { return smoothstep(a - 1.1 * lost, b + 1.1 * lost, x); }
+#include "planet/noise_blur.glsl"
 
 // Small heaps side by side, about `pitch` metres apart, lined up in rolls across the
 // (mostly east-west) wind: how thick the cloud is at a point, 0..1. Where the layer
@@ -214,7 +207,19 @@ vec4 highCloud(int k, vec3 pw, float t, vec3 rd) {
     HighLayer H = highLayer(k, pb, t, foot, 3);
     float alpha = H.alpha, shade = 1.0;
     if (alpha < 0.002) return vec4(0.0);
-    float mu = dot(up, sb), cosT = dot(rd, uSunDir);
+    float mu = dot(up, sb), cosT = dot(rd, uSunDir), relief = 0.0;
+    if (k == 0 && foot > 40.0) {
+        // From afar: swells and lumps of its own, and slopes that face the sun or lie in the shade.
+        vec3 q = pb + uHighWind[0] + uHighEvo[1], side = sb - up * mu, o = side / max(length(side), 1e-3) * max(600.0, 1.6 * foot);
+        // (Of many sizes: cells of one size look like scales.)
+        const vec3 w = vec3(0.34, 0.33, 0.33);
+        float l1 = max(log2(foot / 125.0), 0.0), l2 = max(log2(foot / 538.0), 0.0), far = smoothstep(40.0, 300.0, foot);
+        float a = 0.45 * dot(textureLod(uCloudNoise, q.yzx / 16000.0, l1).gba, w) + 0.55 * dot(textureLod(uCloudNoise, q / 68800.0, l2).gba, w);
+        float b = 0.45 * dot(textureLod(uCloudNoise, (q + o).yzx / 16000.0, l1).gba, w) + 0.55 * dot(textureLod(uCloudNoise, (q + o) / 68800.0, l2).gba, w);
+        float thin = clamp(alpha * (1.0 + far * (a - 0.5) * 4.5 * (1.2 - alpha)), 0.0, 0.97);
+        relief = far * (a - b) * mix(3.4, 1.6, clamp(mu, 0.0, 1.0)) * smoothstep(0.1, 0.6, alpha);
+        alpha = thin;
+    }
     vec3 T = uHasAtm == 1 ? transmittanceToTop(length(pw), mu) : vec3(1.0);
     float day = smoothstep(-0.1, 0.06, mu);
     vec3 extra = vec3(0.0);
@@ -245,6 +250,8 @@ vec4 highCloud(int k, vec3 pw, float t, vec3 rd) {
         }
     }
     float forward = highForward(k, cosT, alpha);
+    // (What is thick turns more of the light round than what is thin.)
+    if (k == 0) shade *= mix(1.0, (0.62 + 1.05 * alpha * alpha) * clamp(1.0 + relief, 0.45, 1.6), smoothstep(40.0, 300.0, foot));
     // (As far as it is not a volume.)
     alpha = clamp(alpha / mix(1.0, slant, 0.35), 0.0, k == 0 ? 0.96 : 0.8) * (uVolClouds == 1 ? 1.0 - highVolume(k, t) : 1.0);
     // From orbit the layers melt into the main one.

@@ -51,6 +51,10 @@ uniform int uHasClouds;
 uniform float uCloudR;
 uniform float uCloudThick;
 uniform samplerCube uElevCube; // ground level for the weather (cloud bases rise over highlands)
+uniform sampler3D uCloudNoise;
+uniform vec3 uHighDrift;       // how far the wind has carried the clouds (body frame, m)
+uniform int uFarShadows;       // the clouds have patterns to cast them
+#include "planet/cloud_far.glsl"
 uniform float uLavaRadiance;
 uniform int uDebug;
 #include "planet/lightning.glsl"
@@ -356,9 +360,14 @@ void main() {
         vec3 cp = posAbs + L * max(tc, 0.0);
         // Explicit level: derivatives are unreliable in this branch. Pixel
         // footprint over the weather map's texel (pi/2 R / 1024).
-        shadow = 1.0 - 0.8 * cloudHides(cloudsAt(normalize(cp), max(log2(dist * pxRad() / (uAtmR * 0.00153)), 0.0)));
-        // Near the camera, the shadows of the very clouds in the sky.
+        // Near the camera, the shadows of the very clouds in the sky; farther off those of their pattern.
         vec2 cs = cloudShadow(posAbs, L, cloudR, uCloudThick);
+        if (cs.y < 1.0) {
+            vec4 Wc = cloudsAt(normalize(cp), max(log2(dist * pxRad() / (uAtmR * 0.00153)), 0.0));
+            float hides = cloudHides(Wc), px = dist * pxRad();
+            if (uFarShadows == 1 && px < 6000.0) hides = mix(farClouds(cp, L, cloudR, Wc, max(px, 150.0)), hides, smoothstep(3000.0, 6000.0, px));
+            shadow = 1.0 - 0.85 * hides;
+        }
         shadow = mix(shadow, 0.08 + 0.92 * cs.x, cs.y);
         // Ground wet from the rain falling on it now.
         vec4 wx = cloudsAt(up, max(log2(dist * pxRad() / (uAtmR * 0.00153)), 0.0));

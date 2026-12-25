@@ -88,8 +88,8 @@ vec3 cloudLight(vec3 pw, vec3 rd, float dens, float relief) {
 
 // The main cloud layer seen from afar, as a sheet: light times opacity, and opacity.
 vec4 flatCloud(vec3 pc, vec3 rd, float tc) {
-    // With volumetric clouds the layer only covers the far range they fade out in.
-    float fade = uVolClouds == 1 ? 1.0 - cloudVolume(tc, dot(normalize(uCenterRel), rd)) : 1.0;
+    // As far as they have depth they are drawn with the others (clouds_volume.frag).
+    float fade = uVolClouds == 1 ? cloudSheet(tc * pxRad()) : 1.0;
     if (fade <= 0.0) return vec4(0.0);
     float dens = 1.0;
     if (uOpaqueDeck == 0) {
@@ -101,14 +101,10 @@ vec4 flatCloud(vec3 pc, vec3 rd, float tc) {
     }
     float alpha = dens * fade;
     if (alpha <= 0.002) return vec4(0.0);
-    vec3 cl = cloudLight(pc, rd, dens, uOpaqueDeck == 1 ? 1.0 : cloudRelief(pc, tc));
+    const float SHEET = 1.0; // (fitted to the volumes that take over closer by)
+    float shine = uOpaqueDeck == 1 ? 1.0 : SHEET * gShine;
+    vec3 cl = cloudLight(pc, rd, dens, uOpaqueDeck == 1 ? 1.0 : cloudRelief(pc, tc)) * shine;
     vec3 pcb = transpose(uBodyRot) * pc;
-    if (uOpaqueDeck == 0 && dens > 0.4) {
-        // A deck is not of one thickness: folds and thinner places, brighter and greyer.
-        vec3 q = (pcb + uHighDrift + gWarp) * vec3(1.0, 1.0, 1.5);
-        float foot = tc * pxRad(), folds = hcNoise(q, 688000.0, foot) * 0.4 + hcNoiseG(q, 344000.0, foot) * 0.45 + hcNoise(q.yzx, 86000.0, foot) * 0.35 + hcNoiseG(q, 43000.0, foot) * 0.2 - 0.7;
-        cl *= mix(1.0, clamp(0.97 + 0.95 * folds, 0.72, 1.12), smoothstep(0.4, 0.9, dens));
-    }
     if (uOpaqueDeck == 1) {
         // Darker, yellower bands where something in the clouds soaks up violet.
         float m = cloudsAt(normalize(pcb), max(log2(tc * pxRad() / (uAtmR * 0.00153)), 0.0)).r;

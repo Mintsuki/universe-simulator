@@ -3518,6 +3518,14 @@ int App::run() {
             // Incident metering only inside a system's sunlit neighbourhood.
             double E = world_->system ? world_->system->irradiance(cam_.pos - world_->system->origin) : 0.0;
             renderer_.incidentIrradiance = E > 0.05 ? E * W_TO_SCENE : 0.0;
+            // From high above a world with clouds one looks down on much white: exposed for less, or its lights
+            // and shades would all end up at the top of the scale, and the clouds look like paper.
+            renderer_.whiteLevel = 1.2;
+            if (const int at = world_->system && camFrameId_ ? world_->system->findById(camFrameId_) : -1; at >= 0) {
+                const Body& b = world_->system->bodies[at];
+                if (b.atm.clouds && isRocky(b.type))
+                    renderer_.whiteLevel = glm::mix(1.2, 0.7, smoothstepd(6000.0, 45000.0, glm::length(cam_.pos - world_->system->bodyPos(at)) - b.radius));
+            }
             // Eyes adapt to the colour of the light: mostly balance out the tint of
             // the star lighting the scene, so an orange dwarf's overcast is grey
             // rather than brown, but keep a hint of it.

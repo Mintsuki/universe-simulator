@@ -32,4 +32,7 @@ float cloudVolume(float t, float down) {
     return 1.0 - smoothstep(85000.0 * k, 145000.0 * k, t);
 }
 
+// From where on, by metres to the pixel, they have no height worth speaking of: 1 a sheet, 0 volumes (cloud_deep.glsl).
+float cloudSheet(float px) { return smoothstep(1500.0, 3000.0, px); }
+
 #endif

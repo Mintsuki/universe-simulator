@@ -225,6 +225,7 @@ float precipDensity(vec3 pb, float r) {
 
 #include "planet/tornado.glsl"
 #include "planet/high_volume.glsl"
+#include "planet/cloud_deep.glsl"
 
 uniform int uFogOn;
 uniform vec2 uFogBand;   // lowest and highest it can lie (m above datum)
@@ -326,6 +327,7 @@ void main() {
         t0 = max(tBase.y, 0.0);
         t1 = tTop.y;
     }
+    float d0 = t0, d1 = min(t1, tStop); // (the same for the clouds farther off)
     t1 = min(min(t1, tStop), 145000.0);
     if (uFieldOn == 0) t1 = t0;
     // The segment below the (highest) cloud base, for rain and snow.
@@ -462,6 +464,19 @@ void main() {
         L *= (1.0 - rest) / max(1.0 - T, 1e-4);
         G *= (1.0 - rest) / max(1.0 - T, 1e-4);
         T = rest;
+    }
+    // Those farther off.
+    float dropped = -dot(ro, rd) / r0;
+    if (uFieldOn == 1) d0 = max(d0, 45000.0);
+    if (d1 > d0 && T > 0.02) {
+        float tD;
+        vec4 far = marchDeep(ro, rd, d0, d1, dropped, toBody, sunB, jitter, cosT, ph0, ph1, ph2, tD);
+        if (far.a < 0.999) {
+            L += T * far.rgb;
+            wsum += T * (1.0 - far.a);
+            tsum += T * (1.0 - far.a) * tD;
+            T *= far.a;
+        }
     }
 
     // The layers above, where they are close enough to have depth.

@@ -42,6 +42,7 @@ public:
     float starGain = 1.0f;
     float bloomStrength = 0.06f;
     double incidentIrradiance = 0.0; // star irradiance at the camera, scene units (0 = none)
+    double whiteLevel = 1.2; // what a white wall in that light comes out as (before tone mapping)
     // A sunlit body in open space, too small a disc for the metering to notice: how much it
     // counts (0..1), and the exposure right for it.
     double subjectWeight = 0.0, subjectExposure = 1.0;
