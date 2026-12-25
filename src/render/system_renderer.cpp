@@ -245,6 +245,7 @@ void SystemRenderer::render(Renderer& r, const FrameView& v, World& w, int selec
             r.noise3D().bind(5);
         } else if (b.type == BodyType::GasGiant || b.type == BodyType::IceGiant) {
             if ((float)giants::nearness(b, glm::length(sys.bodyPos((int)i) - v.camPos) - b.radius) >= 1.0f) continue; // (renderPost() draws its sky)
+            sky_->updateFlow(r, b, simT, px * 2.0);
             giant_.use();
             giant_.set("uCenter", toF(rel));
             giant_.set("uRadius", (float)b.radius);
@@ -252,11 +253,14 @@ void SystemRenderer::render(Renderer& r, const FrameView& v, World& w, int selec
             giant_.set("uLightDir", toF(lightDir));
             giant_.set("uIrradiance", (float)(E * W_TO_SCENE));
             giant_.set("uLightColor", lightColor);
-            GiantRenderer::setClouds(r, giant_, b, simT, (glm::inverse(b.orientation(simT)) * dvec3(lightDir)).z);
+            {
+                const dquat toBody = glm::inverse(b.orientation(simT));
+                const dvec3 out = glm::normalize(v.camPos - sys.bodyPos((int)i)), sunB = toBody * lightDir;
+                sky_->setClouds(r, giant_, b, simT, sunB.z, toBody * out, glm::length(v.camPos - sys.bodyPos((int)i)) - b.radius);
+                GiantRenderer::setAir(giant_, b, out, lightDir, sunB, 1.0f);
+            }
             giant_.set("uWallTime", (float)std::fmod(v.time, 3600.0));
             planets_->setEclipses(giant_, sys, (int)i, simT);
-            giant_.set("uHasRings", b.rings ? 1 : 0);
-            giant_.set("uRingRadii", vec2((float)b.ringInner, (float)b.ringOuter));
             giant_.set("uPxAngle", (float)(2.0 * std::tan(v.fovY * 0.5) / v.height));
             r.noise3DMip().bind(5);
         } else {
@@ -484,6 +488,7 @@ void SystemRenderer::renderPost(Renderer& r, const FrameView& v, World& w) {
     }
     planets_->gone = near;
     planets_->goneBody = giant >= 0 ? sys.bodies[giant].id : 0;
+    if (near >= 1.0f) sky_->updateFlow(r, sys.bodies[giant], w.simTime, 1e4); // (its globe is not drawn)
     planets_->renderAtmospheres(r, v, sys, w.simTime);
     if (giant >= 0) sky_->render(r, v, sys, giant, w.simTime, *planets_, near);
     r.bindSceneFbo();

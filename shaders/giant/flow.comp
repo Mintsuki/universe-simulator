@@ -1,0 +1,52 @@
+// Where the air of a giant has come from: for every direction (cube map, some rows of a face at a time) the
+// place it was at a while ago, as a difference. It is followed back step by step through the winds, which
+// shear everything into long threads, and through the eddies, which wind them up.
+//   Two maps: one for the bands of even number, one for the odd ones, each at rest in its band.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(rgba16f, binding = 0) uniform imageCube oFlow;
+
+const float PI = 3.14159265358979;
+#include "giant/clouds.glsl"
+
+uniform int uFace, uSize, uOdd, uPass;
+uniform ivec2 uRows; // from, to
+
+vec3 faceDir(vec2 p) { // as the hardware has them
+    if (uFace == 0) return vec3(1.0, -p.y, -p.x);
+    if (uFace == 1) return vec3(-1.0, -p.y, p.x);
+    if (uFace == 2) return vec3(p.x, 1.0, p.y);
+    if (uFace == 3) return vec3(p.x, -1.0, -p.y);
+    if (uFace == 4) return vec3(p.x, -p.y, 1.0);
+    return vec3(-p.x, -p.y, -1.0);
+}
+
+void main() {
+    ivec2 id = ivec2(gl_GlobalInvocationID.xy) + ivec2(0, uRows.x);
+    if (id.x >= uSize || id.y >= uRows.y) return;
+    vec3 d = normalize(faceDir((vec2(id) + 0.5) / float(uSize) * 2.0 - 1.0));
+    ivec3 at = ivec3(id, uFace);
+    if (uPass == 1) {
+        // How much it has been drawn out there: how far apart neighbours were.
+        ivec2 a = max(id - 1, ivec2(0)), b = min(id + 1, ivec2(uSize - 1));
+        #define FROM(q) (normalize(faceDir((vec2(q) + 0.5) / float(uSize) * 2.0 - 1.0)) + imageLoad(oFlow, ivec3(q, uFace)).xyz)
+        vec3 x = FROM(ivec2(b.x, id.y)) - FROM(ivec2(a.x, id.y)), y = FROM(ivec2(id.x, b.y)) - FROM(ivec2(id.x, a.y));
+        float apart = 4.0 / float(uSize) / (1.0 + dot((vec2(id) + 0.5) / float(uSize) * 2.0 - 1.0, (vec2(id) + 0.5) / float(uSize) * 2.0 - 1.0));
+        imageStore(oFlow, at, vec4(imageLoad(oFlow, at).xyz, max(length(x), length(y)) / apart));
+        return;
+    }
+    float lat = asin(clamp(d.z, -1.0, 1.0)), u = bandX(lat) - 0.5, k = floor(u);
+    if ((int(k) & 1) != uOdd) k += 1.0; // (of the two bands nearest to it, the one of our kind)
+    int band = clamp(int(k), 0, BANDS - 1);
+    float restless = uTurb * uBandLook[band].z, M = uBandF;
+    const int N = 14;
+    const float h = 1.0 / float(N);
+    vec3 e = d;
+    gPx = 0.0;
+    for (int i = 0; i < N; i++) {
+        // (Fastest along the edges of the bands, to the one side and to the other in turn.)
+        float X = bandX(asin(clamp(e.z, -1.0, 1.0)));
+        e = spinZ(e, -FLOW_SHEAR * h / M * cos(PI * X));
+        e = normalize(e + whirl(e, 0, M * 0.8, 0.2 * restless * h) + whirl(e, 1, M * 2.3, 1.1 * restless * h) + whirl(e, 2, M * 6.1, 1.25 * restless * h));
+    }
+    imageStore(oFlow, at, vec4(e - d, imageLoad(oFlow, at).w));
+}

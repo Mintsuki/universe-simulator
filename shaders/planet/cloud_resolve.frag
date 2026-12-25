@@ -45,6 +45,13 @@ vec4 sharpFetch(vec2 uv) {
     return s / w;
 }
 
+// c held within the limits around mid: drawn towards it as a whole. (Were every colour held by itself, or
+// put right at a pace of its own, the edges of all that changes would shine yellow and purple.)
+vec4 within(vec4 c, vec4 mid, vec4 limit) {
+    vec3 off = abs(c.rgb - mid.rgb) / max(limit.rgb, vec3(1e-6));
+    return vec4(mid.rgb + (c.rgb - mid.rgb) / max(max(off.r, max(off.g, off.b)), 1.0), clamp(c.a, mid.a - limit.a, mid.a + limit.a));
+}
+
 void main() {
     ivec2 px = ivec2(gl_FragCoord.xy), rawMax = (ivec2(uViewport.xy) + uBlock - 1) / uBlock - 1, pxMax = ivec2(uViewport.xy) - 1;
     vec3 rd;
@@ -159,8 +166,8 @@ void main() {
                     // date for certain: a storm has come up there. Not at an edge, where they may all have
                     // missed the cloud, or hit it, by chance.)
                     vec3 most = dev.rgb * 3.0 + mean.rgb * 0.6 + 0.02;
-                    past.rgb = mix(past.rgb, clamp(past.rgb, mean.rgb - most, mean.rgb + most), smoothstep(0.3, 0.08, max(mean.a, past.a)));
-                    past = mix(past, clamp(past, mean - dev * slack - 0.004, mean + dev * slack + 0.004), smoothstep(0.2, 2.0, motion));
+                    past.rgb = mix(past.rgb, within(past, mean, vec4(most, 1.0)).rgb, smoothstep(0.3, 0.08, max(mean.a, past.a)));
+                    past = mix(past, within(past, mean, dev * slack + 0.004), smoothstep(0.2, 2.0, motion));
                 }
                 looks = min(info.b + (fresh ? 1.0 : 0.0), 20.0);
                 float least = mix(uBlock == 2 ? 0.05 : 0.07, 0.3, max(smoothstep(1.0, 8.0, motion), 0.6 * turning));
@@ -178,8 +185,9 @@ void main() {
                         mean += off[i] / float(m);
                     }
                     for (int i = 0; i < m; i++) var += (off[i] - mean) * (off[i] - mean) / float(m - 1);
-                    vec4 sure = smoothstep(vec4(2.0), vec4(4.0), abs(mean) / sqrt(var / float(m) + 1e-9));
-                    col = max(col + mean * sure * max(0.75 - k, 0.0), vec4(0.0));
+                    const vec4 weigh = vec4(0.3, 0.5, 0.2, 0.0);
+                    vec2 sure = smoothstep(vec2(2.0), vec2(4.0), vec2(abs(dot(mean, weigh)), abs(mean.a)) / sqrt(vec2(dot(var, weigh), var.a) / float(m) + 1e-9));
+                    col = max(col + mean * vec4(vec3(sure.x), sure.y) * max(0.75 - k, 0.0), vec4(0.0));
                     col.a = min(col.a, 1.0);
                 }
                 float a = (1.0 - past.a) * (1.0 - k), b = (1.0 - now.a) * k;

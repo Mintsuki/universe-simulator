@@ -19,6 +19,7 @@ uniform vec3 uUp, uSunDir;   // world
 uniform mat3 uToBody;
 uniform vec3 uCamB;          // the camera from the planet's centre (body frame, km)
 uniform vec3 uRingShine;     // light of the rings on a level place
+uniform float uSheetFrom;    // from how far on the clouds are drawn as a surface (uU)
 uniform int uFlashCount;
 uniform vec4 uFlashes[4];    // from the camera (body frame, km), strength
 
@@ -59,14 +60,6 @@ vec3 cloudLit(float h, float muS, float od, float open, vec3 tint, float crease,
     return tint * (sunDown(h, muS) * direct * 2.3 + amb + uRingShine * (open * open * mix(0.45, 1.15, knob) / PI));
 }
 
-// White ice on what stands highest, the colour of the band in the rest, darker the deeper.
-vec3 tintOf(Place P, float hh) {
-    vec3 c = min(P.colour * 1.1, vec3(1.0));
-    c *= mix(c, vec3(1.0), 0.45) * mix(vec3(0.72, 0.6, 0.5), vec3(1.0), smoothstep(-0.9, 0.0, hh));
-    return mix(c, vec3(0.96, 0.95, 0.93), max(0.8 * smoothstep(0.1, 0.45, P.tower + P.anvil), 0.45 * smoothstep(0.15, 0.75, hh)));
-}
-vec3 deepTint(Place P) { return mix(P.colour * vec3(0.8, 0.62, 0.46), vec3(0.46, 0.3, 0.18), 0.45); }
-
 // The aurora: curtains in a ring round each pole, high over the clouds.
 uniform float uWall;         // seconds
 float tn3(vec3 p) { return textureLod(uCloudNoise, p / 4.0, 0.0).r * 2.0 - 1.0; }
@@ -97,8 +90,9 @@ void main() {
     float tIn = max(air.x, 0.0), tEnd = air.y;
     bool under = uH0 < (DEEP - 0.35) * uU;
     if (!under && deep.x > 0.0 && deep.x < 1e8) tEnd = min(tEnd, deep.x);
-    // Far off the clouds are a sheet with the maps for its face: the volumes would be smaller than the steps.
-    float far = 95.0 * uU * (0.75 + 0.35 * fract(jitter * 5.31));
+    // Far off the clouds are a surface, the same that one sees of the globe from afar. (Little by little, as
+    // one gets nearer, more of the rays find the clouds themselves there.)
+    float far = uSheetFrom * uU * (1.0 + 0.85 * fract(jitter * 5.31));
     bool sheet = uH0 > 0.0 && top.x > far && top.x < 1e8;
     float tCloud = uH0 > ROOF * uU ? roof.x : 0.0, tOut = min(uH0 > ROOF * uU ? 1e9 : max(roof.y, 0.0), tEnd);
     if (uH0 > ROOF * uU && (roof.x <= 0.0 || roof.x > 1e8)) tCloud = 1e9;
@@ -119,7 +113,7 @@ void main() {
             vec3 pB = uCamB + rdB * t;
             float h = heightAt(uH0, mu, t), hh = h / uU, r = uR + h, sink = (uH0 + uR) * mu + t; // (r times how steeply it climbs)
             sink /= r;
-            Place P = placeAt(pB);
+            Face P = placeAt(pB);
             float foot = max(t * uPxAngle * 1.3, 0.001), late = 1.0 + 0.08 * max(float(i) - 75.0, 0.0);
             float roofHere = P.tower > 0.02 ? 1.85 : P.anvil > 0.02 ? 1.7 : max(P.lift, 0.0) * 0.75 + 0.75;
             gVert = pB / r;
@@ -139,7 +133,7 @@ void main() {
                 if (over < 0.0) {
                     vec4 m = cn(p + uSunB * 9.0 * uCell + uEvo[1] + 190.0, 344.0, foot);
                     float muS = dot(pB / r, uSunB), face = clamp(1.0 + 2.6 * ((n.g * 0.6 + n.b * 0.4) - (m.g * 0.6 + m.b * 0.4)) + 0.7 * (n2.g - 0.5) + 1.1 * (knobs - 0.5), 0.35, 1.6);
-                    vec3 S = deepTint(P) * (sunDown(h, muS) * shade * max(muS * 0.8 + 0.2, 0.0) * 0.27 * face * exp(over * 2.6) + (skyLight(-uGasH, muS) * 0.45 + uRingShine * shade * 0.2) * (0.6 + 0.4 * face) * exp(over * 1.5));
+                    vec3 S = deepTint(P.colour) * (sunDown(h, muS) * shade * max(muS * 0.8 + 0.2, 0.0) * 0.27 * face * exp(over * 2.6) + (skyLight(-uGasH, muS) * 0.45 + uRingShine * shade * 0.2) * (0.6 + 0.4 * face) * exp(over * 1.5));
                     float st = exp(-0.75 / uCell * smoothstep(0.0, -0.07, over) * dt), o = dot(T, vec3(0.3333)) * (1.0 - st);
                     L += T * S * (1.0 - st);
                     wsum += o;
@@ -199,7 +193,7 @@ void main() {
                 float s1 = uU * (k == 0 ? 0.03 : k == 1 ? 0.09 : k == 2 ? 0.24 : k == 3 ? 0.6 : 1.4), sm = 0.5 * (s0 + s1);
                 float hs = (h + sm * muS) / uU;
                 if (hs > ROOF) break;
-                Place Q = P;
+                Face Q = P;
                 if (k > 2) Q = placeAt(pB + uSunB * sm);
                 if (hs > BASE) od += upperCloud(uPat + rdB * t + uSunB * sm, hs, Q, max(foot, sm * 0.05), k < 3) * (s1 - s0) * DENSE / uCell;
                 s0 = s1;
@@ -210,7 +204,7 @@ void main() {
                 float a = placeAt(pB + uSunB * ((1.4 - hh) * uU / muS)).anvil;
                 od += smoothstep(0.3, 0.62, a * 0.75) * 0.35 * (0.05 + 0.12 * a) * 1.4 * uU / muS * DENSE / uCell;
             }
-            vec3 lit = cloudLit(h, muS, od, clamp(0.25 + 0.9 * up01, 0.0, 1.0), tintOf(P, hh), crease, ph0, ph1);
+            vec3 lit = cloudLit(h, muS, od, clamp(0.25 + 0.9 * up01, 0.0, 1.0), topTint(P.colour, hh, P.tower + P.anvil), crease, ph0, ph1);
             vec3 glow = vec3(0.0);
             for (int f = 0; f < uFlashCount; f++) {
                 float D = distance(uFlashes[f].xyz, rdB * t) / (27.0 * uCell);
@@ -231,18 +225,17 @@ void main() {
             clear = dt;
         }
     if (sheet) {
-        vec3 pB = uCamB + rdB * top.x;
-        Place P = placeAt(pB);
+        vec3 pB = uCamB + rdB * top.x, up = normalize(pB);
+        float muS = dot(up, uSunB), muV = abs(dot(up, rdB)), foot = top.x * uPxAngle;
+        gPx = foot / uR / sqrt(max(muV, 0.08));
         gSun = sunLeft(pB);
-        float foot = top.x * uPxAngle * 1.3, muS = dot(pB / uR, uSunB);
-        // Its hills throw their light and shade as far as they can still be told apart.
-        vec3 p = uPat + rdB * top.x, o = uSunB * 14.0 * uCell;
-        vec4 n = cn(p + uEvo[1] + 71.0, 344.0, foot), m = cn(p + o + uEvo[1] + 71.0, 344.0, foot);
-        Place Q = placeAt(pB + uSunB * 60.0 * uCell);
-        float face = clamp(1.0 + 1.7 * (n.g * 0.6 + n.b * 0.4 - m.g * 0.6 - m.b * 0.4) - 0.35 * (Q.lift + Q.tower * 2.0 - P.lift - P.tower * 2.0), 0.4, 1.4);
-        float holes = clamp((n.g * 0.5 + n.b * 0.25 + n.r * 0.4 - 1.05 + P.cover) * 2.2 + 0.4, 0.0, 1.0);
-        vec3 S = mix(deepTint(P) * 0.55, tintOf(P, 0.0) * face, holes) * (sunDown(0.0, muS) * max(muS, 0.0) / PI + skyLight(0.0, muS) * 0.9 + uRingShine / PI);
-        L += T * S;
+        Face F = giantFace(up);
+        // (Its hills lean to the sun or away from it.)
+        vec3 to = uSunB - up * muS;
+        float across = max(length(to), 1e-3), step_ = max(foot * 3.0, 6.0 * uCell);
+        Face F2 = giantFace(normalize(pB + to / across * step_));
+        float slope = (faceHeight(F2) - faceHeight(F)) * uU / step_ * across;
+        L += T * faceLight(F, sunDown(0.0, muS) * max(muS, 0.0) / PI, skyLight(0.0, muS) * 0.9 + uRingShine / PI, clamp(slope / max(muS, 0.15) * FACE_RELIEF, -0.5, 0.65)) * mix(0.72, 1.0, pow(muV, 0.35));
         for (int f = 0; f < uFlashCount; f++) {
             float D = distance(uFlashes[f].xyz, rdB * top.x) / (27.0 * uCell);
             G += T * vec3(0.72, 0.8, 1.0) * uFlashes[f].w * 2.0 / (1.0 + D * D * (1.0 + 0.6 * D));
@@ -255,11 +248,11 @@ void main() {
         if (!under && floor_.x > t && floor_.x < 1e8) {
             // (Its steps ran out above the lower deck.)
             vec3 pB = uCamB + rdB * floor_.x;
-            Place P = placeAt(pB);
+            Face P = placeAt(pB);
             float muS = dot(normalize(pB), uSunB), h = DEEP * uU, shade = mix(1.0, 0.14, smoothstep(0.35, 0.95, P.cover));
             gas(t, floor_.x, mu, rdB, shade);
             gSun = sunLeft(pB);
-            L += T * deepTint(P) * (sunDown(h, muS) * shade * max(muS * 0.8 + 0.2, 0.0) * 0.27 + skyLight(-uGasH, muS) * 0.45 + uRingShine * shade * 0.2);
+            L += T * deepTint(P.colour) * (sunDown(h, muS) * shade * max(muS * 0.8 + 0.2, 0.0) * 0.27 + skyLight(-uGasH, muS) * 0.45 + uRingShine * shade * 0.2);
             T = vec3(0.0);
             t = tEnd;
         }

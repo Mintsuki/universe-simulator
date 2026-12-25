@@ -11,9 +11,52 @@ namespace giants {
 
 static constexpr double DAY = 86400.0, YEAR = 365.25 * DAY, TAU = 2.0 * PI;
 
-double jet(const Body& b, double lat) { return 4e-6 * (std::sin(lat * b.surf.bandCount * 0.5) * 0.6 + 0.4 * std::sin(lat * 3.1)); }
-
 static double ramp(double a, double c, double x) { return smoothstepd(a, c, x); }
+
+// (The same in shaders/giant/clouds.glsl, bandX().)
+double bandAt(const Body& b, double lat) {
+    const double seed = (double)(b.surf.seed % 1000) * 0.0137, F = b.surf.bandCount * 2.0 / PI;
+    return BANDS / 2 + F * (lat + 0.075 * std::sin(5.3 * lat + seed) + 0.048 * std::sin(11.7 * lat + 2.0 * seed)) + 0.5 + 0.2 * std::sin(seed * 9.1);
+}
+
+Band band(const Body& b, int k, double t) {
+    Rng r(hashCombine(b.surf.seed, 0xBA2Dull, (uint64_t)k));
+    const int middle = (int)std::floor(bandAt(b, 0.0));
+    const bool belt = ((k - middle) & 1) != 0; // (a bright zone lies along the equator)
+    Band B;
+    B.spin = 4e-6 * (belt ? -1.0 : 1.0) * r.range(0.2, 1.0);
+    if (k == middle) B.spin = 4.6e-6;
+    const double pick = r.uniform(), more = r.uniform(), stir = r.uniform(), tall = r.uniform();
+    B.hue = (float)(belt ? (pick < 0.45 ? 0.25 : pick < 0.8 ? 0.5 : 0.72) + 0.08 * (more - 0.5) : (pick < 0.7 ? 0.0 : pick < 0.85 ? 0.93 : 0.1) + 0.05 * more);
+    B.bright = (float)(belt ? 0.56 + 0.3 * more : 0.84 + 0.24 * more);
+    B.restless = (float)(belt ? 0.75 + 0.65 * stir : 0.3 + 0.5 * stir);
+    B.high = (float)(belt ? -0.35 + 0.45 * tall : 0.1 + 0.45 * tall);
+    // (Not a zebra: now and then two neighbours are nearly alike.)
+    if (k != middle && r.chance(0.3)) {
+        B.bright = (float)(0.72 + 0.2 * more);
+        B.high = (float)(-0.05 + 0.3 * tall);
+        B.hue = (float)(belt ? 0.12 + 0.1 * pick : 0.2 * pick);
+    }
+    if (b.type == BodyType::IceGiant) { // hazier, one band much like the other
+        B.bright = 0.88f + 0.35f * (B.bright - 0.85f);
+        B.high = 0.12f + 0.5f * B.high;
+    }
+    // Now and then a belt fades under white cloud for a year or two, and comes back.
+    const double years = r.range(6.0, 17.0), f = ramp(0.8, 0.97, 0.5 + 0.5 * std::sin(TAU * (t / (years * YEAR) + r.uniform())));
+    if (belt) {
+        B.bright += (float)(f * (1.02 - B.bright));
+        B.high += (float)(f * (0.35 - B.high));
+        B.restless *= (float)(1.0 - 0.5 * f);
+    }
+    return B;
+}
+
+double jet(const Body& b, double lat) {
+    const double u = bandAt(b, lat) - 0.5, k = std::floor(u);
+    const auto spin = [&](double i) { return band(b, std::clamp((int)i, 0, BANDS - 1), 0.0).spin; };
+    const double w = ramp(0.3, 0.7, u - k);
+    return w <= 0.0 ? spin(k) : w >= 1.0 ? spin(k + 1.0) : spin(k) * (1.0 - w) + spin(k + 1.0) * w;
+}
 static double turned(double x) { return std::fmod(x, TAU); }
 
 // The n-th of a row of things that come one after the other, each in a span of time of its own.
@@ -131,12 +174,12 @@ Weather weather(const Body& b, double t) {
 
 double cloudUnit(const Body& b) { return std::clamp(b.atm.scaleHeightR, 15000.0, 60000.0); }
 double lowest(const Body& b) { return -3.7 * cloudUnit(b); }
-double nearness(const Body& b, double altitude) { return 1.0 - ramp(0.035, 0.07, altitude / b.radius); }
+double nearness(const Body& b, double altitude) { return 1.0 - ramp(100.0, 130.0, altitude / cloudUnit(b)); }
 
 void cells(const Body& b, double t, const dvec3& at, double reach, std::vector<Cell>& out) {
     out.clear();
     const double unit = cloudUnit(b) / 27000.0, size = 620000.0 * unit / b.radius, SLOT = 10.0 * 3600.0;
-    const double lat0 = std::asin(std::clamp(at.z, -1.0, 1.0)), lon0 = std::atan2(at.y, at.x), far = reach / b.radius, seed = (double)(b.surf.seed % 1000) * 0.0137;
+    const double lat0 = std::asin(std::clamp(at.z, -1.0, 1.0)), lon0 = std::atan2(at.y, at.x), far = reach / b.radius;
     const Weather w = weather(b, t);
     for (int64_t y = (int64_t)std::floor((lat0 - far) / size); y <= (int64_t)std::floor((lat0 + far) / size); y++) {
         const double la = (y + 0.5) * size;
@@ -144,7 +187,7 @@ void cells(const Body& b, double t, const dvec3& at, double reach, std::vector<C
         // (Each row goes with its jet.)
         const double wide = size / std::cos(la), drift = turned(t * jet(b, la)), span = std::min(far / std::cos(la), PI);
         // Dark belts are where warm air wells up.
-        const double belt = 1.0 - ramp(0.3, 0.7, 0.5 + 0.5 * std::sin(la * b.surf.bandCount * 1.7 + seed * 3.0));
+        const double belt = 1.0 - ramp(-0.2, 0.3, band(b, std::clamp((int)std::floor(bandAt(b, la)), 0, BANDS - 1), t).high);
         for (int64_t x = (int64_t)std::floor((lon0 - drift - span) / wide); x <= (int64_t)std::floor((lon0 - drift + span) / wide); x++) {
             const int64_t round_ = (int64_t)std::llround(TAU / wide), col = ((x % round_) + round_) % round_;
             for (int64_t slot = (int64_t)std::floor(t / SLOT) - 1; slot <= (int64_t)std::floor(t / SLOT); slot++) {

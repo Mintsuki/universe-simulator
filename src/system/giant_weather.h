@@ -41,7 +41,20 @@ struct Weather {
     float belts = 0;                 // clock of the belts' colours (years)
 };
 
-// Angular speed of the jets at a latitude (rad/s).
+// Belts (dark) and zones (bright) lie one beside the other between the poles. Each drifts round the planet
+// as a whole, at a speed of its own; where two of them meet the wind changes from one to the other.
+constexpr int BANDS = 44;
+struct Band {
+    double spin = 0;      // how fast it goes round (rad/s)
+    float hue = 0;        // place in the planet's palette (0..1)
+    float bright = 1;
+    float restless = 1;   // how much it is stirred up
+    float high = 0;       // how high and closed its clouds are: -1 one looks into the depths .. 1
+};
+// Where a latitude lies among them: the number of the band (0..BANDS - 1) plus how far across it.
+double bandAt(const Body& b, double lat);
+Band band(const Body& b, int k, double t);
+// Angular speed of the wind at a latitude (rad/s).
 double jet(const Body& b, double lat);
 Weather weather(const Body& b, double t);
 

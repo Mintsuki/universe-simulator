@@ -7,7 +7,8 @@
 #ifndef GIANT_SKY_GLSL
 #define GIANT_SKY_GLSL
 
-uniform float uR;            // radius of the datum
+#include "giant/clouds.glsl"
+#define uR uRkm               // radius of the datum
 uniform float uU;            // the height all is measured by (about the scale height of the gas)
 uniform float uGasH;         // that scale height
 uniform vec3 uGasR, uGasM;   // scattering of gas and haze at the datum (1/km)
@@ -16,38 +17,41 @@ uniform vec3 uSunB;          // body frame
 
 const float BASE = -0.95, DEEP = -2.7, ROOF = 1.9; // of the upper clouds, tops of the lower ones, tops of the highest storms (in uU)
 
-// What the maps say (giant/map.comp): three squares of the tangent plane, one inside the other.
+// What the maps say (giant/map.comp): squares of the tangent plane, one inside the other.
+const int LEVELS = 4;
 uniform sampler2DArray uMapA; // colour, how closed the upper clouds are
 uniform sampler2DArray uMapB; // how much higher or lower they stand (uU), storm towers, anvils, how far off the next of those are (km)
-uniform vec3 uMapN[3], uMapE1[3], uMapE2[3];
-uniform vec3 uMapHalf;
+uniform vec3 uMapN[LEVELS], uMapE1[LEVELS], uMapE2[LEVELS];
+uniform float uMapHalf[LEVELS]; // half their widths (km; 0: not there yet)
+uniform int uMapLayer[LEVELS];
 
-struct Place { vec3 colour; float cover; float lift, tower, anvil, away; };
-Place placeAt(vec3 pB) {
-    vec4 A = vec4(0.5), B = vec4(0.0);
-    for (int k = 0; k < 3; k++) {
-        float c = dot(pB, uMapN[k]);
-        vec2 q = vec2(dot(pB, uMapE1[k]), dot(pB, uMapE2[k])) * (uR / max(c, 1.0)) / uMapHalf[k];
-        float m = max(abs(q.x), abs(q.y));
-        if (m > 0.99) continue;
-        A = textureLod(uMapA, vec3(q * 0.5 + 0.5, float(k)), 0.0);
-        B = textureLod(uMapB, vec3(q * 0.5 + 0.5, float(k)), 0.0);
-        if (k < 2 && m > 0.8) { // (one melts into the next)
-            q *= uMapHalf[k] / uMapHalf[k + 1];
-            float w = smoothstep(0.8, 0.98, m);
-            A = mix(A, textureLod(uMapA, vec3(q * 0.5 + 0.5, float(k + 1)), 0.0), w);
-            B = mix(B, textureLod(uMapB, vec3(q * 0.5 + 0.5, float(k + 1)), 0.0), w);
+// Where a place is in a square: -1..1; false: outside.
+bool inMap(int k, vec3 pB, out vec2 q) {
+    float c = dot(pB, uMapN[k]);
+    q = vec2(dot(pB, uMapE1[k]), dot(pB, uMapE2[k])) * (uR / max(c, 1.0)) / max(uMapHalf[k], 1.0);
+    return uMapHalf[k] > 0.0 && max(abs(q.x), abs(q.y)) < 0.99;
+}
+Face placeAt(vec3 pB) {
+    vec4 A = vec4(0.5), B = vec4(0.0, 0.0, 0.0, 6e4);
+    vec2 q;
+    for (int k = 0; k < LEVELS; k++) {
+        if (!inMap(k, pB, q)) continue;
+        A = textureLod(uMapA, vec3(q * 0.5 + 0.5, float(uMapLayer[k])), 0.0);
+        B = textureLod(uMapB, vec3(q * 0.5 + 0.5, float(uMapLayer[k])), 0.0);
+        float w = smoothstep(0.8, 0.98, max(abs(q.x), abs(q.y)));
+        if (k < LEVELS - 1 && w > 0.0 && inMap(k + 1, pB, q)) { // (one melts into the next)
+            A = mix(A, textureLod(uMapA, vec3(q * 0.5 + 0.5, float(uMapLayer[k + 1])), 0.0), w);
+            B = mix(B, textureLod(uMapB, vec3(q * 0.5 + 0.5, float(uMapLayer[k + 1])), 0.0), w);
         }
         break;
     }
-    return Place(A.rgb, A.a, B.r, B.g, B.b, B.a);
+    return Face(A.rgb, A.a, B.r, B.g, B.b, B.a);
 }
 
 // The clouds themselves.
 uniform sampler3D uCloudNoise; // see planet/cloud_noise.comp
 uniform vec3 uPat;             // the camera in the pattern (km, wrapped)
 uniform vec3 uEvo[3];          // how far the patterns have moved against each other
-uniform float uCell;           // size of the pattern: 1 for Jupiter
 
 vec4 cn(vec3 p, float tile, float foot) { return textureLod(uCloudNoise, p / (tile * uCell), max(log2(foot * 128.0 / (tile * uCell)), 0.0)); }
 
@@ -56,21 +60,20 @@ bool gLids = true; // with the anvils of storms
 float gBody = 0.0; // cloud there before its billows are carved
 float gCrease = 0.5, gUp = 0.5; // between the billows, and how high in its cloud the last sample was
 // Upper clouds at a place of the pattern p, h high (uU); foot: size of what matters (km). 0..1
-float upperCloud(vec3 p, float h, Place P, float foot, bool fine) {
-    // Heaps well up out of the sheet and sink again, taller ones where all is lifted.
+float upperCloud(vec3 p, float h, Face P, float foot, bool fine) {
+    // Where they are, and how high, the map says: all that is larger than some tens of kilometres, as it
+    // is seen from afar. Here come the billows. (Heaps well up out of the sheet and sink again.)
     vec4 n0 = cn(p - gVert * (h * uU) + uEvo[0] * 0.5, 688.0, foot);
     float heap = smoothstep(0.42, 0.8, n0.g * 0.55 + n0.b * 0.45);
-    float top = max(P.lift, 0.0) * 0.45 + min(P.lift, 0.0) * 0.35 - 0.12 + heap * (0.62 + 0.3 * P.lift), z = (h - BASE) / (top - BASE);
+    float top = P.lift * 0.5 - 0.02 + heap * 0.42 * P.cover, z = (h - BASE) / (top - BASE);
     float d = gBody = 0.0;
     gUp = clamp(z, 0.0, 1.0);
-    if (z > 0.0 && z < 1.45) {
+    if (z > 0.0 && z < 1.3) {
         vec4 n = cn(p + uEvo[0], 128.0, foot), n2 = cn(p + uEvo[1] + 71.0, 344.0, foot);
-        float lumps = n2.g * 0.42 + n2.b * 0.24 + n.g * 0.2 + n.b * 0.14, masses = n2.r * 0.6 + n.r * 0.4;
-        float shape = clamp(masses * 0.45 + lumps * 0.75 - 0.08, 0.0, 1.0);
+        float lumps = n2.b * 0.3 + n.g * 0.4 + n.b * 0.3, body = P.cover * 1.5 - 0.6 + (lumps - 0.5) * 0.75 + (n.r - 0.5) * 0.3;
         // (Its top is a landscape: higher where the clouds are thick.)
-        float hill = z / (0.55 + 0.9 * shape);
-        float body = shape * smoothstep(0.0, 0.05, z) * (1.0 - smoothstep(0.62, 1.0, hill));
-        d = clamp((body - 1.0 + P.cover * 0.93) / max(P.cover * 0.93, 0.2), 0.0, 1.0) * 2.6;
+        float hill = z / (0.62 + 0.5 * clamp(body, 0.0, 1.0) + 0.3 * (lumps - 0.5));
+        d = clamp(body * 1.6, 0.0, 1.0) * smoothstep(0.0, 0.05, z) * (1.0 - smoothstep(0.75, 1.0, hill)) * 1.7;
     }
     float hard = 1.0;
     if (P.tower > 0.02) {

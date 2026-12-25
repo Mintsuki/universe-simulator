@@ -9,10 +9,11 @@
 
 using namespace units;
 
-static constexpr double HALF[3] = {420.0, 3200.0, 15000.0}; // of the squares, for Jupiter (km)
+static constexpr double HALF[4] = {420.0, 1300.0, 4000.0, 15000.0}, CELL_REACH = 5200000.0; // of the squares, for Jupiter (km)
 
 bool GiantRenderer::init() {
     bool ok = map_.loadCompute("giant/map.comp");
+    ok &= flowMake_.loadCompute("giant/flow.comp");
     ok &= sky_.loadGraphics("post/fullscreen.vert", "giant/sky.frag");
     ok &= resolve_.loadGraphics("post/fullscreen.vert", "planet/cloud_resolve.frag");
     ok &= show_.loadGraphics("post/fullscreen.vert", "giant/show.frag");
@@ -20,26 +21,136 @@ bool GiantRenderer::init() {
 }
 
 void GiantRenderer::reload() {
-    for (Shader* s : {&map_, &sky_, &resolve_, &show_}) s->reload();
-    for (Square& q : squares_) q.valid = false;
+    for (Shader* s : {&map_, &sky_, &resolve_, &show_, &flowMake_}) s->reload();
+    for (Level& q : levels_) q.stale = true;
+    making_ = -1;
+    for (Flow& f : flow_) f.ready = false, f.step = 0;
 }
 
-void GiantRenderer::setClouds(Renderer& r, Shader& s, const Body& b, double simT, double sunZ) {
+const std::vector<giants::Cell>& GiantRenderer::cellsAt(const Body& b, double simTime, const dvec3& n) {
+    if (seen_.body != b.id || seen_.time != simTime || glm::length(n - seen_.n) > 1e-6) {
+        seen_.body = b.id;
+        seen_.time = simTime;
+        seen_.n = n;
+        giants::cells(b, simTime, n, CELL_REACH * giants::cloudUnit(b) / 27000.0, seen_.all);
+        if (seen_.all.size() > 40) seen_.all.resize(40);
+    }
+    return seen_.all;
+}
+
+// Light of the rings on a level place, as a part of sunlight: at night the brightest there is.
+static double ringShine(const Body& b, const dvec3& up, const dvec3& sun);
+
+void GiantRenderer::setAir(Shader& s, const Body& b, const dvec3& up, const dvec3& sun, const dvec3& sunB, float shine) {
+    s.set("uU", (float)(giants::cloudUnit(b) * 0.001));
+    s.set("uGasH", (float)(b.atm.scaleHeightR * 0.001));
+    s.set("uGasR", b.atm.rayleigh * 1000.0f);
+    s.set("uGasM", b.atm.mie * 1000.0f);
+    s.set("uGasO", b.atm.ozone * 550.0f); // (some of it is over the clouds of the globe seen from afar, too)
+    s.set("uSunB", vec3(sunB));
+    s.set("uRingRadii", b.rings ? vec2((float)(b.ringInner * 0.001), (float)(b.ringOuter * 0.001)) : vec2(0.0f));
+    s.set("uRingShine", b.ringColor * (float)(ringShine(b, up, sun) * shine));
+}
+
+void GiantRenderer::setLook(Shader& s, const Body& b, double simT) {
+    s.set("uRkm", (float)(b.radius * 0.001));
+    s.set("uCell", (float)(giants::cloudUnit(b) / 27000.0));
     s.setArr("uBand", b.surf.bandColors, 4);
-    s.set("uBandCount", b.surf.bandCount);
     s.set("uTurb", b.surf.turbulence);
     s.set("uSeed", (float)(b.surf.seed % 1000) * 0.0137f);
     s.set("uIceGiant", b.type == BodyType::IceGiant ? 1 : 0);
+    vec4 look[giants::BANDS];
+    float turn[giants::BANDS], spin[giants::BANDS], roll[8];
+    for (int k = 0; k < giants::BANDS; k++) {
+        const giants::Band B = giants::band(b, k, simT);
+        look[k] = vec4(B.hue, B.bright, B.restless, B.high);
+        turn[k] = (float)std::fmod(B.spin * simT, 2.0 * PI);
+        spin[k] = (float)B.spin;
+    }
+    // (Eddies live as long as they are large: weeks to hours.)
+    static const double days[8] = {40.0, 22.0, 11.0, 5.5, 2.6, 1.2, 0.5, 0.22};
+    for (int k = 0; k < 8; k++) roll[k] = (float)std::fmod(simT / (days[k] * 86400.0), 128.0);
+    s.set("uBandF", (float)(b.surf.bandCount * 2.0 / PI));
+    s.setArr("uBandLook", look, giants::BANDS);
+    glUniform1fv(s.loc("uBandTurn"), giants::BANDS, turn);
+    glUniform1fv(s.loc("uBandSpin"), giants::BANDS, spin);
+    glUniform1fv(s.loc("uRoll"), 8, roll);
+    s.set("uSlope3D", 6);
+    s.set("uNoise3D", 5);
+}
+
+void GiantRenderer::updateFlow(Renderer& r, const Body& b, double simTime, double pixels) {
+    if (pixels < 40.0) return;
+    Flow* f = nullptr;
+    for (Flow& o : flow_) if (o.body == b.id) f = &o;
+    if (!f) {
+        f = &flow_[0];
+        for (Flow& o : flow_) if (o.used < f->used) f = &o;
+        f->body = b.id;
+        f->ready = false;
+        f->step = 0;
+    }
+    f->used = ++flowClock_;
+    if (!f->map[0].id)
+        for (Texture& t : f->map) {
+            t.createCube(FLOW_N, GL_RGBA16F);
+            t.filter(GL_LINEAR, GL_LINEAR);
+        }
+    // Some rows a frame; many more of them until it is there for the first time.
+    const int parts = FLOW_N / FLOW_ROWS, all = 2 * 6 * parts;
+    flowMake_.use();
+    setLook(flowMake_, b, simTime);
+    r.slope3D().bind(6);
+    r.noise3DMip().bind(5);
+    flowMake_.set("uSize", FLOW_N);
+    for (int n = f->ready ? 1 : 8; n > 0; n--) {
+        const int map = f->step / (6 * parts), face = f->step / parts % 6, part = f->step % parts;
+        glBindImageTexture(0, f->map[map].id, 0, GL_TRUE, 0, GL_READ_WRITE, GL_RGBA16F);
+        flowMake_.set("uOdd", map);
+        flowMake_.set("uFace", face);
+        flowMake_.set("uPass", 0);
+        flowMake_.set("uRows", ivec2(part * FLOW_ROWS, (part + 1) * FLOW_ROWS));
+        glDispatchCompute(FLOW_N / 8, FLOW_ROWS / 8, 1);
+        glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT | GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+        if (part == parts - 1) { // (the face is whole)
+            flowMake_.set("uPass", 1);
+            flowMake_.set("uRows", ivec2(0, FLOW_N));
+            glDispatchCompute(FLOW_N / 8, FLOW_N / 8, 1);
+            glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT | GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+        }
+        if (++f->step == all) f->step = 0, f->ready = true;
+    }
+}
+
+void GiantRenderer::setClouds(Renderer& r, Shader& s, const Body& b, double simT, double sunZ, const dvec3& at, double altitude) {
+    const double cell = giants::cloudUnit(b) / 27000.0;
+    setLook(s, b, simT);
     s.set("uSunZ", (float)sunZ);
-    // Flow maps in two phases (bounded shear, re-forming each epoch), worked out here in double precision.
-    const double P = 5.0e5, ICE = 1.1e5; // (clouds of ice last a day or two)
-    double x = simT / P;
-    s.set("uPhase0", (float)((x - std::floor(x)) * P));
-    s.set("uPhase1", (float)((x + 0.5 - std::floor(x + 0.5)) * P));
-    s.set("uEpoch0", (float)std::fmod(std::floor(x), 97.0));
-    s.set("uEpoch1", (float)std::fmod(std::floor(x + 0.5) + 0.5, 97.0));
-    s.set("uPhaseW", (float)(1.0 - std::abs((x - std::floor(x)) * 2.0 - 1.0)));
-    x = simT / ICE;
+    const Flow* flow = nullptr;
+    for (const Flow& f : flow_) if (f.body == b.id && f.ready) flow = &f;
+    s.set("uFlowOn", flow ? 1 : 0);
+    s.set("uFlow0", 12);
+    s.set("uFlow1", 13);
+    if (flow) flow->map[0].bind(12), flow->map[1].bind(13);
+    // Thunderstorms, as far as they are followed. (From higher up they would be a patch of white dots
+    // under the camera: there they fade away.)
+    const std::vector<giants::Cell>& cells = cellsAt(b, simT, at);
+    const double reach = cells.size() < 40 ? CELL_REACH * cell : glm::length(cells.back().dir - at) * b.radius, all = 1.0 - smoothstepd(0.8, 2.2, altitude / (CELL_REACH * cell));
+    vec4 cA[40], cB[40];
+    int storms = 0;
+    for (const giants::Cell& c : cells) {
+        const float f = (float)(all * (1.0 - smoothstepd(0.75, 1.0, glm::length(c.dir - at) * b.radius / reach)));
+        if (f <= 0.01f) continue;
+        cA[storms] = vec4(vec3(c.dir), c.radius * 0.001f);
+        cB[storms++] = vec4(c.tower * f, std::max(c.anvilRadius * 0.001f, 1.0f), c.anvil * f, c.seed);
+    }
+    s.set("uCells", storms);
+    if (storms) s.setArr("uCellA", cA, storms), s.setArr("uCellB", cB, storms);
+    const double la = std::asin(std::clamp(at.z, -1.0, 1.0)), way = giants::jet(b, la + 0.04) - giants::jet(b, la) >= 0.0 ? 1.0 : -1.0;
+    s.set("uAlong", vec3(glm::normalize(glm::cross(dvec3(0, 0, way), at + dvec3(1e-6, 0, 0)))));
+    // Clouds of ice last a day or two.
+    const double ICE = 1.1e5;
+    double x = simT / ICE;
     s.set("uIce0", (float)((x - std::floor(x)) * ICE));
     s.set("uIce1", (float)((x + 0.5 - std::floor(x + 0.5)) * ICE));
     s.set("uIceEpoch0", (float)std::fmod(std::floor(x), 97.0) * 1.7f);
@@ -111,17 +222,25 @@ void GiantRenderer::targets(int w, int h) {
 
 void GiantRenderer::setMaps(Shader& s, double cell) {
     vec3 n[LEVELS], e1[LEVELS], e2[LEVELS];
-    for (int k = 0; k < LEVELS; k++) n[k] = vec3(squares_[k].n), e1[k] = vec3(squares_[k].e1), e2[k] = vec3(squares_[k].e2);
+    float half[LEVELS];
+    int layer[LEVELS];
+    for (int k = 0; k < LEVELS; k++) {
+        const Square& q = levels_[k].at[levels_[k].now];
+        n[k] = vec3(q.n), e1[k] = vec3(q.e1), e2[k] = vec3(q.e2);
+        half[k] = levels_[k].valid ? (float)(HALF[k] * cell) : 0.0f;
+        layer[k] = 2 * k + levels_[k].now;
+    }
     s.setArr("uMapN", n, LEVELS);
     s.setArr("uMapE1", e1, LEVELS);
     s.setArr("uMapE2", e2, LEVELS);
-    s.set("uMapHalf", vec3((float)(HALF[0] * cell), (float)(HALF[1] * cell), (float)(HALF[2] * cell)));
+    glUniform1fv(s.loc("uMapHalf"), LEVELS, half);
+    glUniform1iv(s.loc("uMapLayer"), LEVELS, layer);
 }
 
 void GiantRenderer::updateMaps(Renderer& r, const Body& b, const dvec3& camB, const dvec3& sunB, double simTime, double passed, bool leap) {
     if (!mapA_.id) {
         for (Texture* t : {&mapA_, &mapB_}) {
-            t->create2DArray(MAP_N, MAP_N, LEVELS, GL_RGBA16F);
+            t->create2DArray(MAP_N, MAP_N, 2 * LEVELS, GL_RGBA16F);
             t->filter(GL_LINEAR, GL_LINEAR);
             t->wrap(GL_CLAMP_TO_EDGE);
         }
@@ -130,59 +249,63 @@ void GiantRenderer::updateMaps(Renderer& r, const Body& b, const dvec3& camB, co
     const dvec3 n = glm::normalize(camB);
     // (The squares go with the wind, so that what they show hardly moves in them.)
     const dquat wind = glm::angleAxis(giants::jet(b, std::asin(std::clamp(n.z, -1.0, 1.0))) * passed, dvec3(0, 0, 1));
-    for (Square& q : squares_) q.n = wind * q.n, q.e1 = wind * q.e1, q.e2 = wind * q.e2;
-    // (When time runs so fast that every frame is a leap, a leap is no reason to do it all.)
-    leaps_ = leap ? leaps_ + 1 : 0;
-    if (leaps_ > 2) leap = false;
-    giants::cells(b, simTime, n, 5200000.0 * cell, cells_);
-    if (cells_.size() > 40) cells_.resize(40);
-    vec4 A[40], B[40];
-    for (size_t i = 0; i < cells_.size(); i++) {
-        const giants::Cell& c = cells_[i];
-        A[i] = vec4(vec3(c.dir), c.radius * 0.001f);
-        B[i] = vec4(c.tower, std::max(c.anvilRadius * 0.001f, 1.0f), c.anvil, c.seed);
+    for (Level& l : levels_)
+        for (Square& q : l.at) q.n = wind * q.n, q.e1 = wind * q.e1, q.e2 = wind * q.e2;
+    bool flow = false;
+    for (const Flow& f : flow_) flow |= f.body == b.id && f.ready;
+    if (leap || flow != mapFlow_) {
+        for (Level& l : levels_) l.stale = true;
+        if (flow != mapFlow_) making_ = -1;
     }
-    float bright = 0.0f;
-    for (const vec3& c : b.surf.bandColors) bright = std::max(bright, glm::dot(c, vec3(0.3f, 0.5f, 0.2f)));
-    auto fill = [&](int k, int from, int to) {
+    mapFlow_ = flow;
+    cells_ = cellsAt(b, simTime, n);
+    // Which one is the most out of date? What is missing first (the widest, for a start), then what the
+    // camera is about to leave, then each in its turn, the inner ones more often.
+    auto off = [&](int k) { const Level& l = levels_[k]; return glm::length(n - l.at[l.now].n) * b.radius * 0.001 / (HALF[k] * cell); };
+    int want = -1;
+    for (int k = LEVELS - 1; k >= 0 && want < 0; k--) if (!levels_[k].valid) want = k;
+    for (int k = 0; k < LEVELS && want < 0; k++) if (off(k) > 0.2) want = k;
+    for (int k = 0; k < LEVELS && want < 0; k++) if (levels_[k].stale) want = k;
+    if (making_ >= 0) {
+        // (One that is being made for a place left long ago is not worth finishing, nor a mere renewal while
+        // something else is wanted.)
+        const Level& l = levels_[making_];
+        if (glm::length(n - l.at[1 - l.now].n) * b.radius * 0.001 > 0.5 * HALF[making_] * cell) making_ = -1;
+        else if (want >= 0 && want != making_ && l.valid && !l.stale && off(making_) <= 0.2) making_ = -1;
+    }
+    const int pieces = want >= 0 ? 3 : std::abs(passed) > 100.0 ? 4 : std::abs(passed) > 10.0 ? 2 : 1;
+    for (int i = 0; i < pieces; i++) {
+        if (making_ < 0) {
+            static const int order[8] = {0, 1, 0, 2, 0, 1, 0, 3};
+            making_ = want >= 0 ? want : order[turn_++ & 7];
+            want = -1;
+            step_ = 0;
+            Square& q = levels_[making_].at[1 - levels_[making_].now];
+            q.n = n;
+            q.e1 = glm::normalize(glm::cross(std::abs(n.z) < 0.95 ? dvec3(0, 0, 1) : dvec3(1, 0, 0), n));
+            q.e2 = glm::cross(n, q.e1);
+        }
+        Level& l = levels_[making_];
+        const Square& q = l.at[1 - l.now];
         map_.use();
-        setClouds(r, map_, b, simTime, sunB.z);
-        map_.set("uLevel", k);
+        if (i == 0) setClouds(r, map_, b, simTime, sunB.z, n, glm::length(camB) - b.radius);
+        map_.set("uLayer", 2 * making_ + 1 - l.now);
         map_.set("uSize", MAP_N);
-        map_.set("uRows", ivec2(from, to));
-        map_.set("uN", vec3(squares_[k].n));
-        map_.set("uE1", vec3(squares_[k].e1));
-        map_.set("uE2", vec3(squares_[k].e2));
-        map_.set("uHalf", (float)(HALF[k] * cell));
-        map_.set("uRkm", (float)(b.radius * 0.001));
-        map_.set("uCell", (float)cell);
-        map_.set("uBright", bright * 1.05f);
-        map_.set("uCells", (int)cells_.size());
-        if (!cells_.empty()) map_.setArr("uCellA", A, (int)cells_.size()), map_.setArr("uCellB", B, (int)cells_.size());
-        const double lat = std::asin(std::clamp(n.z, -1.0, 1.0)), way = giants::jet(b, lat + 0.04) - giants::jet(b, lat) >= 0.0 ? 1.0 : -1.0;
-        map_.set("uAlong", vec3(glm::normalize(glm::cross(dvec3(0, 0, way), n + dvec3(1e-6, 0, 0)))));
+        map_.set("uRows", ivec2(step_ * MAP_N / PIECES, (step_ + 1) * MAP_N / PIECES));
+        map_.set("uN", vec3(q.n));
+        map_.set("uE1", vec3(q.e1));
+        map_.set("uE2", vec3(q.e2));
+        map_.set("uHalf", (float)(HALF[making_] * cell));
         glBindImageTexture(0, mapA_.id, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_RGBA16F);
         glBindImageTexture(1, mapB_.id, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_RGBA16F);
-        glDispatchCompute(MAP_N / 8, (to - from + 7) / 8, 1);
+        glDispatchCompute(MAP_N / 8, MAP_N / PIECES / 8, 1);
         glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
-    };
-    for (int k = LEVELS - 1; k >= 0; k--) {
-        Square& q = squares_[k];
-        const double off = q.valid ? glm::length(n - q.n) * b.radius * 0.001 : 1e30;
-        if (!leap && off < 0.22 * HALF[k] * cell) continue;
-        q.valid = true;
-        q.n = n;
-        q.e1 = glm::normalize(glm::cross(std::abs(n.z) < 0.95 ? dvec3(0, 0, 1) : dvec3(1, 0, 0), n));
-        q.e2 = glm::cross(n, q.e1);
-        q.step = 0;
-        fill(k, 0, MAP_N);
-    }
-    static const int order[4] = {0, 1, 0, 2};
-    for (int i = std::abs(passed) > 100.0 ? 4 : std::abs(passed) > 10.0 ? 2 : 1; i > 0; i--) {
-        const int k = order[turn_++ & 3];
-        Square& q = squares_[k];
-        fill(k, q.step * MAP_N / PIECES, (q.step + 1) * MAP_N / PIECES);
-        q.step = (q.step + 1) % PIECES;
+        if (++step_ == PIECES) {
+            l.now = 1 - l.now;
+            l.valid = true;
+            l.stale = false;
+            making_ = -1;
+        }
     }
 }
 
@@ -209,7 +332,6 @@ void GiantRenderer::updateLightning(const Body& b, const dvec3& camB, double now
     flashes_.push_back({c.dir * (b.radius + unit * (-0.5 + 1.3 * rnd())) + (e * (rnd() - 0.5) + f * (rnd() - 0.5)) * (1.5 * c.radius), now, 0.1 + 0.45 * rnd(), (float)(0.5 + rnd())});
 }
 
-// Light of the rings on the clouds under the camera, as a part of sunlight: at night the brightest there is.
 static double ringShine(const Body& b, const dvec3& up, const dvec3& sun) {
     if (!b.rings) return 0.0;
     const dvec3 n = b.spinAxis, e1 = glm::normalize(glm::cross(std::abs(n.z) < 0.9 ? dvec3(0, 0, 1) : dvec3(1, 0, 0), n)), e2 = glm::cross(n, e1), at = up * b.radius;
@@ -237,6 +359,7 @@ static double ringShine(const Body& b, const dvec3& up, const dvec3& sun) {
 
 void GiantRenderer::render(Renderer& r, const FrameView& v, const StarSystem& sys, int index, double simTime, PlanetRenderer& planets, float fade) {
     const Body& b = sys.bodies[index];
+    if (body_ != b.id) for (Level& l : levels_) l.valid = false; // (another planet's)
     const Texture& noise = planets.cloudNoise(); // (makes it when it is not there yet: before any shader is set up here)
     targets(v.width, v.height);
     frame_++;
@@ -286,13 +409,9 @@ void GiantRenderer::render(Renderer& r, const FrameView& v, const StarSystem& sy
     glViewport(0, 0, (w_ + block - 1) / block, (h_ + block - 1) / block);
     Shader& s = sky_;
     s.use();
-    s.set("uR", (float)(b.radius * 0.001));
-    s.set("uU", (float)(unit * 0.001));
-    s.set("uGasH", (float)(b.atm.scaleHeightR * 0.001));
-    s.set("uGasR", b.atm.rayleigh * 1000.0f);
-    s.set("uGasM", b.atm.mie * 1000.0f);
-    s.set("uGasO", b.atm.ozone * 550.0f); // (some of it is over the clouds of the globe seen from afar, too)
-    s.set("uSunB", vec3(sunB));
+    setClouds(r, s, b, simTime, sunB.z, n, alt);
+    setAir(s, b, up, light, sunB, 1.0f);
+    s.set("uSheetFrom", getenv("SHEET_FROM") ? (float)atof(getenv("SHEET_FROM")) : 45.0f);
     s.set("uSunDir", vec3(light));
     setMaps(s, cell);
     s.set("uMapA", 0);
@@ -302,12 +421,10 @@ void GiantRenderer::render(Renderer& r, const FrameView& v, const StarSystem& sy
     s.set("uCloudNoise", 4);
     noise.bind(4);
     planets.setEclipses(s, sys, index, simTime);
-    s.set("uRingRadii", b.rings ? vec2((float)(b.ringInner * 0.001), (float)(b.ringOuter * 0.001)) : vec2(0.0f));
     s.set("uWall", (float)std::fmod(v.time, 3600.0));
     s.set("uPat", vec3(glm::mod(camB * 0.001 + pattern_, dvec3(WRAP))));
     vec3 evo[3] = {vec3(evo_[0]), vec3(evo_[1]), vec3(evo_[2])};
     s.setArr("uEvo", evo, 3);
-    s.set("uCell", (float)cell);
     s.set("uSub", sub);
     s.set("uBlock", block);
     s.set("uJitter", (float)glm::fract((double)(frame_ % 4096) * 0.61803399));
@@ -326,7 +443,6 @@ void GiantRenderer::render(Renderer& r, const FrameView& v, const StarSystem& sy
         const double w = 260.0, shown = W_TO_SCENE * r.exposure(), held = w * 7.0 / (7.0 + w * shown);
         if (nf < 4) fl[nf++] = vec4(vec3((f.at - camB) * 0.001), (float)(I * f.strength * held / std::max(E, 1e-3)));
     }
-    s.set("uRingShine", b.ringColor * (float)(ringShine(b, up, light) * fade));
     s.set("uFlashCount", nf);
     if (nf) s.setArr("uFlashes", fl, nf);
     r.drawFullscreen();
