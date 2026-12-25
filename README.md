@@ -11,27 +11,39 @@ Nothing in it is a real astronomical object; everything comes from the seed.
 *An hour and a half in the life of a thunderstorm: a tower wells up, hits the
 ceiling of the weather, opens into an anvil, rains, and falls apart.*
 
+![From space down into the clouds of a ringed giant](docs/approach.gif)
+
+*From 150,000 km away down to the cloud tops of a ringed giant. The clouds that make its
+bands are the ones one arrives at.*
+
 | | |
 |---|---|
 | ![Cumulus clouds forming and dissolving](docs/cumulus.gif) Fair weather cumulus over forty minutes | ![A tornado under its storm](docs/tornado.gif) A tornado under its parent storm |
 | ![The same hills through the seasons](docs/seasons.gif) The same hills through a year | ![Fog in the valleys at dawn](docs/fog.jpg) Fog in the valleys at dawn |
 | ![Lightning at night](docs/lightning.jpg) Lightning lights its storm, the sea and the air | ![Cumulus over the sea](docs/clouds.jpg) Cumulus over the sea, tufts of altocumulus above |
 | ![The home planet from space](docs/planet.jpg) The home planet | ![Mountains in autumn](docs/autumn.jpg) Autumn in the lee of a mountain range |
-| ![A black hole and its accretion disk](docs/blackhole.jpg) A black hole bends the light of its own disk | ![A gas giant with rings](docs/giant.jpg) A ringed giant, its bands torn up by their jets |
+| ![The home planet and its moon through a long lens](docs/moon.jpg) The home planet and its moon through a long lens | ![A volcanic moon before its giant](docs/volcanicmoon.jpg) A volcanic moon and the giant whose tides knead it |
+| ![A giant and its rings](docs/giant.jpg) A giant behind its rings, its bands folded by their jets | ![A white oval on a giant](docs/oval.jpg) A white oval winds up the clouds around it |
+| ![Cyclones round the pole of a gas giant](docs/poles.jpg) Cyclones crowd round the pole of the same giant | ![Between the cloud decks of a gas giant](docs/giantdeep.jpg) In its sky, between the upper clouds and the lower ones |
+| ![An ice moon hides part of its giant](docs/icemoon.jpg) An ice moon hides part of its giant, whose rings are seen edge on | ![The orbits of the moons of a giant](docs/moons.jpg) The system view: the moons a giant has caught, on their tilted orbits |
+| ![A black hole and its accretion disk](docs/blackhole.jpg) A black hole bends the light of its own disk | ![A cold desert world](docs/desert.jpg) A cold desert world with seasonal frost |
 | ![A spiral galaxy](docs/galaxy.jpg) A spiral galaxy | ![A river delta](docs/delta.jpg) A river ends in a bird's-foot delta |
 | ![A comet with its dust and ion tails](docs/comet.jpg) A comet near its star: dust, ions, and a green coma | ![A cratered asteroid](docs/asteroid.jpg) An asteroid 330 km across |
-| ![Cyclones round the pole of a gas giant](docs/poles.jpg) Cyclones crowd round the pole of the same giant | ![Between the cloud decks of a gas giant](docs/giantdeep.jpg) In its sky, between the upper clouds and the lower ones |
-| ![Methane rain](docs/methane.jpg) Methane rain on a hydrocarbon world | ![A cold desert world](docs/desert.jpg) A cold desert world with seasonal frost |
+| ![Evening over the clouds of a giant](docs/giantevening.jpg) Evening on the giant: only the lid of a thunderstorm still sees the sun | ![Methane rain](docs/methane.jpg) Methane rain on a hydrocarbon world |
 
 ![A thunderstorm in the sky of a gas giant](docs/giantstorm.gif)
 
-*Six hours in the sky of a ringed giant: thunderstorms a hundred kilometres high well up
-from the depths, spread out under the calm air above, and fall apart.*
+*Six and a half hours in the sky of the ringed giant: a thunderstorm a hundred kilometres high
+wells up from the depths, spreads out under the calm air above and catches the last light.*
 
 ![A great storm on a ringed giant](docs/outbreak.jpg)
 
 *A great storm breaks out on a ringed giant: after four days, after ten, and after about
 a month, when its wake has wrapped a good part of the planet.*
+
+![Over the clouds of the great storm](docs/greatstorm.jpg)
+
+*The same storm from a few hundred kilometres above it.*
 
 All of these are taken in the program with seed 1, most of them with the
 [script commands](#scripting-and-testing) below.
@@ -161,16 +173,31 @@ Star density follows the galaxy model, with young blue stars concentrated in
 the spiral arms.
 
 **Planetary systems.** Approaching a star generates its system: companion
-stars, planets spaced by mutual Hill stability (rocky inside the frost line,
-gas and ice giants beyond), moons, rings, and a classification into Earth-like,
-ocean, desert, ice, barren, volcanic, lava, greenhouse, hydrocarbon, gas giant
-and ice giant worlds. The system is then integrated with a 4th-order symplectic
-(Yoshida) N-body integrator. Every body attracts every other. Collisions merge
-bodies, conserving momentum.
+stars, planets (rocky inside the frost line, gas and ice giants beyond), moons,
+rings, and a classification into Earth-like, ocean, desert, ice, barren,
+volcanic, lava, greenhouse, hydrocarbon, gas giant and ice giant worlds. The
+system is then integrated with a 4th-order symplectic (Yoshida) N-body
+integrator. Every body attracts every other. Collisions merge bodies, conserving
+momentum.
+
+Nothing holds an orbit in place but gravity, so all of them start where they last:
+
+- Planets keep eight to eleven of their common Hill radii apart. In some systems
+  they go round in step, in chains of 3:2, 4:3 and 2:1, with the phases that keep
+  them from ever meeting at the wrong place. Beside a second star, or around
+  two, they stay within the limits of Holman and Wiegert.
+- Giants have up to ten larger moons, often some in step like Io, Europa and
+  Ganymede, small ones that herd the rings or share the orbit of a larger one, and
+  dozens of captured ones. Most of the larger rocky worlds have a moon, a few have two.
+- Moons feel the bulge of their planet. Close to it they circle in the plane of its
+  equator, farther out in the plane of its own orbit, and none is put where, round
+  a planet lying on its side, neither would hold it.
+
+The panel says which bodies are in step with which.
 
 **Asteroids, small moons and comets.** Giants have caught swarms of irregular
-moons, on far, tilted orbits that mostly go the wrong way round, in families that
-were one body once; small moons herd their rings. Where a giant kept a planet from
+moons, on far, tilted orbits that mostly go the wrong way round (which holds on to
+twice the distance), in families that were one body once. Where a giant kept a planet from
 forming there is a belt, with gaps at the orbits in step with the giant, others
 share its orbit sixty degrees ahead of it and behind, and beyond the last planet
 lies a belt of ice. That can make some four thousand asteroids in one system, and
@@ -360,15 +387,16 @@ Other worlds have weather of their own, and it changes with time as well:
 - *Ice giants:* streaks of methane ice that last a day or two, dark spots that drift
   towards the equator and fall apart within some years, and a bright hood over the
   pole that has summer.
-- *The sky of a giant:* there is no ground. One flies down between banks and towers of
-  cloud, through the gaps in them to a dim world between two decks, and into the brown
-  murk of the lower one, where it gets no deeper than some hundred kilometres under the
-  level of 1 bar. Bright zones are high closed cloud, in the dark belts one looks down on
-  what lies below. Thunderstorms taller than any mountain well up, spread into anvils a
-  thousand kilometres long, throw their shadows on the clouds beneath and fall apart
-  within half a day; by night their own lightning shows them, and the light of the rings.
-  One drifts with the wind there, and the panel tells height, pressure, temperature and
-  the nearest storm.
+- *The sky of a giant:* the clouds seen from space are the same that one flies into.
+  There is no ground. One flies down between banks and towers of cloud, through the gaps
+  in them to a dim world between two decks, and into the brown murk of the lower one,
+  where it gets no deeper than some hundred kilometres under the level of 1 bar. Bright
+  zones are high closed cloud, in the dark belts one looks down on what lies below.
+  Thunderstorms taller than any mountain well up, spread into anvils a thousand
+  kilometres long, throw their shadows on the clouds beneath and fall apart within half
+  a day; by night their own lightning shows them, and the light of the rings. One drifts
+  with the wind there, and the panel tells height, pressure, temperature and the nearest
+  storm.
 
 **Rendering.** All positions use 64-bit integer cells plus double offsets, so
 precision holds from intergalactic distances to standing on a planet. Rendering
