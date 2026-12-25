@@ -86,7 +86,6 @@ universe. It can also be changed at run time in the settings window (F2).
 | W A S D, R F | Move forward/left/back/right, up/down |
 | Q / E | Roll |
 | Mouse wheel | Flying speed, which nothing else changes (with Shift held: ten times per step) |
-| Shift / Ctrl | 10× faster / slower |
 | G | Fly to the selection |
 | C | Point the camera at the selection |
 | V | System view: a map of planets, moons, asteroids, comets and their orbits, to scale |

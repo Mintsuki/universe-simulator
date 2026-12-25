@@ -422,10 +422,7 @@ void App::updateCamera(double dt) {
         move += scriptMove_;
         scriptMoveFrames_--;
     }
-    double boost = 1.0;
-    if (keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT]) boost = 10.0;
-    if (keys[SDL_SCANCODE_LCTRL] || keys[SDL_SCANCODE_RCTRL]) boost = 0.1;
-    const double speed = speed_ * boost; // (whatever is near: only the wheel changes it)
+    const double speed = speed_; // (whatever is near, whatever is held: only the wheel changes it)
     currentSpeed_ = speed;
     dvec3 target = glm::length2(move) > 0 ? cam_.orient * (glm::normalize(move) * speed) : dvec3(0);
     double k = 1.0 - std::exp(-dt * 6.0);
@@ -853,8 +850,7 @@ void App::updateShip(double dt) {
         if (keys[SDL_SCANCODE_E]) roll -= 1;
     }
     if (roll != 0) cam_.orient = glm::normalize(cam_.orient * glm::angleAxis(roll * dt * 1.2, dvec3(0, 0, 1)));
-    double boost = keys[SDL_SCANCODE_LSHIFT] ? 10.0 : (keys[SDL_SCANCODE_LCTRL] ? 0.1 : 1.0);
-    dvec3 aThrust = glm::length2(thrust) > 0 ? cam_.orient * glm::normalize(thrust) * (thrustG_ * boost * 9.80665) : dvec3(0);
+    dvec3 aThrust = glm::length2(thrust) > 0 ? cam_.orient * glm::normalize(thrust) * (thrustG_ * 9.80665) : dvec3(0);
     // Thrust is applied in real time even when the simulation is paused or warped.
     double thrustDt = world_->paused ? dt : simDt;
 
@@ -1322,7 +1318,6 @@ void App::drawUi() {
             "W A S D / R F         move forward/left/back/right, up/down\n"
             "Q / E                 roll\n"
             "Mouse wheel           flying speed (with Shift: ten times per step)\n"
-            "Shift / Ctrl          faster / slower\n"
             "G                     go to selection\n"
             "C                     center view on selection\n"
             "H                     return home\n"
