@@ -106,6 +106,8 @@ float gHigh = 0.0;  // how high and closed the clouds are at the place (about -1
 float gLost = 0.0;  // how much of its ups and downs is too small to be seen
 float gFine = 0.0;  // the smaller ones among them
 float gHeap = 0.0;  // 0..1: here they well up in heaps
+vec3 gDrift = vec3(0.0); // from how far off the winds have brought the air at the place
+float gDrawn = 1.0;      // how thin they have drawn it
 
 // The bands. Each drifts as a whole; between two of them both patterns meet.
 vec3 bandsAt(vec3 d) {
@@ -114,6 +116,8 @@ vec3 bandsAt(vec3 d) {
     // Where the winds rub against each other it is wilder than in the middle of a band.
     float restless = uTurb * (mix(uBandLook[i0].z, uBandLook[i0 + 1].z, w) + 0.45 * exp(-pow((f - 0.5) / 0.22, 2.0)));
     float shift = 0.0, streak = 0.0, fine = 0.0, heaps = 0.0;
+    gDrift = vec3(0.0);
+    gDrawn = 0.0;
     for (int n = 0; n < 2; n++) {
         float part = n == 0 ? 1.0 - w : w;
         if (part < 0.02) continue;
@@ -126,6 +130,8 @@ vec3 bandsAt(vec3 d) {
         vec4 from = uFlowOn == 0 ? vec4(0.0, 0.0, 0.0, 1.0) : ((i0 + n) & 1) == 0 ? textureLod(uFlow0, a, 0.0) : textureLod(uFlow1, a, 0.0);
         vec3 e = normalize(a + from.xyz);
         shift += part * (asin(clamp(e.z, -1.0, 1.0)) - lat);
+        gDrift += part * spinZ(e - q, uBandTurn[i0 + n]);
+        gDrawn += part * sqrt(max(from.w, 1.0));
         // (What has been drawn out is thin: threads narrower than a pixel melt together.)
         float px = gPx;
         gPx *= sqrt(max(from.w, 1.0));
@@ -161,6 +167,7 @@ vec3 bandsAt(vec3 d) {
 // How freshly it boils up at a place: 0..1 (lightning goes with it).
 float gFresh = 0.0;
 float gFreshAt = 9.0; // how far off the nearest of that begins (rad)
+float gTops = 0.0;  // where the white tops of the nearest outbreak stand: 0..1
 float gWake = 0.0, gOval = 0.0; // the same for the wake of an outbreak, and the inside of a great oval
 
 // Convective outbreaks: white heads, and wakes torn up by the shear.
@@ -168,31 +175,38 @@ vec3 outbreaks(vec3 col, vec3 d) {
     float lat = asin(clamp(d.z, -1.0, 1.0)), lon = atan(d.y, d.x);
     gFresh = gWake = 0.0;
     gFreshAt = 9.0;
+    gTops = 0.0;
     for (int i = 0; i < 5; i++) {
         float strength = uPlumeB[i].x, width = uPlumeA[i].w;
         if (strength <= 0.0) continue;
         if (uPlumeB[i].y > 0.0) gFreshAt = min(gFreshAt, max(distance(d, vec3(cos(uPlumeA[i].x) * vec2(cos(uPlumeA[i].y), sin(uPlumeA[i].y)), sin(uPlumeA[i].x))) - width * 4.0, 0.0));
         if (abs(lat - uPlumeA[i].x) > width * 3.5) continue;
-        float way = sign(uPlumeA[i].z), len = abs(uPlumeA[i].z), x = mod((lon - uPlumeA[i].y) * way, 2.0 * PI);
-        float ahead = x > PI ? x - 2.0 * PI : x; // (negative: before the head)
-        // Turbulence of its own size, drawn out along the wake, that never stands still.
-        vec3 q = spinZ(d, -uPlumeA[i].y);
-        q = vec3(q.xy * 0.55, q.z) * (1.1 / max(width, 0.01)) + vec3(uSeed, float(i) * 7.0, uDays * 0.9);
-        float n = tfbm(q, gPx * 1.1 / max(width, 0.01)) * 2.0, n2 = tfbm(q * 3.1 + 5.0, gPx * 3.4 / max(width, 0.01)) * 2.0;
-        // (Waves in the wake: its edges roll up into curls.)
-        float along = x / len, y = (lat - uPlumeA[i].x) / width + 0.45 * n + 0.6 * tn(vec3(x * 7.0, uSeed, uDays * 0.12 + float(i)), 0.0) + 0.25 * sin(x * 2.2 / max(width, 0.01) + n * 2.0);
+        // It churns: the winds of its band draw it out and fold it, and eddies of its own roll up what is in it.
+        float way = sign(uPlumeA[i].z), len = abs(uPlumeA[i].z), m = 1.0 / max(width, 0.01);
+        // (What is finer than those folds is too young to have been drawn into them.)
+        vec3 q0 = spinZ(d, -uPlumeA[i].y), drift = spinZ(gDrift, -uPlumeA[i].y), own = whirl(q0, 5, m * 3.2, 0.24);
+        own += whirl(normalize(q0 + own), 6, m * 8.5, 0.14);
+        vec3 q = normalize(q0 + drift * 0.6 + own), young = normalize(q0 + drift * 0.12 + own);
+        float la = asin(clamp(q.z, -1.0, 1.0)), x = mod(atan(q.y, q.x) * way, 2.0 * PI), ahead = x > PI ? x - 2.0 * PI : x; // (negative: before the head)
+        vec3 at = vec3(q.xy * 0.55, q.z) * (1.1 * m) + vec3(uSeed, float(i) * 7.0, uDays * 0.25);
+        float px = gPx * m * gDrawn, n = tfbm(at, px * 1.1) * 2.0, n2 = tfbm(at * 3.1 + 5.0, px * 3.4) * 2.0, n3 = tfbm(vec3(young.xy * 0.55, young.z * 1.4) * (9.9 * m) + vec3(uSeed, float(i) * 7.0, uDays * 0.8), gPx * m * 14.0) * 2.0;
+        float along = x / len, y = (la - uPlumeA[i].x) * m + 0.35 * n;
         float spread = mix(0.55, 1.3, smoothstep(0.0, 0.3, along)), body = along < 1.0 ? exp(-y * y / (spread * spread)) * smoothstep(1.0, 0.7, along) * smoothstep(0.0, 1.5 * width, x + 0.3 * width * n) : 0.0; // (it begins under the head, not at a line)
         // White tops stand out of it, fewer and thinner towards its end.
-        float wake = smoothstep(0.35, 1.0, body * 1.15 + 0.55 * n2 + 0.25 * n - 0.45 * along) * mix(1.0, 0.55, along);
-        float r = length(vec2(ahead * cos(lat) / 1.35, lat - uPlumeA[i].x)) / (width * (1.0 + 0.3 * n + 0.18 * n2));
-        float head = smoothstep(1.05, 0.7, r) * uPlumeB[i].y;
+        float wake = smoothstep(0.35, 1.0, body * 1.15 + 0.5 * n2 + 0.25 * n + 0.2 * n3 - 0.45 * along) * mix(1.0, 0.55, along);
+        float r = length(vec2(ahead * cos(lat) / 1.35, la - uPlumeA[i].x)) / (width * (1.0 + 0.25 * n));
+        float head = smoothstep(1.1, 0.6, r + 0.25 * n2 + 0.12 * n3) * uPlumeB[i].y;
         // Between the white tops, holes down to darker air.
         col *= 1.0 - 0.4 * strength * body * smoothstep(0.0, 0.6, -n2);
-        // (Tops of towers in the light, and the dips between them.)
-        vec3 white = vec3(0.97, 0.96, 0.93) * clamp(0.76 + 0.34 * n2 + 0.16 * n, 0.5, 1.0);
-        col = mix(col, white, clamp(max(wake * strength * 0.85, head * (0.9 + 0.1 * smoothstep(-0.5, 0.0, n2))), 0.0, 1.0));
+        // (Tops of towers in the light; what has sunk between them is older and browner.)
+        float tops = smoothstep(-0.1, 1.1, 0.5 + 0.9 * n2 + 0.6 * n3 + 0.3 * n);
+        vec3 white = mix(vec3(0.6, 0.545, 0.48), vec3(0.98, 0.97, 0.94), tops);
+        col = mix(col, white, clamp(max(wake * strength * 0.85, head), 0.0, 1.0));
+        float flat_ = 1.0 / (1.0 + 0.5 * max(gDrawn - 1.3, 0.0)); // (what has been drawn out into threads lies low)
+        gHigh = mix(gHigh, 0.45 + (0.4 * tops - 0.2) * flat_ + 0.6 * gFine, head);
+        gTops = max(gTops, smoothstep(0.25, 1.0, head) * (0.7 + 0.3 * tops) / (1.0 + 0.35 * max(gDrawn - 2.8, 0.0)));
         gFresh = max(gFresh, uPlumeB[i].y * smoothstep(2.2, 0.6, r));
-        gWake = max(gWake, wake * strength);
+        gWake = max(gWake, wake * strength * flat_);
     }
     return col;
 }
@@ -335,8 +349,8 @@ Face giantFace(vec3 d) {
     // A great outbreak is a crowd of towers, every one at another height, under lids that run together.
     if (gFresh > 0.0) {
         float many = uRkm / (190.0 * uCell), crowd = tn(d * many + vec3(uSeed, 0.0, uDays * 1.7), gPx * many) + 0.6 * tn(d * many * 2.3 + vec3(uDays * 2.9, uSeed, 0.0), gPx * many * 2.3);
-        F.tower = gFresh * clamp(0.42 + 0.85 * crowd, 0.0, 1.0);
-        F.anvil = gFresh * clamp(0.3 + 0.9 * tn(d * many * 0.4 + vec3(uDays * 1.1, 5.0, uSeed), gPx * many * 0.4), 0.0, 0.8);
+        F.tower = gFresh * gTops * clamp(0.36 + 1.05 * crowd, 0.0, 1.0);
+        F.anvil = gFresh * smoothstep(0.1, 0.6, gTops) * clamp(0.2 + 0.95 * tn(d * many * 0.4 + vec3(uDays * 1.1, 5.0, uSeed), gPx * many * 0.4), 0.0, 0.8);
     }
     for (int i = 0; i < uCells; i++) {
         vec3 dd = (d - uCellA[i].xyz) * uRkm;
@@ -362,7 +376,10 @@ Face giantFace(vec3 d) {
 vec3 topTint(vec3 colour, float hh, float storm) {
     vec3 c = min(colour * 1.1, vec3(1.0));
     c *= mix(c, vec3(1.0), 0.15) * 1.12 * mix(vec3(0.72, 0.6, 0.5), vec3(1.0), smoothstep(-0.9, 0.0, hh));
-    return mix(c, vec3(0.96, 0.95, 0.93), max(0.8 * smoothstep(0.1, 0.45, storm), 0.45 * smoothstep(0.15, 0.75, hh)));
+    // (The greys of a great outbreak keep their lights and shades.)
+    float most = max(colour.r, max(colour.g, colour.b)), least = min(colour.r, min(colour.g, colour.b));
+    float own = 0.85 * smoothstep(0.32, 0.22, 1.0 - least / max(most, 0.01)) * smoothstep(0.4, 0.55, most);
+    return mix(c, vec3(0.96, 0.95, 0.93), max(0.8 * smoothstep(0.1, 0.45, storm), 0.45 * smoothstep(0.15, 0.75, hh)) * (1.0 - own));
 }
 vec3 deepTint(vec3 colour) { return mix(colour * vec3(0.8, 0.62, 0.46), vec3(0.46, 0.3, 0.18), 0.45); }
 

@@ -3181,7 +3181,8 @@ void App::runScript() {
             std::string rest;
             std::getline(ss, rest);
             for (size_t p; (p = rest.find('@')) != std::string::npos;) rest.replace(p, 1, std::to_string(foundWorld_));
-            script_.push_front(rest.substr(rest.find_first_not_of(' ')));
+            const size_t from = rest.find_first_not_of(' ');
+            if (from != std::string::npos) script_.push_front(rest.substr(from));
         } else if (cmd == "compactview") {
             // compactview <body> <distance in GM/c^2> <angle above the disk deg> <azimuth deg>
             int i;

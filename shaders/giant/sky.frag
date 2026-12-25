@@ -76,6 +76,15 @@ void aurora(float t, vec3 rdB, float slant) {
     L += T * vec3(0.55, 0.35, 1.0) * 1.1e-4 * band * night / max(slant, 0.12);
 }
 
+// How much of the sun the clouds overhead leave the haze: light finds its way round them over some
+// tens of kilometres, as far as the texels of the widest map. (By the clouds right above it, the haze
+// stood in upright stripes at the horizon.)
+float dimmed(float cover, float hh) { return mix(1.0, 0.14, smoothstep(0.35, 0.95, cover) * smoothstep(-0.1, -0.9, hh)); }
+float coverAround(vec3 pB) {
+    vec2 q;
+    return inMap(LEVELS - 1, pB, q) ? textureLod(uMapA, vec3(q * 0.5 + 0.5, float(uMapLayer[LEVELS - 1])), 0.0).a : 0.5;
+}
+
 void main() {
     outCloud = vec4(0.0, 0.0, 0.0, 1.0);
     outDist = 1e30;
@@ -121,7 +130,7 @@ void main() {
             float dt = clamp(t * 0.011, 0.12 * uCell, max(7.0 * uCell, t * 0.008)) * late;
             const bool lid = P.anvil > 0.02 && hh > 1.1 && hh < 1.75; // (a storm's lid is thin: some steps through it at least)
             if (lid) dt = min(dt, 0.07 * uU / max(abs(sink), 0.05));
-            float shade = mix(1.0, 0.14, smoothstep(0.35, 0.95, P.cover) * smoothstep(-0.1, -0.9, hh));
+            float shade = dimmed(P.cover, hh);
             // The lower deck: rolling brown cloud, thicker and darker the deeper one sinks into it.
             float over = 9.0; // how far above it (uU)
             if (hh < DEEP + 0.6) {
@@ -162,7 +171,7 @@ void main() {
                 stride = min(stride, 5.0 * uU); // (the air is anything but even over longer stretches)
                 walk = max(walk - 1, 0);
                 float s1 = min(stride * (0.75 + 0.5 * fract(jitter + float(i) * 0.618034)), tOut - t + 0.01);
-                gas(t, t + s1, mu, rdB, shade);
+                gas(t, t + s1, mu, rdB, hh < -0.1 ? dimmed(coverAround(pB), hh) : 1.0);
                 clear = s1;
                 t += s1;
                 continue;
@@ -250,8 +259,8 @@ void main() {
             // (Its steps ran out above the lower deck.)
             vec3 pB = uCamB + rdB * floor_.x;
             Face P = placeAt(pB);
-            float muS = dot(normalize(pB), uSunB), h = DEEP * uU, shade = mix(1.0, 0.14, smoothstep(0.35, 0.95, P.cover));
-            gas(t, floor_.x, mu, rdB, shade);
+            float muS = dot(normalize(pB), uSunB), h = DEEP * uU, shade = dimmed(P.cover, DEEP);
+            gas(t, floor_.x, mu, rdB, dimmed(coverAround(pB), DEEP));
             gSun = sunLeft(pB);
             L += T * deepTint(P.colour) * (sunDown(h, muS) * shade * max(muS * 0.8 + 0.2, 0.0) * 0.27 + skyLight(-uGasH, muS) * 0.45 + uRingShine * shade * 0.2);
             T = vec3(0.0);
